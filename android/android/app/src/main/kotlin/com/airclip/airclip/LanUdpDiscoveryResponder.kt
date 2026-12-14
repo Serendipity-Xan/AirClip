@@ -26,6 +26,7 @@ class LanUdpDiscoveryResponder(
     private val lanPortProvider: () -> Int
 ) {
     private val running = AtomicBoolean(false)
+    private val lockGuard = Any()
     private var socket: DatagramSocket? = null
     private var workerThread: Thread? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -34,15 +35,19 @@ class LanUdpDiscoveryResponder(
     var boundPort: Int = 0
         private set
 
-    fun start(port: Int = AirClipNet.UDP_DISCOVERY_PORT): Int {
+    fun start(port: Int = AirClipNet.UDP_DISCOVERY_PORT, initialMulticastEnabled: Boolean = true): Int {
         if (!running.compareAndSet(false, true)) return boundPort
 
-        acquireMulticastLock()
+        if (initialMulticastEnabled) {
+            acquireMulticastLock()
+        }
         val sock = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
                 broadcast = true
-                soTimeout = 1000
+                // Pure blocking receive (soTimeout = 0): zero periodic CPU wakeups while idle!
+                // stop() closes the socket, which immediately unblocks receive() via SocketException.
+                soTimeout = 0
                 bind(InetSocketAddress("0.0.0.0", port))
             }
         } catch (_: Exception) {
@@ -98,6 +103,22 @@ class LanUdpDiscoveryResponder(
         return boundPort
     }
 
+    /**
+     * Dynamically toggle Wi-Fi MulticastLock to save battery:
+     * hold ONLY when screen is ON and Wi-Fi is active; release when screen turns OFF or on cellular.
+     */
+    fun setMulticastLockEnabled(enabled: Boolean) {
+        if (!running.get()) {
+            releaseMulticastLock()
+            return
+        }
+        if (enabled) {
+            acquireMulticastLock()
+        } else {
+            releaseMulticastLock()
+        }
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         try {
@@ -116,25 +137,32 @@ class LanUdpDiscoveryResponder(
 
     private fun acquireMulticastLock() {
         val ctx = context ?: return
-        try {
-            val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-            val lock = wm.createMulticastLock("AirClip-UdpDiscovery").apply {
-                setReferenceCounted(false)
-                acquire()
+        synchronized(lockGuard) {
+            try {
+                if (multicastLock?.isHeld == true) return
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+                val lock = (multicastLock ?: wm.createMulticastLock("AirClip-UdpDiscovery").apply {
+                    setReferenceCounted(false)
+                })
+                if (!lock.isHeld) {
+                    lock.acquire()
+                }
+                multicastLock = lock
+            } catch (_: Exception) {
             }
-            multicastLock = lock
-        } catch (_: Exception) {
         }
     }
 
     private fun releaseMulticastLock() {
-        try {
-            multicastLock?.let { lock ->
-                if (lock.isHeld) lock.release()
+        synchronized(lockGuard) {
+            try {
+                multicastLock?.let { lock ->
+                    if (lock.isHeld) lock.release()
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+            multicastLock = null
         }
-        multicastLock = null
     }
 
     companion object {

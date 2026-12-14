@@ -14,7 +14,9 @@ class AirClipConfig {
     required this.themeMode,
     required this.seedColorValue,
     this.autoSyncClipboardOnResume = true,
-    this.receiverAutoSleepMinutes = 30,
+    this.receiverAutoSleepMinutes = 0,
+    this.clipboardSyncEnabled = false,
+    this.relayMaxThreads = 6,
   });
 
   final String deviceId;
@@ -30,6 +32,8 @@ class AirClipConfig {
   final int seedColorValue;
   final bool autoSyncClipboardOnResume;
   final int receiverAutoSleepMinutes;
+  final bool clipboardSyncEnabled;
+  final int relayMaxThreads;
 
   bool get isConfigured => token.trim().isNotEmpty;
 
@@ -50,7 +54,9 @@ class AirClipConfig {
         themeMode: ThemeMode.system,
         seedColorValue: 0xFF4F6BED,
         autoSyncClipboardOnResume: true,
-        receiverAutoSleepMinutes: 30,
+        receiverAutoSleepMinutes: 0,
+        clipboardSyncEnabled: false,
+        relayMaxThreads: 6,
       );
 
   factory AirClipConfig.fromMap(Map<Object?, Object?> map) {
@@ -60,8 +66,10 @@ class AirClipConfig {
       'dark' => ThemeMode.dark,
       _ => ThemeMode.system,
     };
-    final sleepRaw = ((map['receiver_auto_sleep_minutes'] as num?) ?? 30).toInt();
-    final sleepMins = (sleepRaw == 0 || sleepRaw == 15 || sleepRaw == 30) ? sleepRaw : 30;
+    final sleepRaw = ((map['receiver_auto_sleep_minutes'] as num?) ?? 0).toInt();
+    final sleepMins = (sleepRaw == 0 || sleepRaw == 15 || sleepRaw == 30) ? sleepRaw : 0;
+    final threadsRaw = ((map['relay_max_threads'] as num?) ?? 6).toInt();
+    final relayThreads = threadsRaw.clamp(1, 12);
     return AirClipConfig(
       deviceId: (map['device_id'] as String?) ?? '',
       deviceName: (map['device_name'] as String?) ?? 'Android',
@@ -77,6 +85,9 @@ class AirClipConfig {
       autoSyncClipboardOnResume:
           (map['auto_sync_clipboard_on_resume'] as bool?) ?? true,
       receiverAutoSleepMinutes: sleepMins,
+      clipboardSyncEnabled:
+          (map['clipboard_sync_enabled'] as bool?) ?? false,
+      relayMaxThreads: relayThreads,
     );
   }
 
@@ -94,6 +105,8 @@ class AirClipConfig {
     int? seedColorValue,
     bool? autoSyncClipboardOnResume,
     int? receiverAutoSleepMinutes,
+    bool? clipboardSyncEnabled,
+    int? relayMaxThreads,
   }) {
     return AirClipConfig(
       deviceId: deviceId ?? this.deviceId,
@@ -111,6 +124,9 @@ class AirClipConfig {
           autoSyncClipboardOnResume ?? this.autoSyncClipboardOnResume,
       receiverAutoSleepMinutes:
           receiverAutoSleepMinutes ?? this.receiverAutoSleepMinutes,
+      clipboardSyncEnabled:
+          clipboardSyncEnabled ?? this.clipboardSyncEnabled,
+      relayMaxThreads: relayMaxThreads ?? this.relayMaxThreads,
     );
   }
 
@@ -275,7 +291,7 @@ class ReceiverState {
         wsConnected: false,
         lanAddr: '',
         lanPort: 0,
-        autoSleepMinutes: 30,
+        autoSleepMinutes: 0,
       );
 
   factory ReceiverState.fromMap(Map<Object?, Object?> map) {
@@ -285,7 +301,7 @@ class ReceiverState {
       wsConnected: (map['ws_connected'] as bool?) ?? false,
       lanAddr: (map['lan_addr'] as String?) ?? '',
       lanPort: ((map['lan_port'] as num?) ?? 0).toInt(),
-      autoSleepMinutes: ((map['auto_sleep_minutes'] as num?) ?? 30).toInt(),
+      autoSleepMinutes: ((map['auto_sleep_minutes'] as num?) ?? 0).toInt(),
       lastError: (err != null && err.isNotEmpty) ? err : null,
     );
   }

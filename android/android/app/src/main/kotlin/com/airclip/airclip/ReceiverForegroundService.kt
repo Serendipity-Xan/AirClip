@@ -5,13 +5,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import okhttp3.OkHttpClient
@@ -22,24 +29,38 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * On-demand Live Receiver Foreground Service (strictly OFF by default -> 0% idle battery!).
+ * Opt-in Live Receiver & Incremental Clipboard Sync Foreground Service
+ * (strictly OFF by default -> 0% idle battery!).
  *
- * When toggled ON by the user from Dashboard:
- *  1. Starts embedded LAN HTTPS server with persisted self-signed ECDSA P-256 cert (`lan_cert_fp`)
- *  2. Connects lightweight OkHttp WebSocket to `<server_url>/api/v1/ws` (hello -> welcome/incoming_transfer)
- *  3. Streams incoming LAN / stream / offline transfers directly into `AirClipReceiverSink`
- *  4. Auto-sleeps cleanly after `receiverAutoSleepMinutes` of inactivity (or 1-tap "停止接收" action)
+ * Power-optimized architecture when enabled by the user:
+ *  1. Zero-polling LAN HTTPS + blocking UDP 18444 responder (0 periodic wakeups)
+ *  2. Dynamic Wi-Fi MulticastLock: held ONLY while screen is ON + Wi-Fi connected;
+ *     released immediately on SCREEN_OFF or cellular so Wi-Fi hardware filters broadcasts
+ *  3. Network-aware WebSocket: pauses reconnects when offline (0 wakeups in airplane/no-signal)
+ *     and recovers immediately on network/Wi-Fi IP change
+ *  4. Reduced client ping interval (50s; server already pings every 25s) & idle thread scale-to-0
+ *  5. Incremental clipboard sync: coalesces offline clipboard backlog to latest item only
  */
 class ReceiverForegroundService : Service() {
 
     private lateinit var prefs: AirClipPrefs
     private lateinit var notificationManager: NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val transferExecutor = Executors.newFixedThreadPool(3)
+    private val transferExecutor = ThreadPoolExecutor(
+        3,
+        3,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
     private val p2pExecutor = Executors.newCachedThreadPool()
     private val isActive = AtomicBoolean(false)
 
@@ -48,17 +69,29 @@ class ReceiverForegroundService : Service() {
     private var okHttpClient: OkHttpClient? = null
     private var webSocket: WebSocket? = null
     private var certFp: String = ""
+    @Volatile
     private var lanAddrs: List<String> = emptyList()
     private var reconnectBackoffMs: Long = 2_000L
 
+    @Volatile
+    private var isScreenOn: Boolean = true
+    @Volatile
+    private var isOnWifi: Boolean = false
+    @Volatile
+    private var hasNetwork: Boolean = true
+
+    private var screenReceiver: BroadcastReceiver? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
     private val autoSleepRunnable = Runnable {
         if (!isActive.get()) return@Runnable
+        prefs.setClipboardSyncEnabled(false)
         postSleepNotification()
         stopReceiverInternal()
     }
 
     private val reconnectRunnable = Runnable {
-        if (isActive.get()) {
+        if (isActive.get() && hasNetwork) {
             connectWebSocket()
         }
     }
@@ -74,12 +107,14 @@ class ReceiverForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            prefs.setClipboardSyncEnabled(false)
             stopReceiverInternal()
             return START_NOT_STICKY
         }
 
         val config = prefs.loadConfig()
         if (!config.isConfigured) {
+            prefs.setClipboardSyncEnabled(false)
             updatePublishedState(
                 running = false,
                 wsConnected = false,
@@ -92,7 +127,14 @@ class ReceiverForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        startForegroundSafe(buildOngoingNotification("正在启动实时接收...", "初始化局域网通道与信令连接"))
+        // If Android restarted a sticky service after user already disabled bundled sync, exit cleanly.
+        if (intent == null && !config.clipboardSyncEnabled) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        prefs.setClipboardSyncEnabled(true)
+        startForegroundSafe(buildOngoingNotification("正在启动实时接收与同步...", "初始化局域网通道与低功耗信令"))
 
         if (!isActive.compareAndSet(false, true)) {
             // Already running: refresh auto-sleep timer and notification
@@ -110,6 +152,9 @@ class ReceiverForegroundService : Service() {
     private fun startReceiverComponents() {
         val config = prefs.loadConfig()
         try {
+            EchoGuard.ensureHydrated(prefs)
+            initPowerAndNetworkObservers()
+
             val identity = SelfSignedTlsIdentity.getOrCreate(this)
             certFp = identity.certFingerprintHex
 
@@ -130,17 +175,23 @@ class ReceiverForegroundService : Service() {
                 certFpProvider = { certFp },
                 lanPortProvider = { lanServer?.boundPort ?: port }
             )
-            udpResponder.start(AirClipNet.UDP_DISCOVERY_PORT)
+            // Only acquire MulticastLock initially if screen is ON and Wi-Fi is active
+            udpResponder.start(
+                port = AirClipNet.UDP_DISCOVERY_PORT,
+                initialMulticastEnabled = isScreenOn && isOnWifi
+            )
             udpDiscoveryResponder = udpResponder
 
             val localIps = AirClipNet.collectLocalLanIpv4Addresses()
             lanAddrs = localIps.map { "$it:$port" }
             val primaryLan = lanAddrs.firstOrNull().orEmpty()
 
+            // Server already pings every 25s (pong timeout 60s). Using 50s client ping
+            // cuts client-originated radio wakeups by 60% while still catching dead NAT links.
             okHttpClient = OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS) // Required for long-lived WebSockets
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(50, TimeUnit.SECONDS)
                 .build()
 
             updatePublishedState(
@@ -154,10 +205,11 @@ class ReceiverForegroundService : Service() {
             resetIdleTimer()
             refreshOngoingNotification()
 
-            if (config.normalizedServerUrl().isNotEmpty()) {
+            if (config.normalizedServerUrl().isNotEmpty() && hasNetwork) {
                 connectWebSocket()
             }
         } catch (e: Exception) {
+            prefs.setClipboardSyncEnabled(false)
             updatePublishedState(
                 running = false,
                 wsConnected = false,
@@ -168,6 +220,159 @@ class ReceiverForegroundService : Service() {
             )
             stopReceiverInternal()
         }
+    }
+
+    private fun initPowerAndNetworkObservers() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenOn = pm?.isInteractive ?: true
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val activeNet = cm.activeNetwork
+            val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+            hasNetwork = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            isOnWifi = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } else {
+            hasNetwork = true
+            isOnWifi = AirClipNet.collectLocalLanIpv4Addresses().isNotEmpty()
+        }
+
+        // Register screen ON/OFF observer to release MulticastLock during screen-off deep sleep
+        if (screenReceiver == null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    when (intent?.action) {
+                        Intent.ACTION_SCREEN_OFF -> {
+                            isScreenOn = false
+                            udpDiscoveryResponder?.setMulticastLockEnabled(false)
+                        }
+                        Intent.ACTION_SCREEN_ON -> {
+                            isScreenOn = true
+                            udpDiscoveryResponder?.setMulticastLockEnabled(isOnWifi)
+                        }
+                    }
+                }
+            }
+            screenReceiver = receiver
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            try {
+                ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            } catch (_: Exception) {
+                screenReceiver = null
+            }
+        }
+
+        // Register network callback to pause WS reconnects while offline and refresh IP on Wi-Fi switch
+        if (cm != null && networkCallback == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val caps = cm.getNetworkCapabilities(network)
+                    hasNetwork = true
+                    isOnWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    udpDiscoveryResponder?.setMulticastLockEnabled(isScreenOn && isOnWifi)
+                    handleNetworkOrIpUpdated(triggerReconnectIfNeeded = true)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    hasNetwork = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    isOnWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    udpDiscoveryResponder?.setMulticastLockEnabled(isScreenOn && isOnWifi)
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    handleNetworkOrIpUpdated(triggerReconnectIfNeeded = false)
+                }
+
+                override fun onLost(network: Network) {
+                    val activeNet = cm.activeNetwork
+                    val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+                    hasNetwork = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    isOnWifi = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    udpDiscoveryResponder?.setMulticastLockEnabled(isScreenOn && isOnWifi)
+                    if (!hasNetwork) {
+                        // Zero wakeups while offline/airplane mode!
+                        mainHandler.removeCallbacks(reconnectRunnable)
+                    } else {
+                        handleNetworkOrIpUpdated(triggerReconnectIfNeeded = true)
+                    }
+                }
+            }
+            try {
+                cm.registerDefaultNetworkCallback(cb)
+                networkCallback = cb
+            } catch (_: Exception) {
+                networkCallback = null
+            }
+        }
+    }
+
+    private fun teardownPowerAndNetworkObservers() {
+        screenReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+        }
+        screenReceiver = null
+
+        networkCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+    }
+
+    private fun handleNetworkOrIpUpdated(triggerReconnectIfNeeded: Boolean) {
+        if (!isActive.get()) return
+        val port = lanServer?.boundPort ?: 0
+        if (port > 0) {
+            val freshAddrs = AirClipNet.collectLocalLanIpv4Addresses().map { "$it:$port" }
+            if (freshAddrs != lanAddrs) {
+                lanAddrs = freshAddrs
+                val cfg = prefs.loadConfig()
+                updatePublishedState(
+                    running = true,
+                    wsConnected = currentState.wsConnected,
+                    lanAddr = freshAddrs.firstOrNull().orEmpty(),
+                    lanPort = port,
+                    autoSleepMinutes = cfg.receiverAutoSleepMinutes,
+                    lastError = currentState.lastError
+                )
+                refreshOngoingNotification()
+                // Push updated LAN address to active WebSocket immediately
+                if (currentState.wsConnected) {
+                    sendHelloOverSocket(webSocket)
+                }
+            }
+        }
+        if (triggerReconnectIfNeeded && hasNetwork && !currentState.wsConnected) {
+            val cfg = prefs.loadConfig()
+            if (cfg.normalizedServerUrl().isNotEmpty()) {
+                reconnectBackoffMs = 2_000L
+                mainHandler.removeCallbacks(reconnectRunnable)
+                mainHandler.postDelayed(reconnectRunnable, 400L)
+            }
+        }
+    }
+
+    private fun sendHelloOverSocket(ws: WebSocket?) {
+        val socket = ws ?: return
+        val freshCfg = prefs.loadConfig()
+        val hello = JSONObject().apply {
+            put("type", "hello")
+            put("device_id", freshCfg.deviceId)
+            put("name", freshCfg.deviceName)
+            put("platform", "android")
+            put("lan_addrs", JSONArray(lanAddrs))
+            put("lan_cert_fp", certFp)
+        }.toString()
+        runCatching { socket.send(hello) }
     }
 
     private fun connectWebSocket() {
@@ -192,15 +397,7 @@ class ReceiverForegroundService : Service() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectBackoffMs = 2_000L
                 val freshCfg = prefs.loadConfig()
-                val hello = JSONObject().apply {
-                    put("type", "hello")
-                    put("device_id", freshCfg.deviceId)
-                    put("name", freshCfg.deviceName)
-                    put("platform", "android")
-                    put("lan_addrs", JSONArray(lanAddrs))
-                    put("lan_cert_fp", certFp)
-                }.toString()
-                webSocket.send(hello)
+                sendHelloOverSocket(webSocket)
 
                 updatePublishedState(
                     running = true,
@@ -244,9 +441,13 @@ class ReceiverForegroundService : Service() {
         )
         refreshOngoingNotification()
 
-        val delay = reconnectBackoffMs
-        reconnectBackoffMs = (reconnectBackoffMs * 2L).coerceAtMost(30_000L)
         mainHandler.removeCallbacks(reconnectRunnable)
+        if (!hasNetwork) {
+            // Pause reconnect timer completely while offline; NetworkCallback will resume immediately.
+            return
+        }
+        val delay = reconnectBackoffMs
+        reconnectBackoffMs = (reconnectBackoffMs * 2L).coerceAtMost(60_000L)
         mainHandler.postDelayed(reconnectRunnable, delay)
     }
 
@@ -271,7 +472,12 @@ class ReceiverForegroundService : Service() {
                         transferExecutor.execute {
                             val cfg = prefs.loadConfig()
                             val base = cfg.normalizedServerUrl()
-                            for (item in items) {
+                            // Incremental clipboard sync: keep all files/shares, coalesce backlog clipboard texts to latest only
+                            val (toPull, staleClips) = AirClipNet.coalescePendingItems(items)
+                            for (stale in staleClips) {
+                                AirClipNet.ackRelayItem(base, cfg.token, stale.transferId)
+                            }
+                            for (item in toPull) {
                                 val res = AirClipNet.pullRelayItem(
                                     context = applicationContext,
                                     prefs = prefs,
@@ -411,6 +617,7 @@ class ReceiverForegroundService : Service() {
         isActive.set(false)
         mainHandler.removeCallbacks(autoSleepRunnable)
         mainHandler.removeCallbacks(reconnectRunnable)
+        teardownPowerAndNetworkObservers()
 
         try {
             webSocket?.close(1000, "user stopped")
@@ -437,7 +644,7 @@ class ReceiverForegroundService : Service() {
         }
         okHttpClient = null
 
-        val sleepMins = runCatching { prefs.loadConfig().receiverAutoSleepMinutes }.getOrDefault(30)
+        val sleepMins = runCatching { prefs.loadConfig().receiverAutoSleepMinutes }.getOrDefault(0)
         updatePublishedState(
             running = false,
             wsConnected = false,
@@ -506,7 +713,7 @@ class ReceiverForegroundService : Service() {
         if (!isActive.get()) return
         val state = currentState
         val title = if (state.wsConnected) {
-            "AirClip 实时接收中"
+            "AirClip 实时接收与剪贴板同步中"
         } else {
             "AirClip 实时接收（局域网就绪）"
         }
@@ -521,6 +728,8 @@ class ReceiverForegroundService : Service() {
             }
             if (state.autoSleepMinutes > 0) {
                 append(" · ${state.autoSleepMinutes}分钟无传输自动休眠")
+            } else {
+                append(" · 深度省电保活")
             }
         }
         notificationManager.notify(ONGOING_NOTIF_ID, buildOngoingNotification(title, subtitle))
@@ -555,7 +764,7 @@ class ReceiverForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(openPi)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止接收", stopPi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止同步", stopPi)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
@@ -609,7 +818,7 @@ class ReceiverForegroundService : Service() {
         val wsConnected: Boolean = false,
         val lanAddr: String = "",
         val lanPort: Int = 0,
-        val autoSleepMinutes: Int = 30,
+        val autoSleepMinutes: Int = 0,
         val lastError: String? = null
     ) {
         fun toMap(): Map<String, Any?> = mapOf(

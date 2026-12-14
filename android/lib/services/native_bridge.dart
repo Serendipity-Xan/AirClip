@@ -128,9 +128,13 @@ class NativeBridge {
     return ReceiverState.fromMap(res);
   }
 
-  static Future<ReceiverState> startLiveReceiver() async {
-    final res =
-        await _method.invokeMethod<Map<Object?, Object?>>('startLiveReceiver');
+  static Future<ReceiverState> startLiveReceiver({
+    bool markBaseline = false,
+  }) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'startLiveReceiver',
+      {'mark_baseline': markBaseline},
+    );
     if (res == null) return ReceiverState.stopped();
     return ReceiverState.fromMap(res);
   }
@@ -140,6 +144,18 @@ class NativeBridge {
         await _method.invokeMethod<Map<Object?, Object?>>('stopLiveReceiver');
     if (res == null) return ReceiverState.stopped();
     return ReceiverState.fromMap(res);
+  }
+
+  static Future<bool> isIgnoringBatteryOptimizations() async {
+    final res = await _method
+        .invokeMethod<bool>('isIgnoringBatteryOptimizations');
+    return res ?? true;
+  }
+
+  static Future<bool> openBatteryOptimizationSettings() async {
+    final res = await _method
+        .invokeMethod<bool>('openBatteryOptimizationSettings');
+    return res ?? false;
   }
 
   static Future<ClipboardSyncResult> syncClipboardNow({

@@ -245,7 +245,7 @@ class UploadForegroundService : Service() {
         val durationMs = System.currentTimeMillis() - startMs
         if (res.ok) {
             if (syncSource == "clipboard") {
-                EchoGuard.recordLocalPushedClipboard(text)
+                EchoGuard.recordLocalPushedClipboard(text, prefs)
             }
             val entry = TransferHistoryEntry(
                 id = batchId,
@@ -547,40 +547,51 @@ class UploadForegroundService : Service() {
                 indeterminate = true
             )
 
+            val maxThreads = config.relayMaxThreads.coerceIn(
+                AirClipNet.MULTIPART_MIN_WORKERS,
+                AirClipNet.MULTIPART_MAX_WORKERS
+            )
             val remaining = (nextPendingIndex until metas.size).map { it to metas[it] }
-            val smallBatch = remaining.filter { (_, m) -> m.size <= AirClipNet.MULTIPART_THRESHOLD_BYTES }
-            val largeBatch = remaining.filter { (_, m) -> m.size > AirClipNet.MULTIPART_THRESHOLD_BYTES }
+            val smallBatch = remaining.filter { (_, m) ->
+                !AirClipNet.shouldUseMultipart(m.size, maxThreads, m.kind)
+            }
+            val largeBatch = remaining.filter { (_, m) ->
+                AirClipNet.shouldUseMultipart(m.size, maxThreads, m.kind)
+            }
 
             val completedCounter = AtomicInteger(nextPendingIndex)
             val firstError = AtomicReference<PushItemResult?>(null)
             val tier3Bytes = java.util.concurrent.atomic.AtomicLong(0L)
             val tier3Mode = AtomicReference("stream")
 
-            // 3A. Small/medium files: up to 4 concurrent uploads
+            // 3A. Small/medium files (<= 2 MiB or 1-thread mode): single-stream push (up to 4 concurrent files)
             if (smallBatch.isNotEmpty()) {
-                if (smallBatch.size == 1) {
-                    val (idx, meta) = smallBatch[0]
-                    val res = AirClipNet.streamPushRelay(
-                        serverUrl = serverUrl,
-                        token = config.token,
-                        req = makeReq(idx, meta),
-                        streamProvider = makeStreamProvider(meta),
-                        onProgress = { sent ->
-                            perItemProgress[idx] = sent
-                            notifyBatchProgress("公网加速中转", completedCounter.get() + 1)
+                val fileConcurrency = smallBatch.size.coerceAtMost(maxThreads.coerceAtMost(4))
+                if (fileConcurrency <= 1) {
+                    for ((idx, meta) in smallBatch) {
+                        if (firstError.get() != null) break
+                        val res = AirClipNet.streamPushRelay(
+                            serverUrl = serverUrl,
+                            token = config.token,
+                            req = makeReq(idx, meta),
+                            streamProvider = makeStreamProvider(meta),
+                            onProgress = { sent ->
+                                perItemProgress[idx] = sent
+                                notifyBatchProgress("公网加速中转", completedCounter.get() + 1)
+                            }
+                        )
+                        if (res.ok) {
+                            perItemProgress[idx] = res.bytesTransferred
+                            tier3Bytes.addAndGet(res.bytesTransferred)
+                            tier3Mode.set(res.mode)
+                            completedCounter.incrementAndGet()
+                        } else {
+                            firstError.compareAndSet(null, res)
+                            break
                         }
-                    )
-                    if (res.ok) {
-                        perItemProgress[idx] = res.bytesTransferred
-                        tier3Bytes.addAndGet(res.bytesTransferred)
-                        tier3Mode.set(res.mode)
-                        completedCounter.incrementAndGet()
-                    } else {
-                        firstError.compareAndSet(null, res)
                     }
                 } else {
-                    val concurrency = smallBatch.size.coerceAtMost(4)
-                    val pool = Executors.newFixedThreadPool(concurrency)
+                    val pool = Executors.newFixedThreadPool(fileConcurrency)
                     val futures = ArrayList<Future<*>>(smallBatch.size)
                     try {
                         for ((idx, meta) in smallBatch) {
@@ -619,7 +630,7 @@ class UploadForegroundService : Service() {
                 }
             }
 
-            // 3B. Large files (> 512 KiB): 1 file at a time with 6-way parallel HTTP/1.1 multipart
+            // 3B. Large files (> 2 MiB & maxThreads > 1): 1 file at a time with adaptive parallel multipart
             if (firstError.get() == null) {
                 for ((idx, meta) in largeBatch) {
                     val res = AirClipNet.streamPushRelayMultipart(
@@ -627,6 +638,7 @@ class UploadForegroundService : Service() {
                         token = config.token,
                         req = makeReq(idx, meta),
                         streamProvider = makeStreamProvider(meta),
+                        maxWorkers = maxThreads,
                         onProgress = { sent ->
                             perItemProgress[idx] = sent
                             notifyBatchProgress("公网加速中转", completedCounter.get() + 1)

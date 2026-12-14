@@ -12,9 +12,9 @@ void main() {
     expect(find.text('仪表盘'), findsOneWidget);
     expect(find.text('传输记录'), findsOneWidget);
     expect(find.text('设置'), findsOneWidget);
-    expect(find.text('实时接收开关'), findsOneWidget);
-    expect(find.text('省电休眠中'), findsOneWidget);
-    expect(find.text('同步剪贴板'), findsOneWidget);
+    expect(find.text('实时接收与同步'), findsOneWidget);
+    expect(find.text('省电休眠中 · 可选开启'), findsOneWidget);
+    expect(find.text('剪贴板同步已关'), findsOneWidget);
   });
 
   testWidgets('HistoryPage filters sent and received items with clipboard chip',

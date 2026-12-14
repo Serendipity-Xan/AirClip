@@ -645,3 +645,32 @@ func TestSenderMultiFileConcurrentBatch(t *testing.T) {
 		t.Fatalf("expected concurrent file uploads in [2..%d], got peak=%d", BatchFileConcurrency, peak)
 	}
 }
+
+func TestEffectiveMultipartWorkersAdaptiveLadder(t *testing.T) {
+	const mb = int64(1024 * 1024)
+	cases := []struct {
+		name       string
+		size       int64
+		maxThreads int
+		kind       string
+		want       int
+	}{
+		{"small_photo_single", 1 * mb, 12, protocol.KindImage, 1},
+		{"boundary_2mb_single", 2 * mb, 12, protocol.KindFile, 1},
+		{"text_always_single", 20 * mb, 12, protocol.KindText, 1},
+		{"single_thread_override", 50 * mb, 1, protocol.KindVideo, 1},
+		{"medium_3mb_cap4", 3 * mb, 12, protocol.KindFile, 4},
+		{"medium_3mb_respects_user3", 3 * mb, 3, protocol.KindFile, 3},
+		{"large_10mb_cap6", 10 * mb, 12, protocol.KindVideo, 6},
+		{"huge_30mb_default6", 30 * mb, 6, protocol.KindVideo, 6},
+		{"huge_30mb_max12", 30 * mb, 12, protocol.KindVideo, 12},
+		{"huge_30mb_clamped12", 30 * mb, 50, protocol.KindVideo, 12},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EffectiveMultipartWorkers(tc.size, tc.maxThreads, tc.kind); got != tc.want {
+				t.Fatalf("EffectiveMultipartWorkers(%d, %d, %q) = %d, want %d", tc.size, tc.maxThreads, tc.kind, got, tc.want)
+			}
+		})
+	}
+}

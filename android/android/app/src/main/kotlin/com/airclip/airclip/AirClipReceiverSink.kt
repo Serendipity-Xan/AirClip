@@ -143,14 +143,27 @@ object AirClipReceiverSink {
         }
 
         val text = baos.toString(Charsets.UTF_8.name())
-        EchoGuard.recordRemoteClipboard(text)
-        writeClipboardOnMain(context, text)
+        EchoGuard.ensureHydrated(prefs)
 
         val storedPreview = if (text.length > MAX_HISTORY_TEXT_PREVIEW_CHARS) {
             text.substring(0, MAX_HISTORY_TEXT_PREVIEW_CHARS)
         } else {
             text
         }
+
+        // Incremental deduplication: skip redundant clipboard writes/notifications if identical content was already synced
+        if (syncSource == "clipboard" && EchoGuard.isAlreadySynced(text, prefs)) {
+            EchoGuard.recordRemoteClipboard(text, prefs = prefs)
+            return ReceiveOutcome(
+                ok = true,
+                bytesReceived = total,
+                kind = "text",
+                textPreview = storedPreview
+            )
+        }
+
+        EchoGuard.recordRemoteClipboard(text, prefs = prefs)
+        writeClipboardOnMain(context, text)
         val summary = snippetText(text).ifBlank { "空文本" }
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 

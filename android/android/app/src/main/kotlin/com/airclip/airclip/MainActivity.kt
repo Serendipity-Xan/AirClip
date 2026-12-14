@@ -14,6 +14,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
@@ -140,12 +142,24 @@ class MainActivity : FlutterActivity() {
                         result.success(ReceiverForegroundService.currentState.toMap())
                     }
                     "startLiveReceiver" -> {
+                        val markBaseline = call.argument<Boolean>("mark_baseline") ?: false
+                        if (markBaseline) {
+                            EchoGuard.markBaseline(readNativeClipboardText(), prefs)
+                        }
+                        prefs.setClipboardSyncEnabled(true)
                         ReceiverForegroundService.start(this)
                         result.success(ReceiverForegroundService.currentState.toMap())
                     }
                     "stopLiveReceiver" -> {
+                        prefs.setClipboardSyncEnabled(false)
                         ReceiverForegroundService.stop(this)
                         result.success(ReceiverForegroundService.currentState.toMap())
+                    }
+                    "isIgnoringBatteryOptimizations" -> {
+                        result.success(isIgnoringBatteryOptimizations())
+                    }
+                    "openBatteryOptimizationSettings" -> {
+                        result.success(openBatteryOptimizationSettings())
                     }
                     "syncClipboardNow" -> {
                         val suppliedText = call.argument<String>("text")
@@ -179,7 +193,7 @@ class MainActivity : FlutterActivity() {
                         if (text.isEmpty()) {
                             result.success(false)
                         } else {
-                            EchoGuard.recordRemoteClipboard(text)
+                            EchoGuard.recordRemoteClipboard(text, prefs = prefs)
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("AirClip", text))
                             result.success(true)
@@ -337,6 +351,36 @@ class MainActivity : FlutterActivity() {
             this,
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun openBatteryOptimizationSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return try {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null)
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallback)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     private fun readNativeClipboardText(): String? {

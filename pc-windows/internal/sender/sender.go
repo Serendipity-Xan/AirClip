@@ -35,14 +35,65 @@ const (
 	MaxAutoSyncTextBytes   = 64 * 1024
 	MaxAutoSyncImageBytes  = 10 * 1024 * 1024
 
-	// Tier 3 parallel relay tuning per P2P_PROTOCOL.md sections 1 and 4.
-	MultipartThreshold    = 512 * 1024 // files > 512 KiB use parallel multipart upload
-	MultipartChunkSize    = 512 * 1024 // 512 KiB chunks
-	MultipartWorkers      = 6          // 6 parallel independent TCP workers for single large files
-	BatchMultipartWorkers = 3          // per-file chunk workers when uploading multiple large files concurrently
-	BatchFileConcurrency  = 4          // up to 4 concurrent files in multi-file batches
-	multipartChunkRetries = 2
+	// Tier 3 adaptive parallel relay tuning: avoid multipart init/complete RTT overhead on small/medium files.
+	MultipartThreshold     = 2 * 1024 * 1024  // files > 2 MiB use adaptive parallel multipart upload
+	MultipartMediumTier    = 5 * 1024 * 1024  // 2..5 MiB -> cap at 4 workers
+	MultipartLargeTier     = 15 * 1024 * 1024 // 5..15 MiB -> cap at 6 workers; >15 MiB -> up to configured max
+	MultipartChunkSize     = 512 * 1024       // 512 KiB chunks (12 * 512 KiB = 6 MiB < server 8 MiB window)
+	MultipartMinWorkers    = config.MinRelayMaxThreads
+	MultipartWorkers       = config.DefaultRelayMaxThreads // default 6 parallel TCP workers
+	MultipartMaxWorkers    = config.MaxRelayMaxThreads     // configurable up to 12
+	BatchMultipartWorkers  = 3                             // baseline per-file chunk workers in multi-file batches
+	BatchFileConcurrency   = 4                             // up to 4 concurrent files in multi-file batches
+	multipartChunkRetries  = 2
 )
+
+// NormalizeRelayMaxThreads clamps configured thread count into [1..12], defaulting to 6.
+func NormalizeRelayMaxThreads(n int) int {
+	if n <= 0 {
+		return MultipartWorkers
+	}
+	if n < MultipartMinWorkers {
+		return MultipartMinWorkers
+	}
+	if n > MultipartMaxWorkers {
+		return MultipartMaxWorkers
+	}
+	return n
+}
+
+// EffectiveMultipartWorkers computes the adaptive concurrency level for a single Tier-3 upload:
+//   - text, unknown size, <= 2 MiB, or maxThreads <= 1 -> 1 (single-stream push, no multipart RTT overhead)
+//   - 2..5 MiB                                         -> min(maxThreads, 4)
+//   - 5..15 MiB                                        -> min(maxThreads, 6)
+//   - > 15 MiB                                         -> maxThreads (up to 12)
+func EffectiveMultipartWorkers(fileSize int64, maxThreads int, kind string) int {
+	if kind == protocol.KindText || fileSize <= MultipartThreshold {
+		return 1
+	}
+	configured := NormalizeRelayMaxThreads(maxThreads)
+	if configured <= 1 {
+		return 1
+	}
+	tierCap := configured
+	switch {
+	case fileSize <= MultipartMediumTier:
+		tierCap = 4
+	case fileSize <= MultipartLargeTier:
+		tierCap = 6
+	}
+	if tierCap < configured {
+		configured = tierCap
+	}
+	chunkCount := int((fileSize + int64(MultipartChunkSize) - 1) / int64(MultipartChunkSize))
+	if chunkCount < configured {
+		configured = chunkCount
+	}
+	if configured < 1 {
+		return 1
+	}
+	return configured
+}
 
 // PushResult summarizes a completed single or batch outbound transfer.
 type PushResult struct {
@@ -493,8 +544,9 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 }
 
 func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
+	maxThreads := NormalizeRelayMaxThreads(cfg.RelayMaxThreads)
 	if len(items) == 1 {
-		res, err := s.pushRelayItem(ctx, cfg, target, items[0], MultipartWorkers)
+		res, err := s.pushRelayItem(ctx, cfg, target, items[0], maxThreads)
 		if err != nil {
 			return PushResult{}, err
 		}
@@ -504,10 +556,26 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 		return res, nil
 	}
 
-	// Multi-file batch: upload up to 4 files concurrently.
+	// Multi-file batch: upload up to min(4, maxThreads) files concurrently so 1-thread mode stays strictly single-stream.
 	concurrency := BatchFileConcurrency
+	if maxThreads < concurrency {
+		concurrency = maxThreads
+	}
 	if len(items) < concurrency {
 		concurrency = len(items)
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	perFileMax := maxThreads / 2
+	if perFileMax < 1 {
+		perFileMax = 1
+	}
+	if perFileMax > 4 {
+		perFileMax = 4
+	}
+	if maxThreads == 1 {
+		perFileMax = 1
 	}
 
 	batchCtx, cancelBatch := context.WithCancel(ctx)
@@ -535,7 +603,7 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 				if batchCtx.Err() != nil {
 					return
 				}
-				res, err := s.pushRelayItem(batchCtx, cfg, target, items[idx], BatchMultipartWorkers)
+				res, err := s.pushRelayItem(batchCtx, cfg, target, items[idx], perFileMax)
 				results[idx] = fileResult{res: res, err: err}
 				if err != nil {
 					firstErrMu.Lock()
@@ -578,10 +646,11 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 	}, nil
 }
 
-func (s *Sender) pushRelayItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, mpWorkers int) (PushResult, error) {
-	// Single files > 512 KiB (non-text) use parallel multipart relay; small files <= 512 KiB and text use /api/v1/relay/push.
-	if item.kind != protocol.KindText && item.size > MultipartThreshold && item.openRange != nil {
-		return s.pushMultipart(ctx, cfg, target, item, mpWorkers)
+func (s *Sender) pushRelayItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, maxThreads int) (PushResult, error) {
+	// Adaptive multipart: only files > 2 MiB with effective workers > 1 use multipart; smaller files & text use single-stream push.
+	effectiveWorkers := EffectiveMultipartWorkers(item.size, maxThreads, item.kind)
+	if effectiveWorkers > 1 && item.openRange != nil {
+		return s.pushMultipart(ctx, cfg, target, item, effectiveWorkers)
 	}
 	relayURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/push"
 	return s.doPush(ctx, cfg, target, relayURL, s.relayClient, item, false)

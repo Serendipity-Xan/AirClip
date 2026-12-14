@@ -49,6 +49,11 @@ class ClipboardQuickSyncActivity : Activity() {
             finishSilently()
             return
         }
+        if (!config.clipboardSyncEnabled) {
+            Toast.makeText(this, "请先在 AirClip 开启「实时接收与剪贴板同步」", Toast.LENGTH_LONG).show()
+            finishSilently()
+            return
+        }
 
         val clipText = readClipboardTextSafely()
         UploadForegroundService.startForClipboardSync(this, clipText, null)

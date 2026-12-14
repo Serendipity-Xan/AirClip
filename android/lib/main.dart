@@ -36,6 +36,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   bool _probing = false;
   bool _syncingClipboard = false;
   bool _hasNotifPerm = true;
+  bool _ignoringBatteryOpt = true;
   int _tabIndex = 0;
 
   StreamSubscription<Map<Object?, Object?>>? _eventSub;
@@ -62,9 +63,11 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   }
 
   Future<void> _onAppResumed() async {
-    await _reloadReceiverState();
+    await _reloadConfigAndReceiverState();
     await _reloadHistoryAndDevices();
-    if (_config.isConfigured && _config.autoSyncClipboardOnResume) {
+    if (_config.isConfigured &&
+        _config.clipboardSyncEnabled &&
+        _config.autoSyncClipboardOnResume) {
       // Short delay so Android grants window focus before reading clipboard
       await Future<void>.delayed(const Duration(milliseconds: 350));
       if (!mounted) return;
@@ -78,13 +81,25 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       final cached = await NativeBridge.getCachedDevices();
       final history = await NativeBridge.getHistory();
       final hasNotif = await NativeBridge.hasNotificationPermission();
-      final rxState = await NativeBridge.getReceiverState();
+      final ignoringBattery =
+          await NativeBridge.isIgnoringBatteryOptimizations();
+      var rxState = await NativeBridge.getReceiverState();
+
+      // Restore background live receiver if user opted into bundled sync with always-on mode
+      if (cfg.isConfigured &&
+          cfg.clipboardSyncEnabled &&
+          cfg.receiverAutoSleepMinutes == 0 &&
+          !rxState.running) {
+        rxState = await NativeBridge.startLiveReceiver(markBaseline: false);
+      }
+
       if (!mounted) return;
       setState(() {
         _config = cfg;
         _devices = cached;
         _history = history;
         _hasNotifPerm = hasNotif;
+        _ignoringBatteryOpt = ignoringBattery;
         _receiverState = rxState;
       });
 
@@ -96,9 +111,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
           final rawState = event['state'];
           if (rawState is Map<Object?, Object?> && mounted) {
             setState(() => _receiverState = ReceiverState.fromMap(rawState));
-          } else {
-            _reloadReceiverState();
           }
+          _reloadConfigAndReceiverState();
         } else if (type == 'pairing_uri') {
           final uri = event['uri'] as String?;
           if (uri != null && uri.isNotEmpty) {
@@ -112,7 +126,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         await _applyPairingUri(pendingUri);
       } else if (cfg.isConfigured) {
         unawaited(_probeAndRefresh(silent: true));
-        if (cfg.autoSyncClipboardOnResume) {
+        if (cfg.clipboardSyncEnabled && cfg.autoSyncClipboardOnResume) {
           unawaited(Future<void>.delayed(const Duration(milliseconds: 450), () {
             if (mounted) _syncClipboard(silent: true, autoResume: true);
           }));
@@ -123,35 +137,175 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _reloadReceiverState() async {
+  Future<void> _reloadConfigAndReceiverState() async {
     try {
+      final cfg = await NativeBridge.getConfig();
       final state = await NativeBridge.getReceiverState();
+      final ignoringBattery =
+          await NativeBridge.isIgnoringBatteryOptimizations();
       if (!mounted) return;
-      setState(() => _receiverState = state);
+      setState(() {
+        _config = cfg;
+        _receiverState = state;
+        _ignoringBatteryOpt = ignoringBattery;
+      });
     } catch (_) {}
   }
 
   Future<void> _toggleLiveReceiver() async {
+    final currentlyOn =
+        _receiverState.running || _config.clipboardSyncEnabled;
+    await _setBundledLiveSync(!currentlyOn);
+  }
+
+  Future<void> _setBundledLiveSync(bool enable) async {
     if (!_config.isConfigured) {
       _showSnack('请先完成服务器配对配置');
       setState(() => _tabIndex = 2);
       return;
     }
-    try {
-      if (_receiverState.running) {
+
+    if (!enable) {
+      try {
         final state = await NativeBridge.stopLiveReceiver();
+        final cfg = await NativeBridge.getConfig();
         if (!mounted) return;
-        setState(() => _receiverState = state);
-        _showSnack('实时接收已关闭，恢复零后台功耗');
-      } else {
-        final state = await NativeBridge.startLiveReceiver();
-        if (!mounted) return;
-        setState(() => _receiverState = state);
-        _showSnack('已开启实时接收模式');
+        setState(() {
+          _config = cfg.copyWith(clipboardSyncEnabled: false);
+          _receiverState = state;
+        });
+        _showSnack('实时接收与剪贴板同步已关闭，已恢复零后台功耗');
+      } catch (e) {
+        _showSnack('关闭实时同步失败：$e');
       }
-    } catch (e) {
-      _showSnack('切换实时接收失败：$e');
+      return;
     }
+
+    final confirmed = await _showLiveSyncBatteryDialog();
+    if (!confirmed || !mounted) return;
+
+    try {
+      final state = await NativeBridge.startLiveReceiver(markBaseline: true);
+      final cfg = await NativeBridge.getConfig();
+      if (!mounted) return;
+      setState(() {
+        _config = cfg.copyWith(clipboardSyncEnabled: true);
+        _receiverState = state;
+      });
+      _showSnack('已开启实时接收与增量剪贴板同步');
+    } catch (e) {
+      _showSnack('开启实时同步失败：$e');
+    }
+  }
+
+  Future<bool> _showLiveSyncBatteryDialog() async {
+    final ctx = _navKey.currentContext;
+    if (ctx == null || !ctx.mounted) return false;
+    final scheme = Theme.of(ctx).colorScheme;
+    final isDark = Theme.of(ctx).brightness == Brightness.dark;
+
+    final result = await showDialog<bool>(
+      context: ctx,
+      builder: (dCtx) => AlertDialog(
+        icon: Container(
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            color: AirClipTheme.offlineAmber
+                .withValues(alpha: isDark ? 0.22 : 0.14),
+            shape: BoxShape.circle,
+          ),
+          child: const Icon(
+            Icons.battery_alert_rounded,
+            color: AirClipTheme.offlineAmber,
+            size: 26,
+          ),
+        ),
+        title: const Text('开启实时接收与剪贴板同步？'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AirClipTheme.offlineAmber
+                      .withValues(alpha: isDark ? 0.18 : 0.10),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: AirClipTheme.offlineAmber
+                        .withValues(alpha: isDark ? 0.45 : 0.35),
+                  ),
+                ),
+                child: Text(
+                  '注意：此功能与后台实时接收捆绑，开启后会在后台常驻前台服务并维持局域网监听与公网长连接，会明显增加手机耗电量。',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.45,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '同步方式（增量去重）',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '• 仅同步开启后新产生的剪贴板变化，离线积压只拉取最新一条，不同步旧历史。\n'
+                '• 电脑 → 手机可在后台实时接收；受 Android 10+ 隐私限制，手机 → 电脑在切回本应用或点下拉「AirClip 剪贴板」快捷磁贴时自动增量推送。',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.48,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '已启用的最大程度省电优化',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '• 熄屏或切换移动网络时自动释放 Wi-Fi 组播锁\n'
+                '• 纯阻塞零轮询监听（消灭每秒空转唤醒）\n'
+                '• 断网/飞行模式自动挂起零重连，联网瞬时恢复\n'
+                '• 精简心跳频率，由服务端统一保活\n'
+                '• 关闭开关或点通知栏「停止同步」可随时恢复零耗电',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.48,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('暂不开启'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('了解耗电，确认开启'),
+          ),
+        ],
+      ),
+    );
+    return result == true;
   }
 
   Future<void> _syncClipboard({
@@ -163,6 +317,12 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       if (!silent) {
         _showSnack('请先完成服务器配对配置');
         setState(() => _tabIndex = 2);
+      }
+      return;
+    }
+    if (!_config.clipboardSyncEnabled) {
+      if (!silent) {
+        await _setBundledLiveSync(true);
       }
       return;
     }
@@ -518,11 +678,27 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     setState(() => _config = updated);
   }
 
+  Future<void> _changeRelayMaxThreads(int threads) async {
+    final clamped = threads.clamp(1, 12);
+    final updated = await NativeBridge.saveConfig({
+      'relay_max_threads': clamped,
+    });
+    if (!mounted) return;
+    setState(() => _config = updated);
+  }
+
   Future<void> _requestNotificationPermission() async {
     final granted = await NativeBridge.requestNotificationPermission();
     if (!mounted) return;
     setState(() => _hasNotifPerm = granted);
     _showSnack(granted ? '通知权限已授予' : '未授予通知权限，可在系统设置中开启');
+  }
+
+  Future<void> _openBatteryOptimizationSettings() async {
+    final opened = await NativeBridge.openBatteryOptimizationSettings();
+    if (!opened && mounted) {
+      _showSnack('请在系统设置 → 应用管理 → AirClip 中允许后台无限制运行');
+    }
   }
 
   Future<void> _clearHistory() async {
@@ -602,20 +778,26 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                     ),
                     SettingsPage(
                       config: _config,
+                      receiverRunning: _receiverState.running,
                       hasNotificationPermission: _hasNotifPerm,
+                      ignoringBatteryOptimizations: _ignoringBatteryOpt,
                       onSaveServerSettings: _saveServerSettings,
                       onScanQr: _openQrScanner,
                       onPastePairingUri: _openPastePairingDialog,
                       onChangeThemeMode: _changeThemeMode,
                       onChangeSeedColor: _changeSeedColor,
+                      onSetBundledLiveSync: _setBundledLiveSync,
                       onToggleAutoSyncClipboardOnResume:
                           _toggleAutoSyncClipboardOnResume,
                       onChangeReceiverAutoSleepMinutes:
                           _changeReceiverAutoSleepMinutes,
                       onToggleExcludeFromRecents: _toggleExcludeFromRecents,
                       onChangeLanTimeout: _changeLanTimeout,
+                      onChangeRelayMaxThreads: _changeRelayMaxThreads,
                       onRequestNotificationPermission:
                           _requestNotificationPermission,
+                      onOpenBatteryOptimizationSettings:
+                          _openBatteryOptimizationSettings,
                     ),
                   ],
                 ),

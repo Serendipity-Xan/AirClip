@@ -114,9 +114,49 @@ data class RefreshSummary(
 object AirClipNet {
     private const val STREAM_BUFFER_SIZE = 65536
     const val UDP_DISCOVERY_PORT = 18444
-    const val MULTIPART_THRESHOLD_BYTES = 524_288L // 512 KiB
-    const val MULTIPART_CHUNK_SIZE = 524_288 // 512 KiB
-    const val MULTIPART_MAX_WORKERS = 6
+    // Adaptive multipart thresholds: avoid extra init/complete RTTs & TCP handshakes on small/medium files
+    const val MULTIPART_THRESHOLD_BYTES = 2L * 1024L * 1024L // 2 MiB
+    const val MULTIPART_MEDIUM_TIER_BYTES = 5L * 1024L * 1024L // 2..5 MiB -> cap at 4 workers
+    const val MULTIPART_LARGE_TIER_BYTES = 15L * 1024L * 1024L // 5..15 MiB -> cap at 6 workers; >15 MiB -> up to max
+    const val MULTIPART_CHUNK_SIZE = 524_288 // 512 KiB (12 * 512 KiB = 6 MiB < server 8 MiB reorder window)
+    const val MULTIPART_MIN_WORKERS = 1
+    const val MULTIPART_DEFAULT_WORKERS = 6
+    const val MULTIPART_MAX_WORKERS = 12
+
+    /**
+     * Decide whether a Tier-3 relay upload should use parallel multipart instead of single-stream push.
+     * Small/medium files (<= 2 MiB), unknown sizes, text items, or 1-thread mode always use single-stream.
+     */
+    fun shouldUseMultipart(sizeBytes: Long, maxConfiguredWorkers: Int, kind: String = "file"): Boolean {
+        if (kind.equals("text", ignoreCase = true)) return false
+        if (sizeBytes <= MULTIPART_THRESHOLD_BYTES) return false
+        return maxConfiguredWorkers.coerceIn(MULTIPART_MIN_WORKERS, MULTIPART_MAX_WORKERS) > 1
+    }
+
+    /**
+     * Volume-tiered adaptive worker count so small/medium files never spin up excessive TCP sockets:
+     *  - <= 2 MiB or maxConfigured <= 1 -> 1 (single-stream)
+     *  - 2..5 MiB                       -> min(maxConfigured, 4)
+     *  - 5..15 MiB                      -> min(maxConfigured, 6)
+     *  - > 15 MiB                       -> maxConfigured (up to 12)
+     * Always bounded by chunkCount.
+     */
+    fun computeEffectiveMultipartWorkers(
+        sizeBytes: Long,
+        chunkCount: Int,
+        maxConfiguredWorkers: Int = MULTIPART_DEFAULT_WORKERS
+    ): Int {
+        val configured = maxConfiguredWorkers.coerceIn(MULTIPART_MIN_WORKERS, MULTIPART_MAX_WORKERS)
+        if (sizeBytes <= MULTIPART_THRESHOLD_BYTES || configured <= 1 || chunkCount <= 1) {
+            return 1
+        }
+        val tierCap = when {
+            sizeBytes <= MULTIPART_MEDIUM_TIER_BYTES -> 4
+            sizeBytes <= MULTIPART_LARGE_TIER_BYTES -> 6
+            else -> configured
+        }
+        return minOf(configured, tierCap, chunkCount).coerceAtLeast(1)
+    }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val octetStreamMediaType = "application/octet-stream".toMediaType()
@@ -143,18 +183,18 @@ object AirClipNet {
     }
 
     /**
-     * Dedicated HTTP/1.1 pooled client for 6-way parallel multipart chunk uploads.
+     * Dedicated HTTP/1.1 pooled client for parallel multipart chunk uploads (up to 12 workers).
      * Forces Protocol.HTTP_1_1 so each parallel worker gets its own dedicated TCP congestion window
      * across lossy cross-border WAN links instead of sharing a single HTTP/2 TCP connection.
      */
     private val multipartHttp1Client: OkHttpClient by lazy {
         val dispatcher = Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 12
+            maxRequests = 48
+            maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_1_1))
-            .connectionPool(ConnectionPool(12, 60, TimeUnit.SECONDS))
+            .connectionPool(ConnectionPool(16, 60, TimeUnit.SECONDS))
             .dispatcher(dispatcher)
             .connectTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
@@ -745,18 +785,19 @@ object AirClipNet {
 
     /**
      * Smart VPS relay push:
-     *  - Uses 6-way parallel HTTP/1.1 multipart upload when known size > 512 KiB
-     *  - Uses pooled OkHttp single-stream push for small/unknown-size items
+     *  - Uses adaptive parallel HTTP/1.1 multipart upload ONLY when known size > 2 MiB and maxWorkers > 1
+     *  - Uses pooled OkHttp single-stream push for small/medium/unknown-size items or 1-thread mode
      */
     fun streamPushRelaySmart(
         serverUrl: String,
         token: String,
         req: PushItemRequest,
         streamProvider: () -> InputStream,
+        maxWorkers: Int = MULTIPART_DEFAULT_WORKERS,
         onProgress: (bytesSent: Long) -> Unit
     ): PushItemResult {
-        return if (req.size > MULTIPART_THRESHOLD_BYTES) {
-            streamPushRelayMultipart(serverUrl, token, req, streamProvider, onProgress)
+        return if (shouldUseMultipart(req.size, maxWorkers, req.kind)) {
+            streamPushRelayMultipart(serverUrl, token, req, streamProvider, maxWorkers, onProgress)
         } else {
             streamPushRelay(serverUrl, token, req, streamProvider, onProgress)
         }
@@ -765,17 +806,18 @@ object AirClipNet {
     private class ChunkJob(val index: Int, val bytes: ByteArray)
 
     /**
-     * Tier 3 — 6-way parallel HTTP/1.1 multipart relay upload (docs/P2P_PROTOCOL.md §4.2–§4.4).
+     * Tier 3 — Adaptive parallel HTTP/1.1 multipart relay upload (docs/P2P_PROTOCOL.md §4.2–§4.4).
      *
-     * Uses a bounded producer queue of up to 6 x 512 KiB buffers (<= 4 MiB RAM total) so it works
-     * cleanly with ALL Android content:// providers (including non-seekable streams) while giving
-     * each of the 6 parallel workers its own dedicated HTTP/1.1 TCP congestion window.
+     * Uses a bounded producer queue of up to `workerCount` x 512 KiB buffers (3 MiB @ 6 threads,
+     * 6 MiB @ 12 threads) so it works cleanly with ALL Android content:// providers while staying
+     * within the server's 8 MiB out-of-order reassembly window.
      */
     fun streamPushRelayMultipart(
         serverUrl: String,
         token: String,
         req: PushItemRequest,
         streamProvider: () -> InputStream,
+        maxWorkers: Int = MULTIPART_DEFAULT_WORKERS,
         onProgress: (bytesSent: Long) -> Unit
     ): PushItemResult {
         val base = serverUrl.trim().trimEnd('/')
@@ -789,7 +831,7 @@ object AirClipNet {
                 networkFailure = true
             )
         }
-        if (req.size <= MULTIPART_THRESHOLD_BYTES) {
+        if (!shouldUseMultipart(req.size, maxWorkers, req.kind)) {
             return streamPushRelay(serverUrl, token, req, streamProvider, onProgress)
         }
 
@@ -850,9 +892,9 @@ object AirClipNet {
             )
         }
 
-        // Step 2: Bounded producer + up to 6 parallel HTTP/1.1 worker threads (RAM <= 4 MiB)
+        // Step 2: Bounded producer + adaptive parallel HTTP/1.1 worker threads
         val encodedTrId = URLEncoder.encode(transferId, "UTF-8")
-        val workerCount = chunkCount.coerceAtMost(MULTIPART_MAX_WORKERS)
+        val workerCount = computeEffectiveMultipartWorkers(req.size, chunkCount, maxWorkers)
         val queue = ArrayBlockingQueue<ChunkJob>(workerCount)
         val poison = ChunkJob(-1, ByteArray(0))
         val abortFailure = AtomicReference<PushItemResult?>(null)
@@ -1513,6 +1555,47 @@ object AirClipNet {
         }
     }
 
+    /**
+     * Industry-standard incremental clipboard coalescing for offline pending queues:
+     *  - Keeps ALL files, images, videos, and explicit non-clipboard text shares intact.
+     *  - Coalesces queued clipboard text items (kind=="text" && syncSource=="clipboard") so ONLY
+     *    the single latest clipboard item is pulled; older superseded clipboard items are returned
+     *    in the second list to be silently ACKed without replaying stale history.
+     */
+    fun coalescePendingItems(items: List<TransferMeta>): Pair<List<TransferMeta>, List<TransferMeta>> {
+        if (items.size <= 1) return Pair(items, emptyList())
+
+        var latestClipIdx = -1
+        var latestClipCreatedAt = Long.MIN_VALUE
+        for (i in items.indices) {
+            val item = items[i]
+            val isClipText = item.kind.equals("text", ignoreCase = true) &&
+                item.syncSource.equals("clipboard", ignoreCase = true)
+            if (isClipText) {
+                if (latestClipIdx == -1 || item.createdAt >= latestClipCreatedAt) {
+                    latestClipIdx = i
+                    latestClipCreatedAt = item.createdAt
+                }
+            }
+        }
+
+        if (latestClipIdx == -1) return Pair(items, emptyList())
+
+        val toPull = ArrayList<TransferMeta>(items.size)
+        val staleClipboard = ArrayList<TransferMeta>()
+        for (i in items.indices) {
+            val item = items[i]
+            val isClipText = item.kind.equals("text", ignoreCase = true) &&
+                item.syncSource.equals("clipboard", ignoreCase = true)
+            if (isClipText && i != latestClipIdx) {
+                staleClipboard.add(item)
+            } else {
+                toPull.add(item)
+            }
+        }
+        return Pair(toPull, staleClipboard)
+    }
+
     fun pullPendingItems(
         context: Context,
         prefs: AirClipPrefs,
@@ -1541,9 +1624,14 @@ object AirClipNet {
             )
         }
 
-        val items = pendingRes.getOrThrow()
-        if (items.isEmpty()) {
+        val rawItems = pendingRes.getOrThrow()
+        if (rawItems.isEmpty()) {
             return PullPendingSummary(ok = true, pulledCount = 0, textCount = 0, fileCount = 0)
+        }
+
+        val (items, staleClipboardItems) = coalescePendingItems(rawItems)
+        for (stale in staleClipboardItems) {
+            ackRelayItem(base, config.token, stale.transferId)
         }
 
         var pulled = 0

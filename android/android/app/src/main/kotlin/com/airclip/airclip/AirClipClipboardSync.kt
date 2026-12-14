@@ -53,9 +53,19 @@ object AirClipClipboardSync {
                 error = "未配置服务器或密钥"
             )
         }
+        if (!config.clipboardSyncEnabled) {
+            return ClipboardSyncOutcome(
+                ok = false,
+                pushed = false,
+                skippedReason = "disabled",
+                message = "实时接收与剪贴板同步未开启",
+                error = "请先开启「实时接收与剪贴板同步」"
+            )
+        }
 
-        // 1. Pull pending offline items from VPS first so newly arrived PC clipboard text
-        //    takes precedence and registers in EchoGuard before checking local clipboard.
+        EchoGuard.ensureHydrated(prefs)
+
+        // 1. Pull pending offline items from VPS first (coalesced so only latest clipboard item applies)
         val pullSummary = if (config.normalizedServerUrl().isNotEmpty()) {
             AirClipNet.pullPendingItems(
                 context = context,
@@ -67,23 +77,25 @@ object AirClipClipboardSync {
         }
 
         val text = localClipboardText.orEmpty()
+        // Strictly incremental sync: push ONLY if clipboard text genuinely changed since last synced state
         val shouldPush = when {
             text.isBlank() -> false
             pullSummary.textCount > 0 -> false // PC just delivered newer clipboard text
-            isAutoResume -> EchoGuard.shouldAutoPushOnResume(text)
-            else -> !EchoGuard.isRemoteEcho(text)
+            else -> EchoGuard.shouldPushIncremental(text, prefs = prefs)
         }
 
         if (!shouldPush) {
             val msg = when {
                 pullSummary.pulledCount > 0 && pullSummary.textCount > 0 && pullSummary.fileCount > 0 ->
-                    "已拉取 ${pullSummary.textCount} 条剪贴板与 ${pullSummary.fileCount} 个文件"
+                    "已增量同步 ${pullSummary.textCount} 条最新剪贴板与 ${pullSummary.fileCount} 个文件"
                 pullSummary.textCount > 0 ->
-                    "已同步 PC 剪贴板到本机 (${pullSummary.textCount} 条)"
+                    "已同步 PC 最新剪贴板到本机"
                 pullSummary.fileCount > 0 ->
                     "已接收 ${pullSummary.fileCount} 个离线文件"
-                text.isNotBlank() && EchoGuard.isRemoteEcho(text) ->
+                text.isNotBlank() && EchoGuard.isRemoteEcho(text, prefs = prefs) ->
                     "剪贴板已是最新（防回声跳过）"
+                text.isNotBlank() && EchoGuard.isAlreadySynced(text, prefs = prefs) ->
+                    "剪贴板无新增变化（已跳过）"
                 else ->
                     "剪贴板已是最新"
             }
@@ -153,7 +165,7 @@ object AirClipClipboardSync {
         }
 
         if (res.ok) {
-            EchoGuard.recordLocalPushedClipboard(text)
+            EchoGuard.recordLocalPushedClipboard(text, prefs)
             val entry = TransferHistoryEntry(
                 id = batchId,
                 timestamp = System.currentTimeMillis(),

@@ -20,10 +20,12 @@ class ClipboardSyncTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         val tile = qsTile ?: return
+        val enabled = runCatching { AirClipPrefs(this).isClipboardSyncEnabled() }.getOrDefault(false)
+        val running = ReceiverForegroundService.currentState.running
         tile.label = "AirClip 剪贴板"
-        tile.state = Tile.STATE_INACTIVE
+        tile.state = if (enabled || running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = "一键同步"
+            tile.subtitle = if (enabled || running) "增量同步" else "未开启"
         }
         tile.updateTile()
     }

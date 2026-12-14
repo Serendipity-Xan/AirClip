@@ -146,6 +146,21 @@ func TestLegacyConfigBackwardCompatDefaults(t *testing.T) {
 	if !cfg.HotkeyEnabled {
 		t.Fatal("expected HotkeyEnabled default true for legacy config")
 	}
+	if cfg.RelayMaxThreads != DefaultRelayMaxThreads {
+		t.Fatalf("expected RelayMaxThreads default %d for legacy config, got %d", DefaultRelayMaxThreads, cfg.RelayMaxThreads)
+	}
+
+	// Verify clamping into [1..12]
+	cfg.RelayMaxThreads = 99
+	cfg.Normalize()
+	if cfg.RelayMaxThreads != MaxRelayMaxThreads {
+		t.Fatalf("expected RelayMaxThreads clamped to %d, got %d", MaxRelayMaxThreads, cfg.RelayMaxThreads)
+	}
+	cfg.RelayMaxThreads = 10
+	cfg.Normalize()
+	if cfg.RelayMaxThreads != 10 {
+		t.Fatalf("expected RelayMaxThreads 10, got %d", cfg.RelayMaxThreads)
+	}
 
 	// Explicitly disable both and verify reload preserves explicit false values.
 	cfg.AutoSyncClipboardText = false

@@ -19,6 +19,9 @@ const (
 	DefaultSingleImageMode    = SingleImageBitmap
 	DefaultCacheRetentionDays = 7
 	DefaultCacheMaxMB         = 2048
+	MinRelayMaxThreads        = 1
+	DefaultRelayMaxThreads    = 6
+	MaxRelayMaxThreads        = 12
 
 	BatchModeAtomic    = "atomic"
 	BatchModeImmediate = "immediate"
@@ -42,6 +45,7 @@ type Config struct {
 	AutoSyncClipboardText  bool   `json:"auto_sync_clipboard_text"`
 	AutoSyncClipboardImage bool   `json:"auto_sync_clipboard_image"`
 	HotkeyEnabled          bool   `json:"hotkey_enabled"`
+	RelayMaxThreads        int    `json:"relay_max_threads"`
 }
 
 // AppDataDir returns %LOCALAPPDATA%\AirClip (falling back to os.UserConfigDir()/AirClip).
@@ -122,6 +126,7 @@ func DefaultConfig() Config {
 		AutoSyncClipboardText:  true,
 		AutoSyncClipboardImage: false,
 		HotkeyEnabled:          true,
+		RelayMaxThreads:        DefaultRelayMaxThreads,
 	}
 }
 
@@ -161,6 +166,13 @@ func (c *Config) Normalize() {
 	if c.CacheMaxMB <= 0 {
 		c.CacheMaxMB = DefaultCacheMaxMB
 	}
+	if c.RelayMaxThreads <= 0 {
+		c.RelayMaxThreads = DefaultRelayMaxThreads
+	} else if c.RelayMaxThreads < MinRelayMaxThreads {
+		c.RelayMaxThreads = MinRelayMaxThreads
+	} else if c.RelayMaxThreads > MaxRelayMaxThreads {
+		c.RelayMaxThreads = MaxRelayMaxThreads
+	}
 }
 
 // unmarshalConfigWithDefaults populates v1.1 boolean defaults before unmarshaling so
@@ -176,6 +188,7 @@ func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 		AutoSyncClipboardText:  true,
 		AutoSyncClipboardImage: false,
 		HotkeyEnabled:          true,
+		RelayMaxThreads:        DefaultRelayMaxThreads,
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Config{}, false, err
@@ -185,10 +198,11 @@ func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 	_, hasAutoText := rawMap["auto_sync_clipboard_text"]
 	_, hasAutoImage := rawMap["auto_sync_clipboard_image"]
 	_, hasHotkey := rawMap["hotkey_enabled"]
+	_, hasRelayThreads := rawMap["relay_max_threads"]
 
 	before := cfg
 	cfg.Normalize()
-	changed := cfg != before || !hasAutoText || !hasAutoImage || !hasHotkey
+	changed := cfg != before || !hasAutoText || !hasAutoImage || !hasHotkey || !hasRelayThreads
 	return cfg, changed, nil
 }
 

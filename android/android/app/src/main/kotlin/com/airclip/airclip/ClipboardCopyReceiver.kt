@@ -16,7 +16,7 @@ class ClipboardCopyReceiver : BroadcastReceiver() {
         val text = intent.getStringExtra(EXTRA_TEXT) ?: return
         if (text.isEmpty()) return
 
-        EchoGuard.recordRemoteClipboard(text)
+        EchoGuard.recordRemoteClipboard(text, prefs = AirClipPrefs(context))
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("AirClip", text))
         Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()

@@ -81,7 +81,9 @@ data class AirClipConfig(
     val themeMode: String, // "system" | "light" | "dark"
     val seedColor: Int,
     val autoSyncClipboardOnResume: Boolean = true,
-    val receiverAutoSleepMinutes: Int = 30
+    val receiverAutoSleepMinutes: Int = 0,
+    val clipboardSyncEnabled: Boolean = false,
+    val relayMaxThreads: Int = AirClipNet.MULTIPART_DEFAULT_WORKERS
 ) {
     val isConfigured: Boolean
         get() = token.trim().isNotEmpty()
@@ -101,7 +103,9 @@ data class AirClipConfig(
         "theme_mode" to themeMode,
         "seed_color" to seedColor,
         "auto_sync_clipboard_on_resume" to autoSyncClipboardOnResume,
-        "receiver_auto_sleep_minutes" to receiverAutoSleepMinutes
+        "receiver_auto_sleep_minutes" to receiverAutoSleepMinutes,
+        "clipboard_sync_enabled" to clipboardSyncEnabled,
+        "relay_max_threads" to relayMaxThreads
     )
 }
 

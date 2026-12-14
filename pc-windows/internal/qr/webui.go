@@ -230,6 +230,7 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 			lanPort, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("lan_port")))
 			retDays, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_retention_days")))
 			maxMB, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_max_mb")))
+			relayThreads, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("relay_max_threads")))
 			autoSyncText := r.FormValue("auto_sync_clipboard_text") == "on" || r.FormValue("auto_sync_clipboard_text") == "true"
 			autoSyncImage := r.FormValue("auto_sync_clipboard_image") == "on" || r.FormValue("auto_sync_clipboard_image") == "true"
 			hotkeyEnabled := r.FormValue("hotkey_enabled") == "on" || r.FormValue("hotkey_enabled") == "true"
@@ -258,6 +259,9 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 				}
 				if maxMB > 0 {
 					c.CacheMaxMB = maxMB
+				}
+				if relayThreads >= config.MinRelayMaxThreads && relayThreads <= config.MaxRelayMaxThreads {
+					c.RelayMaxThreads = relayThreads
 				}
 			})
 			if err != nil {
@@ -447,6 +451,11 @@ var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
           <label>缓存上限 (MiB)</label>
           <input name="cache_max_mb" type="number" min="64" max="102400" value="{{.Config.CacheMaxMB}}">
         </div>
+      </div>
+      <div class="field">
+        <label>公网大文件并发线程数（1–12，默认 6）</label>
+        <input name="relay_max_threads" type="number" min="1" max="12" value="{{.Config.RelayMaxThreads}}">
+        <div class="hint">并非越高越好：线程过多会增加 TCP/TLS 握手开销与拥塞丢包，反而可能降速。底层已智能优化，仅对 &gt; 2 MiB 的大文件按体积阶梯并发（2–5 MiB 最多 4 线程，5–15 MiB 最多 6 线程，&gt; 15 MiB 按此上限并发），小中文件始终单流直传。</div>
       </div>
       <div class="field">
         <label>默认发送目标设备 (default_target_id)</label>

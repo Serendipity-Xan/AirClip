@@ -111,11 +111,13 @@ class DashboardPage extends StatelessWidget {
                   ),
                 ),
                 StatusPill(
-                  label: receiverState.running ? '实时接收中' : '零后台功耗',
-                  color: receiverState.running
+                  label: (receiverState.running || config.clipboardSyncEnabled)
+                      ? '实时同步中'
+                      : '零后台功耗',
+                  color: (receiverState.running || config.clipboardSyncEnabled)
                       ? AirClipTheme.lanGreen
                       : scheme.primary,
-                  icon: receiverState.running
+                  icon: (receiverState.running || config.clipboardSyncEnabled)
                       ? Icons.sensors_rounded
                       : Icons.eco_rounded,
                   compact: true,
@@ -246,17 +248,17 @@ class DashboardPage extends StatelessWidget {
   Widget _buildReceiverControlRow(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final active = receiverState.running;
+    final active = receiverState.running || config.clipboardSyncEnabled;
 
     final liveSub = active
         ? (receiverState.lanAddr.isNotEmpty
             ? receiverState.lanAddr
-            : (receiverState.wsConnected ? '公网信令在线' : '正在初始化通道...'))
-        : '省电休眠中';
+            : (receiverState.wsConnected ? '公网信令在线 · 省电保活' : '正在初始化通道...'))
+        : '省电休眠中 · 可选开启';
 
     return Row(
       children: [
-        // Left card: FlClash proxy-toggle style Live Receiver switch
+        // Left card: Bundled Live Receiver + Incremental Clipboard Sync toggle
         Expanded(
           child: FlCard(
             padding: const EdgeInsets.all(15),
@@ -304,7 +306,7 @@ class DashboardPage extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  active ? '实时接收已开启' : '实时接收开关',
+                  active ? '实时同步已开启' : '实时接收与同步',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -331,19 +333,25 @@ class DashboardPage extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 10),
-        // Right card: 1-tap bidirectional clipboard sync
+        // Right card: 1-tap incremental clipboard sync (bundled with Live Receiver)
         Expanded(
           child: FlCard(
             padding: const EdgeInsets.all(15),
             borderRadius: 22,
-            color: Color.alphaBlend(
-              AirClipTheme.clipboardPurple
-                  .withValues(alpha: isDark ? 0.12 : 0.06),
-              scheme.surfaceContainerLow,
-            ),
-            borderColor: AirClipTheme.clipboardPurple
-                .withValues(alpha: isDark ? 0.34 : 0.24),
-            onTap: syncingClipboard ? null : onSyncClipboard,
+            color: active
+                ? Color.alphaBlend(
+                    AirClipTheme.clipboardPurple
+                        .withValues(alpha: isDark ? 0.12 : 0.06),
+                    scheme.surfaceContainerLow,
+                  )
+                : scheme.surfaceContainerLow,
+            borderColor: active
+                ? AirClipTheme.clipboardPurple
+                    .withValues(alpha: isDark ? 0.34 : 0.24)
+                : null,
+            onTap: syncingClipboard
+                ? null
+                : (active ? onSyncClipboard : onToggleLiveReceiver),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -353,7 +361,9 @@ class DashboardPage extends StatelessWidget {
                       width: 36,
                       height: 36,
                       decoration: BoxDecoration(
-                        color: AirClipTheme.clipboardPurple
+                        color: (active
+                                ? AirClipTheme.clipboardPurple
+                                : scheme.outlineVariant)
                             .withValues(alpha: isDark ? 0.24 : 0.14),
                         borderRadius: BorderRadius.circular(12),
                       ),
@@ -365,16 +375,22 @@ class DashboardPage extends StatelessWidget {
                                 color: AirClipTheme.clipboardPurple,
                               ),
                             )
-                          : const Icon(
-                              Icons.sync_rounded,
+                          : Icon(
+                              active
+                                  ? Icons.sync_rounded
+                                  : Icons.sync_disabled_rounded,
                               size: 20,
-                              color: AirClipTheme.clipboardPurple,
+                              color: active
+                                  ? AirClipTheme.clipboardPurple
+                                  : scheme.onSurfaceVariant,
                             ),
                     ),
                     const Spacer(),
-                    const StatusPill(
-                      label: '双向',
-                      color: AirClipTheme.clipboardPurple,
+                    StatusPill(
+                      label: active ? '增量' : '可选',
+                      color: active
+                          ? AirClipTheme.clipboardPurple
+                          : scheme.outline,
                       showDot: false,
                       compact: true,
                     ),
@@ -382,18 +398,20 @@ class DashboardPage extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  syncingClipboard ? '正在同步...' : '同步剪贴板',
+                  syncingClipboard
+                      ? '正在同步...'
+                      : (active ? '同步剪贴板' : '剪贴板同步已关'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 14.5,
                     fontWeight: FontWeight.w700,
-                    color: scheme.onSurface,
+                    color: active ? scheme.onSurface : scheme.onSurfaceVariant,
                   ),
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '推送本机 & 拉取离线',
+                  active ? '仅同步新增变化' : '开启实时接收后可用',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(

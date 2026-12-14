@@ -33,8 +33,11 @@ class AirClipPrefs(context: Context) {
             themeMode = prefs.getString(KEY_THEME_MODE, "system") ?: "system",
             seedColor = prefs.getInt(KEY_SEED_COLOR, DEFAULT_SEED_COLOR),
             autoSyncClipboardOnResume = prefs.getBoolean(KEY_AUTO_SYNC_CLIPBOARD_ON_RESUME, true),
-            receiverAutoSleepMinutes = prefs.getInt(KEY_RECEIVER_AUTO_SLEEP_MINUTES, 30)
-                .let { if (it in setOf(0, 15, 30)) it else 30 }
+            receiverAutoSleepMinutes = prefs.getInt(KEY_RECEIVER_AUTO_SLEEP_MINUTES, 0)
+                .let { if (it in setOf(0, 15, 30)) it else 0 },
+            clipboardSyncEnabled = prefs.getBoolean(KEY_CLIPBOARD_SYNC_ENABLED, false),
+            relayMaxThreads = prefs.getInt(KEY_RELAY_MAX_THREADS, AirClipNet.MULTIPART_DEFAULT_WORKERS)
+                .coerceIn(AirClipNet.MULTIPART_MIN_WORKERS, AirClipNet.MULTIPART_MAX_WORKERS)
         )
     }
 
@@ -114,8 +117,51 @@ class AirClipPrefs(context: Context) {
                 editor.putInt(KEY_RECEIVER_AUTO_SLEEP_MINUTES, v)
             }
         }
+        if (updates.containsKey("clipboard_sync_enabled")) {
+            (updates["clipboard_sync_enabled"] as? Boolean)?.let {
+                editor.putBoolean(KEY_CLIPBOARD_SYNC_ENABLED, it)
+            }
+        }
+        if (updates.containsKey("relay_max_threads")) {
+            val raw = updates["relay_max_threads"]
+            val v = when (raw) {
+                is Number -> raw.toInt()
+                is String -> raw.toIntOrNull()
+                else -> null
+            }
+            if (v != null) {
+                editor.putInt(
+                    KEY_RELAY_MAX_THREADS,
+                    v.coerceIn(AirClipNet.MULTIPART_MIN_WORKERS, AirClipNet.MULTIPART_MAX_WORKERS)
+                )
+            }
+        }
         editor.apply()
         return loadConfig()
+    }
+
+    fun setClipboardSyncEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC_ENABLED, enabled).apply()
+    }
+
+    fun isClipboardSyncEnabled(): Boolean = prefs.getBoolean(KEY_CLIPBOARD_SYNC_ENABLED, false)
+
+    fun getLastSyncedClipHash(): String = prefs.getString(KEY_LAST_SYNCED_CLIP_HASH, "")?.trim().orEmpty()
+
+    fun setLastSyncedClipHash(hash: String) {
+        prefs.edit().putString(KEY_LAST_SYNCED_CLIP_HASH, hash).apply()
+    }
+
+    fun getLastRemoteClipHash(): String = prefs.getString(KEY_LAST_REMOTE_CLIP_HASH, "")?.trim().orEmpty()
+
+    fun getLastRemoteClipTimestampMs(): Long = prefs.getLong(KEY_LAST_REMOTE_CLIP_TS, 0L)
+
+    fun setLastRemoteClipState(hash: String, timestampMs: Long) {
+        prefs.edit()
+            .putString(KEY_LAST_REMOTE_CLIP_HASH, hash)
+            .putLong(KEY_LAST_REMOTE_CLIP_TS, timestampMs)
+            .putString(KEY_LAST_SYNCED_CLIP_HASH, hash)
+            .apply()
     }
 
     fun setExcludeFromRecents(enabled: Boolean) {
@@ -242,6 +288,11 @@ class AirClipPrefs(context: Context) {
         private const val KEY_SEED_COLOR = "seed_color"
         private const val KEY_AUTO_SYNC_CLIPBOARD_ON_RESUME = "auto_sync_clipboard_on_resume"
         private const val KEY_RECEIVER_AUTO_SLEEP_MINUTES = "receiver_auto_sleep_minutes"
+        private const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
+        private const val KEY_RELAY_MAX_THREADS = "relay_max_threads"
+        private const val KEY_LAST_SYNCED_CLIP_HASH = "last_synced_clip_hash"
+        private const val KEY_LAST_REMOTE_CLIP_HASH = "last_remote_clip_hash"
+        private const val KEY_LAST_REMOTE_CLIP_TS = "last_remote_clip_ts"
         private const val KEY_CACHED_DEVICES = "cached_devices_json"
         private const val KEY_HISTORY = "history_json"
         private const val MAX_HISTORY_ITEMS = 120
