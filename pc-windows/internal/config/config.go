@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -91,6 +92,16 @@ func GenerateDeviceID() string {
 	return "win-" + hex.EncodeToString(b[:])
 }
 
+// GenerateToken generates a 32-character URL-safe random token
+// (24 cryptographically random bytes encoded with base64.RawURLEncoding).
+func GenerateToken() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "airclip-fallback-token-000000000"
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
 // DefaultConfig creates a fresh config with sensible defaults.
 func DefaultConfig() Config {
 	host, err := os.Hostname()
@@ -101,7 +112,7 @@ func DefaultConfig() Config {
 		DeviceID:               GenerateDeviceID(),
 		DeviceName:             strings.TrimSpace(host),
 		ServerURL:              "",
-		Token:                  "",
+		Token:                  GenerateToken(),
 		LANPort:                DefaultLANPort,
 		BatchMode:              DefaultBatchMode,
 		SingleImageMode:        DefaultSingleImageMode,
@@ -130,6 +141,9 @@ func (c *Config) Normalize() {
 	}
 	c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
 	c.Token = strings.TrimSpace(c.Token)
+	if c.Token == "" {
+		c.Token = GenerateToken()
+	}
 	c.DefaultTargetID = strings.TrimSpace(c.DefaultTargetID)
 
 	if c.LANPort <= 0 || c.LANPort > 65535 {

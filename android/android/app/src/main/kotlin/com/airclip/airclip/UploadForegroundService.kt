@@ -533,7 +533,7 @@ class UploadForegroundService : Service() {
                     totalBytes = if (knownTotalBytes > 0) knownTotalBytes else transferredTotal,
                     kind = primaryKind,
                     summary = batchSummary,
-                    error = "局域网直连不可达且未配置公网服务器",
+                    error = "纯局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi 且电脑端 AirClip 正在运行",
                     startMs = startMs
                 )
                 return
@@ -765,19 +765,55 @@ class UploadForegroundService : Service() {
             if (config.manualLanAddr.isNotBlank()) add(config.manualLanAddr)
         }.distinct()
 
-        val lanProbe = if (candidateAddrs.isNotEmpty() && chosen.lanCertFp.length == 64) {
+        var activeChosen = chosen
+        var lanProbe = if (candidateAddrs.isNotEmpty() && activeChosen.lanCertFp.length == 64) {
             AirClipNet.probeLanAddresses(
                 lanAddrs = candidateAddrs,
-                certFp = chosen.lanCertFp,
+                certFp = activeChosen.lanCertFp,
                 token = config.token,
-                expectedDeviceId = chosen.deviceId,
+                expectedDeviceId = activeChosen.deviceId,
                 timeoutMs = config.lanProbeTimeoutMs
             )
         } else {
             null
         }
 
-        return ResolvedRoute(chosen, lanProbe?.addr, vpsFresh)
+        // 5. In pure-LAN mode (or when cached LAN IP became stale due to DHCP change),
+        // actively run UDP 18444 discovery to locate the PC's fresh LAN IP and re-probe once.
+        if (lanProbe == null && config.normalizedServerUrl().isEmpty() && config.token.isNotBlank()) {
+            val freshUdp = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 650)
+                .filter { it.deviceId != config.deviceId }
+            if (freshUdp.isNotEmpty()) {
+                val mergedMap = LinkedHashMap<String, DeviceInfo>()
+                remoteDevices.forEach { mergedMap[it.deviceId] = it }
+                freshUdp.forEach { u ->
+                    val existing = mergedMap[u.deviceId]
+                    mergedMap[u.deviceId] = if (existing != null) {
+                        existing.copy(
+                            online = true,
+                            lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
+                            lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp },
+                            lastSeen = u.lastSeen
+                        )
+                    } else u
+                }
+                val updatedList = mergedMap.values.toList()
+                prefs.saveCachedDevices(updatedList)
+                val refreshed = pickTarget(updatedList, preferredTargetId, config.defaultTargetId)
+                if (refreshed != null && refreshed.lanCertFp.length == 64 && refreshed.lanAddrs.isNotEmpty()) {
+                    activeChosen = refreshed
+                    lanProbe = AirClipNet.probeLanAddresses(
+                        lanAddrs = refreshed.lanAddrs,
+                        certFp = refreshed.lanCertFp,
+                        token = config.token,
+                        expectedDeviceId = refreshed.deviceId,
+                        timeoutMs = config.lanProbeTimeoutMs
+                    )
+                }
+            }
+        }
+
+        return ResolvedRoute(activeChosen, lanProbe?.addr, vpsFresh)
     }
 
     private fun pickTarget(

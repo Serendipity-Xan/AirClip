@@ -420,22 +420,29 @@ class DashboardPage extends StatelessWidget {
 
     if (!config.isConfigured) {
       statusColor = AirClipTheme.offlineAmber;
-      statusLabel = '未配置';
-      headline = '尚未配对电脑端';
-      detail = '前往「设置」扫码或粘贴 airclip://pair 配对链接即可开始使用';
+      statusLabel = '未配对';
+      headline = '扫码直连电脑（无需服务器）';
+      detail = '打开电脑端 AirClip 右键「显示配对二维码」，扫码即可同一 Wi-Fi 极速直传，也可在设置里填入自建服务器跨网使用';
     } else if (target != null && target.lanReachable) {
       statusColor = AirClipTheme.lanGreen;
-      statusLabel = '局域网直连就绪';
+      statusLabel = config.isPureLanMode ? '纯局域网直连' : '局域网直连就绪';
       headline = target.name;
-      detail =
-          '局域网 HTTPS 证书指纹已验证 (${target.lanLatencyMs}ms) · 优先局域网极速直传';
-    } else if (lastProbe?.vpsReachable == true || (target != null && target.online)) {
+      detail = config.isPureLanMode
+          ? '同 Wi-Fi 免服务器直连已就绪 (${target.lanLatencyMs}ms) · TLS 指纹加密 + UDP 自动发现'
+          : '局域网 HTTPS 证书指纹已验证 (${target.lanLatencyMs}ms) · 优先局域网极速直传';
+    } else if (!config.isPureLanMode &&
+        (lastProbe?.vpsReachable == true || (target != null && target.online))) {
       statusColor = AirClipTheme.p2pTeal;
       statusLabel = 'P2P 国内直连就绪';
       headline = target?.name ?? '公网极速通道就绪';
       detail = lastProbe != null && lastProbe!.vpsLatencyMs >= 0
           ? '信令在线 (${lastProbe!.vpsLatencyMs}ms) · 自动按 LAN → P2P 国内直连 → 多路并发中转路由'
           : '已连接公网信令 · 传输时优先尝试局域网与 P2P 国内直连';
+    } else if (config.isPureLanMode) {
+      statusColor = AirClipTheme.offlineAmber;
+      statusLabel = '纯局域网待探测';
+      headline = target?.name ?? '同一 Wi-Fi 自动发现';
+      detail = '请确认手机与电脑在同一 Wi-Fi 且电脑端 AirClip 正在运行，点「检测连接」自动发现局域网设备';
     } else {
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '待探测 / 离线';
@@ -524,7 +531,20 @@ class DashboardPage extends StatelessWidget {
               color: scheme.onSurfaceVariant,
             ),
           ),
-          if (config.isConfigured) ...[
+          if (!config.isConfigured) ...[
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: onOpenPairing,
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                    label: const Text('扫码直连电脑'),
+                  ),
+                ),
+              ],
+            ),
+          ] else ...[
             const SizedBox(height: 14),
             Wrap(
               spacing: 8,
@@ -533,18 +553,21 @@ class DashboardPage extends StatelessWidget {
               children: [
                 if (lastRecord != null && lastRecord!.route != 'failed')
                   _buildLastRouteBadge(lastRecord!),
-                const _MiniMetaChip(
-                  icon: Icons.bolt_rounded,
-                  text: 'LAN → P2P → 多路中转',
-                ),
                 _MiniMetaChip(
-                  icon: Icons.dns_rounded,
-                  text: config.serverUrl.isNotEmpty
-                      ? config.serverUrl
-                          .replaceFirst('https://', '')
-                          .replaceFirst('http://', '')
-                      : '仅局域网模式',
+                  icon: config.isPureLanMode
+                      ? Icons.wifi_tethering_rounded
+                      : Icons.bolt_rounded,
+                  text: config.isPureLanMode
+                      ? '纯局域网模式（免服务器）'
+                      : 'LAN → P2P → 多路中转',
                 ),
+                if (config.serverUrl.isNotEmpty)
+                  _MiniMetaChip(
+                    icon: Icons.dns_rounded,
+                    text: config.serverUrl
+                        .replaceFirst('https://', '')
+                        .replaceFirst('http://', ''),
+                  ),
                 _MiniMetaChip(
                   icon: Icons.timer_outlined,
                   text: 'LAN 探测 ${config.lanProbeTimeoutMs}ms',

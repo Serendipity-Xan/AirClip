@@ -44,6 +44,7 @@ class ReceiverForegroundService : Service() {
     private val isActive = AtomicBoolean(false)
 
     private var lanServer: LanHttpsReceiverServer? = null
+    private var udpDiscoveryResponder: LanUdpDiscoveryResponder? = null
     private var okHttpClient: OkHttpClient? = null
     private var webSocket: WebSocket? = null
     private var certFp: String = ""
@@ -120,6 +121,17 @@ class ReceiverForegroundService : Service() {
             )
             val port = server.start(LanHttpsReceiverServer.DEFAULT_LAN_PORT)
             lanServer = server
+
+            val udpResponder = LanUdpDiscoveryResponder(
+                context = applicationContext,
+                tokenProvider = { prefs.loadConfig().token },
+                deviceIdProvider = { prefs.loadConfig().deviceId },
+                deviceNameProvider = { prefs.loadConfig().deviceName },
+                certFpProvider = { certFp },
+                lanPortProvider = { lanServer?.boundPort ?: port }
+            )
+            udpResponder.start(AirClipNet.UDP_DISCOVERY_PORT)
+            udpDiscoveryResponder = udpResponder
 
             val localIps = AirClipNet.collectLocalLanIpv4Addresses()
             lanAddrs = localIps.map { "$it:$port" }
@@ -405,6 +417,12 @@ class ReceiverForegroundService : Service() {
         } catch (_: Exception) {
         }
         webSocket = null
+
+        try {
+            udpDiscoveryResponder?.stop()
+        } catch (_: Exception) {
+        }
+        udpDiscoveryResponder = null
 
         try {
             lanServer?.stop()

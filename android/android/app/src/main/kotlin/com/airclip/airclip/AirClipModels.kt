@@ -1,8 +1,8 @@
 package com.airclip.airclip
 
-import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
 
 data class DeviceInfo(
     val deviceId: String,
@@ -84,7 +84,7 @@ data class AirClipConfig(
     val receiverAutoSleepMinutes: Int = 30
 ) {
     val isConfigured: Boolean
-        get() = token.isNotBlank() && (serverUrl.isNotBlank() || manualLanAddr.isNotBlank())
+        get() = token.trim().isNotEmpty()
 
     fun normalizedServerUrl(): String = serverUrl.trim().trimEnd('/')
 
@@ -227,22 +227,38 @@ data class PairingPayload(
         fun parse(raw: String): PairingPayload? {
             val trimmed = raw.trim()
             if (!trimmed.startsWith("airclip://", ignoreCase = true)) return null
-            val uri = try {
-                Uri.parse(trimmed)
-            } catch (_: Exception) {
-                return null
-            }
-            if (!uri.scheme.equals("airclip", ignoreCase = true)) return null
-            if (!uri.host.equals("pair", ignoreCase = true)) return null
+            val afterScheme = trimmed.substring("airclip://".length)
+            val qIdx = afterScheme.indexOf('?')
+            if (qIdx < 0) return null
 
-            val url = uri.getQueryParameter("url")?.trim()?.trimEnd('/') ?: ""
-            val token = uri.getQueryParameter("token")?.trim() ?: ""
+            val hostAndPath = afterScheme.substring(0, qIdx).substringBefore('#')
+            val host = hostAndPath.substringBefore('/').trim()
+            if (!host.equals("pair", ignoreCase = true)) return null
+
+            val rawQuery = afterScheme.substring(qIdx + 1).substringBefore('#')
+            val params = LinkedHashMap<String, String>()
+            if (rawQuery.isNotEmpty()) {
+                for (segment in rawQuery.split('&')) {
+                    if (segment.isEmpty()) continue
+                    val eq = segment.indexOf('=')
+                    val rawKey = if (eq >= 0) segment.substring(0, eq) else segment
+                    val rawVal = if (eq >= 0) segment.substring(eq + 1) else ""
+                    val key = decodeQueryComponent(rawKey)
+                    val value = decodeQueryComponent(rawVal)
+                    if (key.isNotEmpty() && !params.containsKey(key)) {
+                        params[key] = value
+                    }
+                }
+            }
+
+            val url = params["url"]?.trim()?.trimEnd('/') ?: ""
+            val token = params["token"]?.trim() ?: ""
             if (token.isBlank()) return null
 
-            val targetId = uri.getQueryParameter("target_id")?.trim() ?: ""
-            val targetName = uri.getQueryParameter("target_name")?.trim() ?: ""
-            val lan = uri.getQueryParameter("lan")?.trim() ?: ""
-            val fp = uri.getQueryParameter("fp")?.trim()?.lowercase() ?: ""
+            val targetId = params["target_id"]?.trim() ?: ""
+            val targetName = params["target_name"]?.trim() ?: ""
+            val lan = params["lan"]?.trim() ?: ""
+            val fp = params["fp"]?.trim()?.lowercase() ?: ""
 
             return PairingPayload(
                 serverUrl = url,
@@ -252,6 +268,15 @@ data class PairingPayload(
                 lanAddr = lan,
                 certFp = fp
             )
+        }
+
+        private fun decodeQueryComponent(raw: String): String {
+            if (raw.isEmpty()) return ""
+            return try {
+                URLDecoder.decode(raw, "UTF-8")
+            } catch (_: Exception) {
+                raw
+            }
         }
     }
 }

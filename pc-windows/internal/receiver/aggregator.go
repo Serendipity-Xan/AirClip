@@ -22,6 +22,7 @@ const (
 // DeliveryEvent describes a completed clipboard write for notifications/logging.
 type DeliveryEvent struct {
 	BatchID        string
+	FromDeviceID   string
 	FromDeviceName string
 	Mode           string // "lan" | "p2p" | "stream" | "offline"
 	SyncSource     string // "share" | "clipboard"
@@ -306,6 +307,7 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 	first := items[0]
 	event := DeliveryEvent{
 		BatchID:        batchID,
+		FromDeviceID:   first.meta.FromDeviceID,
 		FromDeviceName: first.meta.FromDeviceName,
 		Mode:           first.meta.Mode,
 		SyncSource:     first.meta.SyncSource,

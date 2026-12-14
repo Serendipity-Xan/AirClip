@@ -129,6 +129,8 @@ type pairPageData struct {
 	DeviceID     string
 	ServerURL    string
 	Configured   bool
+	LANReady     bool
+	HasServer    bool
 	LANAddrs     []string
 	PrimaryLAN   string
 	CertFP       string
@@ -155,11 +157,18 @@ func (u *WebUI) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hasToken := strings.TrimSpace(cfg.Token) != ""
+	hasServer := strings.TrimSpace(cfg.ServerURL) != ""
+	lanReady := hasToken && !hasServer && primaryLAN != ""
+	configured := hasToken && (hasServer || primaryLAN != "")
+
 	data := pairPageData{
 		DeviceName:   cfg.DeviceName,
 		DeviceID:     cfg.DeviceID,
 		ServerURL:    cfg.ServerURL,
-		Configured:   cfg.ServerURL != "" && cfg.Token != "",
+		Configured:   configured,
+		LANReady:     lanReady,
+		HasServer:    hasServer,
 		LANAddrs:     lanAddrs,
 		PrimaryLAN:   primaryLAN,
 		CertFP:       u.certFP,
@@ -277,6 +286,7 @@ var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
   .card { width:100%; max-width:560px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.35); }
   h1 { margin:0 0 6px; font-size:22px; }
   .sub { color:var(--muted); font-size:13px; margin:0 0 20px; }
+  .ok { background:rgba(16,185,129,.15); border:1px solid rgba(16,185,129,.45); color:#6ee7b7; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:18px; }
   .warn { background:rgba(245,158,11,.15); border:1px solid rgba(245,158,11,.45); color:#fde68a; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:18px; }
   .warn a { color:#fff; font-weight:600; }
   .qr-wrap { background:#fff; border-radius:14px; padding:16px; width:fit-content; margin:0 auto 20px; }
@@ -300,16 +310,18 @@ var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
 <body>
   <div class="card">
     <h1>AirClip 手机扫码配对</h1>
-    <p class="sub">使用 AirClip Android 客户端扫描下方二维码，即可自动导入服务器、密钥与局域网直连证书指纹。</p>
-    {{if not .Configured}}
-    <div class="warn">尚未配置公网服务器地址或共享密钥，请先前往 <a href="{{.ConfigLink}}">配置服务器与密钥</a> 后刷新本页。</div>
+    <p class="sub">使用 AirClip Android 客户端扫描下方二维码，即可自动导入配对密钥与局域网直连证书指纹（无需服务器即可局域网直连）。</p>
+    {{if .LANReady}}
+    <div class="ok">纯局域网直连模式已就绪（无需服务器，直接用手机扫码即可配对）</div>
+    {{else if not .Configured}}
+    <div class="warn">未检测到可用局域网 IP 且尚未配置中转服务器，请连接局域网后刷新本页，或前往 <a href="{{.ConfigLink}}">配置服务器与密钥</a>。</div>
     {{end}}
     <div class="qr-wrap">
       <img src="{{.QRDataURI}}" alt="AirClip Pair QR Code">
     </div>
     <div class="meta">
       <div class="row"><span class="k">本机名称 / ID</span><span class="v">{{.DeviceName}} ({{.DeviceID}})</span></div>
-      <div class="row"><span class="k">服务器地址</span><span class="v">{{if .ServerURL}}{{.ServerURL}}{{else}}未配置{{end}}</span></div>
+      <div class="row"><span class="k">服务器地址</span><span class="v">{{if .ServerURL}}{{.ServerURL}}{{else}}纯局域网直连（未配置中转服务器）{{end}}</span></div>
       <div class="row"><span class="k">局域网直连地址</span><span class="v">{{if .PrimaryLAN}}{{.PrimaryLAN}}{{else}}未检测到局域网 IP{{end}}</span></div>
       <div class="row"><span class="k">TLS 证书指纹</span><span class="v">{{.CertFP}}</span></div>
     </div>
@@ -382,15 +394,15 @@ var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
 <body>
   <div class="card">
     <h1>AirClip 服务器与接收设置</h1>
-    <p class="sub">保存后会立即写入配置文件并自动重连服务器，无需重启客户端。</p>
+    <p class="sub">保存后会立即写入配置文件并自动生效，无需重启客户端。</p>
     {{if .Saved}}<div class="ok">配置已保存并立即生效！你可以前往 <a class="link" href="{{.PairLink}}">配对二维码页面</a> 供手机扫码。</div>{{end}}
     {{if .ErrorMsg}}<div class="err">{{.ErrorMsg}}</div>{{end}}
     <form method="POST" action="/config?k={{.Secret}}">
       <input type="hidden" name="k" value="{{.Secret}}">
       <div class="field">
-        <label>中转服务器地址 (server_url)</label>
-        <input name="server_url" type="url" placeholder="https://clip.example.com/airclip" value="{{.Config.ServerURL}}">
-        <div class="hint">不带末尾斜杠，例如 https://clip.example.com/airclip 或 http://127.0.0.1:18080</div>
+        <label>中转服务器地址（可选，留空为纯局域网直连模式）</label>
+        <input name="server_url" type="url" placeholder="留空即纯局域网直连；跨网传输可填 https://clip.example.com/airclip" value="{{.Config.ServerURL}}">
+        <div class="hint">可选：留空即可在同一 Wi-Fi / 局域网内扫码直连；如需公网跨网传输，填写不带末尾斜杠的地址（例如 https://clip.example.com/airclip）</div>
       </div>
       <div class="field">
         <label>集群共享密钥 (token)</label>

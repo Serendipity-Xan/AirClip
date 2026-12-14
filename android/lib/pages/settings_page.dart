@@ -152,7 +152,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _serverCtrl,
                   keyboardType: TextInputType.url,
                   decoration: const InputDecoration(
-                    labelText: '服务器地址 (Server URL)',
+                    labelText: '服务器地址（可选，留空为纯局域网直连）',
                     hintText: 'https://clip.example.com/airclip',
                     prefixIcon: Icon(Icons.cloud_outlined),
                   ),
@@ -162,7 +162,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _tokenCtrl,
                   obscureText: _obscureToken,
                   decoration: InputDecoration(
-                    labelText: '集群密钥 (Token)',
+                    labelText: '共享密钥 (Token · 扫码自动填入)',
                     hintText: '32 位以上共享密钥',
                     prefixIcon: const Icon(Icons.key_rounded),
                     suffixIcon: IconButton(

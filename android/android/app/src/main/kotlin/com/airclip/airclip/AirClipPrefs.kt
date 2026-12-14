@@ -125,34 +125,42 @@ class AirClipPrefs(context: Context) {
     fun isExcludeFromRecents(): Boolean = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
 
     fun applyPairing(payload: PairingPayload): AirClipConfig {
-        val current = loadConfig()
         val editor = prefs.edit()
-        if (payload.serverUrl.isNotBlank()) {
-            editor.putString(KEY_SERVER_URL, payload.serverUrl.trimEnd('/'))
-        }
+        // Always write serverUrl (including empty string) so scanning a pure-LAN QR cleanly clears old serverUrl.
+        editor.putString(KEY_SERVER_URL, payload.serverUrl.trim().trimEnd('/'))
         if (payload.token.isNotBlank()) {
-            editor.putString(KEY_TOKEN, payload.token)
+            editor.putString(KEY_TOKEN, payload.token.trim())
         }
-        if (payload.lanAddr.isNotBlank() && current.manualLanAddr.isBlank()) {
-            editor.putString(KEY_MANUAL_LAN_ADDR, payload.lanAddr)
+        if (payload.lanAddr.isNotBlank()) {
+            editor.putString(KEY_MANUAL_LAN_ADDR, payload.lanAddr.trim())
         }
         if (payload.targetId.isNotBlank()) {
-            editor.putString(KEY_DEFAULT_TARGET_ID, payload.targetId)
+            editor.putString(KEY_DEFAULT_TARGET_ID, payload.targetId.trim())
         }
         editor.apply()
 
         if (payload.targetId.isNotBlank()) {
             val existing = getCachedDevices().toMutableList()
-            val idx = existing.indexOfFirst { it.deviceId == payload.targetId }
-            val addrs = if (payload.lanAddr.isNotBlank()) listOf(payload.lanAddr) else emptyList()
+            val targetId = payload.targetId.trim()
+            val idx = existing.indexOfFirst { it.deviceId == targetId }
+            val trimmedLan = payload.lanAddr.trim()
+            val addrs = if (trimmedLan.isNotEmpty()) listOf(trimmedLan) else emptyList()
+            val resolvedName = payload.targetName.trim().ifBlank {
+                if (idx >= 0) existing[idx].name else "My-PC"
+            }
             val paired = DeviceInfo(
-                deviceId = payload.targetId,
-                name = payload.targetName.ifBlank { "My-PC" },
-                platform = "windows",
-                online = true,
+                deviceId = targetId,
+                name = resolvedName,
+                platform = if (idx >= 0) existing[idx].platform else "windows",
+                online = false,
                 lanAddrs = if (idx >= 0) (addrs + existing[idx].lanAddrs).distinct() else addrs,
-                lanCertFp = payload.certFp.ifBlank { if (idx >= 0) existing[idx].lanCertFp else "" },
-                lastSeen = System.currentTimeMillis() / 1000L
+                lanCertFp = payload.certFp.trim().lowercase().ifBlank {
+                    if (idx >= 0) existing[idx].lanCertFp else ""
+                },
+                lastSeen = System.currentTimeMillis() / 1000L,
+                lanReachable = false,
+                lanLatencyMs = -1L,
+                bestLanAddr = trimmedLan
             )
             if (idx >= 0) existing[idx] = paired else existing.add(0, paired)
             saveCachedDevices(existing)

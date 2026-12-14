@@ -1,15 +1,21 @@
 package lan
 
 import (
+	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
@@ -32,6 +38,235 @@ func ComputeReplySig(token, nonceHex, deviceID, certFP string) string {
 	mac := hmac.New(sha256.New, []byte(token))
 	mac.Write([]byte("reply:" + nonceHex + ":" + deviceID + ":" + certFP))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyReplySig validates a DiscoveryReply signature in constant time.
+func VerifyReplySig(token, nonceHex, deviceID, certFP, gotSig string) bool {
+	if token == "" || nonceHex == "" || deviceID == "" {
+		return false
+	}
+	gotHex := strings.ToLower(strings.TrimSpace(gotSig))
+	if len(gotHex) != 64 {
+		return false
+	}
+	gotMAC, err := hex.DecodeString(gotHex)
+	if err != nil {
+		return false
+	}
+	expectedMAC, _ := hex.DecodeString(ComputeReplySig(token, nonceHex, deviceID, certFP))
+	return hmac.Equal(gotMAC, expectedMAC)
+}
+
+// DiscoverPeers actively probes LAN peers on UDP port (default 18444) by sending
+// AIRCLIP_DISCOVER_V1:<nonce>:<hmac> to 255.255.255.255 and all local IPv4 subnet
+// broadcast addresses, verifies each reply's nonce and HMAC signature in constant time,
+// and returns discovered DeviceInfo entries. Callers should filter out their own DeviceID.
+func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Duration) []protocol.DeviceInfo {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil
+	}
+	if port <= 0 || port > 65535 {
+		port = DefaultDiscoveryPort
+	}
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	var nonceBytes [8]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return nil
+	}
+	nonceHex := hex.EncodeToString(nonceBytes[:])
+	packet := []byte(fmt.Sprintf("%s:%s:%s", DiscoverPrefix, nonceHex, ComputeDiscoverHMAC(token, nonceHex)))
+
+	conn, err := net.ListenPacket("udp4", ":0")
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetReadDeadline(time.Now())
+		case <-stopWatch:
+		}
+	}()
+
+	for _, target := range discoveryTargetAddrs(port) {
+		_, _ = conn.WriteTo(packet, target)
+	}
+
+	peersByID := make(map[string]*protocol.DeviceInfo)
+	buf := make([]byte, 4096)
+	for {
+		n, remoteAddr, err := conn.ReadFrom(buf)
+		if err != nil {
+			break
+		}
+		var reply protocol.DiscoveryReply
+		if err := json.Unmarshal(buf[:n], &reply); err != nil {
+			continue
+		}
+		reply.DeviceID = strings.TrimSpace(reply.DeviceID)
+		if reply.DeviceID == "" || reply.LANPort <= 0 || reply.LANPort > 65535 {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(reply.Nonce), []byte(nonceHex)) != 1 {
+			continue
+		}
+		if !VerifyReplySig(token, nonceHex, reply.DeviceID, reply.LANCertFP, reply.Sig) {
+			continue
+		}
+
+		remoteIP := extractRemoteIPv4(remoteAddr)
+		if remoteIP == "" {
+			continue
+		}
+		lanAddr := net.JoinHostPort(remoteIP, strconv.Itoa(reply.LANPort))
+		now := time.Now().Unix()
+
+		if existing, ok := peersByID[reply.DeviceID]; ok {
+			existing.LANAddrs = appendUniqueLANAddr(existing.LANAddrs, lanAddr)
+			if existing.LANCertFP == "" && reply.LANCertFP != "" {
+				existing.LANCertFP = strings.ToLower(strings.TrimSpace(reply.LANCertFP))
+			}
+			if existing.Name == "" || existing.Name == existing.DeviceID {
+				if name := strings.TrimSpace(reply.Name); name != "" {
+					existing.Name = name
+				}
+			}
+			existing.LastSeen = now
+			continue
+		}
+
+		name := strings.TrimSpace(reply.Name)
+		if name == "" {
+			name = reply.DeviceID
+		}
+		peersByID[reply.DeviceID] = &protocol.DeviceInfo{
+			DeviceID:  reply.DeviceID,
+			Name:      name,
+			Platform:  strings.TrimSpace(reply.Platform),
+			Online:    true,
+			LANAddrs:  []string{lanAddr},
+			LANCertFP: strings.ToLower(strings.TrimSpace(reply.LANCertFP)),
+			LastSeen:  now,
+		}
+	}
+
+	out := make([]protocol.DeviceInfo, 0, len(peersByID))
+	for _, p := range peersByID {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].DeviceID < out[j].DeviceID
+	})
+	return out
+}
+
+func discoveryTargetAddrs(port int) []*net.UDPAddr {
+	seen := make(map[string]struct{})
+	var out []*net.UDPAddr
+	addIP := func(ip net.IP) {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return
+		}
+		key := ip4.String()
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, &net.UDPAddr{IP: append(net.IP(nil), ip4...), Port: port})
+	}
+
+	addIP(net.IPv4bcast)
+
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 ||
+				iface.Flags&net.FlagLoopback != 0 ||
+				iface.Flags&net.FlagPointToPoint != 0 ||
+				isVirtualAdapterName(iface.Name) {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				ipNet, ok := addr.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ip4 := ipNet.IP.To4()
+				if ip4 == nil || !isUsableLANIPv4(ip4) || len(ipNet.Mask) != net.IPv4len {
+					continue
+				}
+				bcast := make(net.IP, net.IPv4len)
+				for i := 0; i < net.IPv4len; i++ {
+					bcast[i] = ip4[i] | ^ipNet.Mask[i]
+				}
+				if bcast.Equal(ip4) {
+					continue
+				}
+				addIP(bcast)
+			}
+		}
+	}
+
+	// Include loopback so loopback-bound responders (such as unit tests or local emulators) reply too.
+	addIP(net.IPv4(127, 0, 0, 1))
+	return out
+}
+
+func extractRemoteIPv4(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr.IP != nil {
+		if ip4 := udpAddr.IP.To4(); ip4 != nil {
+			return ip4.String()
+		}
+		return udpAddr.IP.String()
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
+func appendUniqueLANAddr(addrs []string, candidate string) []string {
+	for _, a := range addrs {
+		if a == candidate {
+			return addrs
+		}
+	}
+	// Prefer non-loopback LAN addresses before loopback addresses.
+	host, _, err := net.SplitHostPort(candidate)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() {
+			return append([]string{candidate}, addrs...)
+		}
+	}
+	return append(addrs, candidate)
 }
 
 // VerifyDiscoverPacket validates an incoming UDP discovery payload:

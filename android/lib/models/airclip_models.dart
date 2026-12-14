@@ -31,9 +31,9 @@ class AirClipConfig {
   final bool autoSyncClipboardOnResume;
   final int receiverAutoSleepMinutes;
 
-  bool get isConfigured =>
-      token.trim().isNotEmpty &&
-      (serverUrl.trim().isNotEmpty || manualLanAddr.trim().isNotEmpty);
+  bool get isConfigured => token.trim().isNotEmpty;
+
+  bool get isPureLanMode => isConfigured && serverUrl.trim().isEmpty;
 
   Color get seedColor => Color(seedColorValue);
 

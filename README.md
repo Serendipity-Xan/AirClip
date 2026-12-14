@@ -56,21 +56,20 @@ flowchart LR
 
 ### 快速开始
 
-1. **下载安装包**：前往 [Releases](https://github.com/Serendipity-Xan/AirClip/releases) 下载：
-   - 服务端：`airclip-server-linux-amd64`（或使用 [deploy/](deploy/) 中的 Docker Compose / Systemd / Nginx 模板）
-   - 电脑端：`AirClip-windows-amd64.exe`
-   - 手机端：`AirClip-android-arm64-v8a.apk`
-2. **部署服务端**（Linux 推荐 Systemd + Nginx/Caddy 反代 HTTPS，务必在 Nginx 中设置 `client_max_body_size 0; proxy_request_buffering off; proxy_buffering off;`，完整配置见 [deploy/nginx-airclip-location.conf](deploy/nginx-airclip-location.conf)）：
+#### 方式 A：纯局域网直连（无需自建服务器，2 步开箱即用）
+1. 前往 [Releases](https://github.com/Serendipity-Xan/AirClip/releases) 下载 `AirClip-windows-amd64.exe` 和 `AirClip-android-arm64-v8a.apk`。
+2. 电脑双击运行 `AirClip-windows-amd64.exe`（首次启动会自动生成 32 位局域网安全密钥），右键系统托盘 → **显示配对二维码**；手机打开 AirClip 点 **扫码直连电脑** 扫一下即可同一 Wi-Fi 满速互传！（支持 UDP `18444` 自动发现，换 IP 也能自动重连；手机开启「实时接收」即可双向互传）
+
+#### 方式 B：局域网 + 公网 P2P / 自建中转（跨网可用）
+1. 下载服务端 `airclip-server-linux-amd64`（或使用 [deploy/](deploy/) 中的 Docker Compose / Systemd / Nginx 模板，务必在 Nginx 中设置 `client_max_body_size 0; proxy_request_buffering off; proxy_buffering off;`，完整配置见 [deploy/nginx-airclip-location.conf](deploy/nginx-airclip-location.conf)）：
    ```bash
    export AIRCLIP_LISTEN=127.0.0.1:18080
    export AIRCLIP_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
    export AIRCLIP_DATA_DIR=/var/lib/airclip
    ./airclip-server-linux-amd64
    ```
-3. **配对使用**：
-   - 运行 `AirClip.exe`，右键系统托盘 → **配置服务器与密钥**，填入服务端 HTTPS 地址与 `AIRCLIP_TOKEN`；
-   - 右键托盘 → **显示配对二维码**；
-   - 手机安装打开 **AirClip** →「设置」→ **扫码配对** 扫描电脑二维码即可开始使用！
+2. 电脑右键托盘 → **配置服务器与密钥**，填入服务端 HTTPS 地址与 `AIRCLIP_TOKEN`；
+3. 右键托盘 → **显示配对二维码**，手机扫码一键同步全部配置！
 
 ### 从源码构建
 
@@ -122,9 +121,12 @@ flutter build apk --release --split-per-abi
 
 ### Quick Start
 
-1. Download binaries from [GitHub Releases](https://github.com/Serendipity-Xan/AirClip/releases) (`airclip-server-linux-amd64`, `AirClip-windows-amd64.exe`, `AirClip-android-arm64-v8a.apk`).
-2. Run `airclip-server` behind Nginx or Caddy with HTTPS and unbuffered streaming (see [deploy/](deploy/) for ready-to-use Systemd, Docker Compose, Nginx, and Caddy templates).
-3. Launch `AirClip.exe`, configure your server URL & shared token via the system tray menu, open **Show Pairing QR Code**, and scan it from the Android app to pair in one tap.
+- **Zero-Server Pure LAN (2 steps, no VPS needed)**:
+  1. Download `AirClip-windows-amd64.exe` and `AirClip-android-arm64-v8a.apk` from [GitHub Releases](https://github.com/Serendipity-Xan/AirClip/releases).
+  2. Launch `AirClip-windows-amd64.exe` (auto-generates a 32-char LAN secret on first run), right-click tray → **Show Pairing QR Code**, and scan with the Android app to connect directly over Wi-Fi (with TLS cert pinning & UDP `18444` auto-discovery).
+- **LAN + WAN P2P / Self-Hosted Relay**:
+  1. Run `airclip-server-linux-amd64` behind Nginx or Caddy with HTTPS and unbuffered streaming (see [deploy/](deploy/)).
+  2. Configure your server URL & shared token in the Windows tray settings, then scan the Pairing QR Code from Android.
 
 ### Protocol & Documentation
 

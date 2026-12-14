@@ -113,7 +113,7 @@ data class RefreshSummary(
 
 object AirClipNet {
     private const val STREAM_BUFFER_SIZE = 65536
-    private const val UDP_DISCOVERY_PORT = 18444
+    const val UDP_DISCOVERY_PORT = 18444
     const val MULTIPART_THRESHOLD_BYTES = 524_288L // 512 KiB
     const val MULTIPART_CHUNK_SIZE = 524_288 // 512 KiB
     const val MULTIPART_MAX_WORKERS = 6
@@ -597,7 +597,8 @@ object AirClipNet {
                 vpsError = regResult.exceptionOrNull()?.message ?: "无法连接公网服务端"
             }
         } else if (config.normalizedServerUrl().isEmpty()) {
-            vpsError = "未配置服务器地址"
+            // Pure-LAN mode (no self-hosted VPS configured): not an error
+            vpsError = null
         }
 
         // 2. Always include cached remote devices if VPS failed so offline LAN still works
