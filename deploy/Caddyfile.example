@@ -1,0 +1,33 @@
+# Example 1: Mount AirClip under a subpath on an existing domain
+# Client server_url: https://example.com/airclip
+example.com {
+    # If airclip-server runs with AIRCLIP_BASE_PATH=/airclip, handle works directly;
+    # handle_path also strips /airclip cleanly.
+    handle_path /airclip/* {
+        reverse_proxy 127.0.0.1:18080 {
+            # Disable response buffering for zero-disk live stream relay
+            flush_interval -1
+            transport http {
+                read_timeout 1h
+                write_timeout 1h
+            }
+        }
+    }
+
+    # Your other site routes...
+    handle {
+        respond "OK" 200
+    }
+}
+
+# Example 2: Dedicated subdomain
+# Client server_url: https://airclip.example.com
+# airclip.example.com {
+#     reverse_proxy 127.0.0.1:18080 {
+#         flush_interval -1
+#         transport http {
+#             read_timeout 1h
+#             write_timeout 1h
+#         }
+#     }
+# }

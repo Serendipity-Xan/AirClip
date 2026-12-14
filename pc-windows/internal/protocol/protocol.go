@@ -1,0 +1,332 @@
+package protocol
+
+import (
+	"crypto/subtle"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	HeaderFromID     = "X-AirClip-From-Id"
+	HeaderFromName   = "X-AirClip-From-Name"
+	HeaderToID       = "X-AirClip-To-Id"
+	HeaderBatchID    = "X-AirClip-Batch-Id"
+	HeaderBatchIndex = "X-AirClip-Batch-Index"
+	HeaderBatchTotal = "X-AirClip-Batch-Total"
+	HeaderKind       = "X-AirClip-Kind"
+	HeaderFilename   = "X-AirClip-Filename"
+	HeaderMime       = "X-AirClip-Mime"
+	HeaderSize       = "X-AirClip-Size"
+	HeaderSyncSource = "X-AirClip-Sync-Source"
+	HeaderChunkSize  = "X-AirClip-Chunk-Size"
+	HeaderChunkCount = "X-AirClip-Chunk-Count"
+
+	SyncSourceShare     = "share"
+	SyncSourceClipboard = "clipboard"
+
+	KindImage = "image"
+	KindVideo = "video"
+	KindFile  = "file"
+	KindText  = "text"
+
+	ModeLAN     = "lan"
+	ModeP2P     = "p2p"
+	ModeStream  = "stream"
+	ModeOffline = "offline"
+
+	PlatformWindows = "windows"
+)
+
+// DeviceInfo matches PROTOCOL.md section 3.1.
+type DeviceInfo struct {
+	DeviceID  string   `json:"device_id"`
+	Name      string   `json:"name"`
+	Platform  string   `json:"platform"`
+	Online    bool     `json:"online"`
+	LANAddrs  []string `json:"lan_addrs"`
+	LANCertFP string   `json:"lan_cert_fp"`
+	LastSeen  int64    `json:"last_seen"`
+}
+
+// TransferMeta matches PROTOCOL.md section 3.2.
+type TransferMeta struct {
+	TransferID     string `json:"transfer_id"`
+	BatchID        string `json:"batch_id"`
+	BatchIndex     int    `json:"batch_index"`
+	BatchTotal     int    `json:"batch_total"`
+	FromDeviceID   string `json:"from_device_id"`
+	FromDeviceName string `json:"from_device_name"`
+	ToDeviceID     string `json:"to_device_id"`
+	Kind           string `json:"kind"`
+	Filename       string `json:"filename"`
+	MimeType       string `json:"mime_type"`
+	Size           int64  `json:"size"`
+	Mode           string `json:"mode"`
+	SyncSource     string `json:"sync_source,omitempty"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
+// WSHello is sent as the first WebSocket frame after connecting.
+type WSHello struct {
+	Type      string   `json:"type"`
+	DeviceID  string   `json:"device_id"`
+	Name      string   `json:"name"`
+	Platform  string   `json:"platform"`
+	LANAddrs  []string `json:"lan_addrs"`
+	LANCertFP string   `json:"lan_cert_fp"`
+}
+
+// WSUpdateLAN updates the server with new local LAN addresses.
+type WSUpdateLAN struct {
+	Type      string   `json:"type"`
+	LANAddrs  []string `json:"lan_addrs"`
+	LANCertFP string   `json:"lan_cert_fp"`
+}
+
+// WSServerMessage represents incoming server-to-client WebSocket messages.
+type WSServerMessage struct {
+	Type         string         `json:"type"`
+	Devices      []DeviceInfo   `json:"devices,omitempty"`
+	PendingItems []TransferMeta `json:"pending_items,omitempty"`
+	Transfer     *TransferMeta  `json:"transfer,omitempty"`
+	SessionID    string         `json:"session_id,omitempty"`
+	FromDeviceID string         `json:"from_device_id,omitempty"`
+	Candidates   []string       `json:"candidates,omitempty"`
+}
+
+// WSP2PAnswer is sent over WebSocket in response to a p2p_offer frame.
+type WSP2PAnswer struct {
+	Type       string   `json:"type"`
+	SessionID  string   `json:"session_id"`
+	Candidates []string `json:"candidates"`
+}
+
+// P2POfferRequest matches P2P_PROTOCOL.md section 2.2 POST /api/v1/p2p/offer request.
+type P2POfferRequest struct {
+	SessionID    string   `json:"session_id"`
+	FromDeviceID string   `json:"from_device_id"`
+	ToDeviceID   string   `json:"to_device_id"`
+	Candidates   []string `json:"candidates"`
+}
+
+// P2POfferResponse matches P2P_PROTOCOL.md section 2.2 POST /api/v1/p2p/offer response.
+type P2POfferResponse struct {
+	OK         bool     `json:"ok"`
+	SessionID  string   `json:"session_id,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
+	Code       string   `json:"code,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// MultipartInitResponse matches P2P_PROTOCOL.md section 4.2 POST /api/v1/relay/multipart/init response.
+type MultipartInitResponse struct {
+	OK         bool   `json:"ok"`
+	TransferID string `json:"transfer_id,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	ChunkSize  int    `json:"chunk_size,omitempty"`
+	ChunkCount int    `json:"chunk_count,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// MultipartChunkResponse matches P2P_PROTOCOL.md section 4.3 PUT /api/v1/relay/multipart/{id}/{idx} response.
+type MultipartChunkResponse struct {
+	OK         bool   `json:"ok"`
+	ChunkIndex int    `json:"chunk_index,omitempty"`
+	Bytes      int64  `json:"bytes,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// LANPingResponse matches PROTOCOL.md section 5.1 GET /api/v1/lan/ping.
+type LANPingResponse struct {
+	OK       bool   `json:"ok"`
+	DeviceID string `json:"device_id"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+}
+
+// LANPushResponse matches PROTOCOL.md section 5.1 POST /api/v1/lan/push.
+type LANPushResponse struct {
+	OK    bool   `json:"ok"`
+	Mode  string `json:"mode"`
+	Bytes int64  `json:"bytes"`
+}
+
+// DevicesResponse matches PROTOCOL.md section 4.3 GET /api/v1/devices.
+type DevicesResponse struct {
+	OK      bool         `json:"ok"`
+	Devices []DeviceInfo `json:"devices"`
+}
+
+// RelayPushResponse matches PROTOCOL.md section 4.5 POST /api/v1/relay/push.
+type RelayPushResponse struct {
+	OK         bool   `json:"ok"`
+	TransferID string `json:"transfer_id,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Bytes      int64  `json:"bytes,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// ErrorResponse is a generic JSON error payload.
+type ErrorResponse struct {
+	OK    bool   `json:"ok"`
+	Code  string `json:"code,omitempty"`
+	Error string `json:"error"`
+}
+
+// DiscoveryReply matches PROTOCOL.md section 5.2 UDP discovery response.
+type DiscoveryReply struct {
+	DeviceID  string `json:"device_id"`
+	Name      string `json:"name"`
+	Platform  string `json:"platform"`
+	LANPort   int    `json:"lan_port"`
+	LANCertFP string `json:"lan_cert_fp"`
+	Nonce     string `json:"nonce"`
+	Sig       string `json:"sig"`
+}
+
+// BearerToken extracts the bearer token from an Authorization header.
+func BearerToken(authHeader string) string {
+	authHeader = strings.TrimSpace(authHeader)
+	if len(authHeader) < 7 {
+		return ""
+	}
+	if !strings.EqualFold(authHeader[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(authHeader[7:])
+}
+
+// ConstantTimeTokenEqual compares two tokens in constant time.
+func ConstantTimeTokenEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// DecodeHeaderValue decodes UTF-8 URL-encoded header values (supporting both QueryEscape and PathEscape).
+func DecodeHeaderValue(v string) string {
+	if v == "" {
+		return ""
+	}
+	if strings.Contains(v, "%20") {
+		if decoded, err := url.PathUnescape(v); err == nil {
+			return decoded
+		}
+	}
+	if decoded, err := url.QueryUnescape(v); err == nil {
+		return decoded
+	}
+	if decoded, err := url.PathUnescape(v); err == nil {
+		return decoded
+	}
+	return v
+}
+
+// NormalizeSyncSource validates and normalizes the AirClip sync_source value.
+func NormalizeSyncSource(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case SyncSourceClipboard:
+		return SyncSourceClipboard
+	default:
+		return SyncSourceShare
+	}
+}
+
+// NormalizeKind validates and normalizes the AirClip transfer kind.
+func NormalizeKind(k string) (string, error) {
+	k = strings.ToLower(strings.TrimSpace(k))
+	switch k {
+	case KindImage, KindVideo, KindFile, KindText:
+		return k, nil
+	case "":
+		return KindFile, nil
+	default:
+		return "", fmt.Errorf("invalid kind %q", k)
+	}
+}
+
+// ParseTransferMetaFromHeaders extracts TransferMeta from X-AirClip-* HTTP headers.
+func ParseTransferMetaFromHeaders(h http.Header, mode string) (TransferMeta, error) {
+	kind, err := NormalizeKind(h.Get(HeaderKind))
+	if err != nil {
+		return TransferMeta{}, err
+	}
+
+	batchIndex := 0
+	if raw := strings.TrimSpace(h.Get(HeaderBatchIndex)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return TransferMeta{}, fmt.Errorf("invalid %s: %q", HeaderBatchIndex, raw)
+		}
+		batchIndex = n
+	}
+
+	batchTotal := 1
+	if raw := strings.TrimSpace(h.Get(HeaderBatchTotal)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return TransferMeta{}, fmt.Errorf("invalid %s: %q", HeaderBatchTotal, raw)
+		}
+		batchTotal = n
+	}
+	if batchIndex >= batchTotal {
+		return TransferMeta{}, fmt.Errorf("%s (%d) must be < %s (%d)", HeaderBatchIndex, batchIndex, HeaderBatchTotal, batchTotal)
+	}
+
+	var size int64 = -1
+	if raw := strings.TrimSpace(h.Get(HeaderSize)); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < -1 {
+			return TransferMeta{}, fmt.Errorf("invalid %s: %q", HeaderSize, raw)
+		}
+		size = n
+	}
+
+	filename := DecodeHeaderValue(strings.TrimSpace(h.Get(HeaderFilename)))
+	if filename == "" {
+		if kind == KindText {
+			filename = "clipboard.txt"
+		} else {
+			filename = "file.bin"
+		}
+	}
+
+	fromName := DecodeHeaderValue(strings.TrimSpace(h.Get(HeaderFromName)))
+	fromID := strings.TrimSpace(h.Get(HeaderFromID))
+	if fromName == "" {
+		if fromID != "" {
+			fromName = fromID
+		} else {
+			fromName = "未知设备"
+		}
+	}
+
+	batchID := strings.TrimSpace(h.Get(HeaderBatchID))
+	if batchID == "" {
+		batchID = fmt.Sprintf("b_%d", time.Now().UnixNano())
+	}
+
+	return TransferMeta{
+		BatchID:        batchID,
+		BatchIndex:     batchIndex,
+		BatchTotal:     batchTotal,
+		FromDeviceID:   fromID,
+		FromDeviceName: fromName,
+		ToDeviceID:     strings.TrimSpace(h.Get(HeaderToID)),
+		Kind:           kind,
+		Filename:       filename,
+		MimeType:       strings.TrimSpace(h.Get(HeaderMime)),
+		Size:           size,
+		Mode:           mode,
+		SyncSource:     NormalizeSyncSource(h.Get(HeaderSyncSource)),
+		CreatedAt:      time.Now().Unix(),
+	}, nil
+}

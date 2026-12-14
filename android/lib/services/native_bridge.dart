@@ -1,0 +1,241 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
+import '../models/airclip_models.dart';
+
+class NativeBridge {
+  NativeBridge._();
+
+  static const MethodChannel _method = MethodChannel('com.airclip/native');
+  static const EventChannel _events = EventChannel('com.airclip/events');
+
+  static Stream<Map<Object?, Object?>> get events =>
+      _events.receiveBroadcastStream().map((event) {
+        if (event is Map<Object?, Object?>) return event;
+        return const <Object?, Object?>{};
+      });
+
+  static Future<AirClipConfig> getConfig() async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>('getConfig');
+    if (res == null) return AirClipConfig.empty();
+    return AirClipConfig.fromMap(res);
+  }
+
+  static Future<AirClipConfig> saveConfig(Map<String, Object?> updates) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'saveConfig',
+      updates,
+    );
+    if (res == null) return AirClipConfig.empty();
+    return AirClipConfig.fromMap(res);
+  }
+
+  static Future<PairingApplyResult> parseAndApplyPairingUri(String uri) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'parseAndApplyPairingUri',
+      {'uri': uri},
+    );
+    if (res == null) {
+      return const PairingApplyResult(ok: false, error: '配对解析失败');
+    }
+    final ok = (res['ok'] as bool?) ?? false;
+    if (!ok) {
+      return PairingApplyResult(
+        ok: false,
+        error: (res['error'] as String?) ?? '无效的配对链接',
+      );
+    }
+    final cfgMap = res['config'] as Map<Object?, Object?>?;
+    final rawDevices = res['devices'] as List? ?? const [];
+    return PairingApplyResult(
+      ok: true,
+      config: cfgMap != null ? AirClipConfig.fromMap(cfgMap) : null,
+      devices: rawDevices
+          .whereType<Map<Object?, Object?>>()
+          .map(DeviceInfo.fromMap)
+          .toList(),
+      pairedTargetName: (res['paired_target_name'] as String?) ?? '',
+    );
+  }
+
+  static Future<bool> setExcludeFromRecents(bool enabled) async {
+    final res = await _method.invokeMethod<bool>(
+      'setExcludeFromRecents',
+      {'enabled': enabled},
+    );
+    return res ?? enabled;
+  }
+
+  static Future<List<DeviceInfo>> getCachedDevices() async {
+    final res = await _method.invokeMethod<List<Object?>>('getCachedDevices');
+    if (res == null) return const [];
+    return res
+        .whereType<Map<Object?, Object?>>()
+        .map(DeviceInfo.fromMap)
+        .toList();
+  }
+
+  static Future<ProbeSummary> probeAndRefreshDevices() async {
+    final res = await _method
+        .invokeMethod<Map<Object?, Object?>>('probeAndRefreshDevices');
+    if (res == null) {
+      return const ProbeSummary(
+        vpsReachable: false,
+        vpsLatencyMs: -1,
+        vpsError: '无法获取探测结果',
+        udpDiscoveredCount: 0,
+        devices: [],
+      );
+    }
+    return ProbeSummary.fromMap(res);
+  }
+
+  static Future<List<TransferRecord>> getHistory() async {
+    final res = await _method.invokeMethod<List<Object?>>('getHistory');
+    if (res == null) return const [];
+    return res
+        .whereType<Map<Object?, Object?>>()
+        .map(TransferRecord.fromMap)
+        .toList();
+  }
+
+  static Future<void> clearHistory() async {
+    await _method.invokeMethod<void>('clearHistory');
+  }
+
+  static Future<Map<Object?, Object?>> sendText(
+    String text, {
+    String? targetDeviceId,
+    String syncSource = 'share',
+  }) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'sendText',
+      {
+        'text': text,
+        'sync_source': syncSource,
+        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+          'target_device_id': targetDeviceId,
+      },
+    );
+    return res ?? const {'ok': false};
+  }
+
+  static Future<ReceiverState> getReceiverState() async {
+    final res =
+        await _method.invokeMethod<Map<Object?, Object?>>('getReceiverState');
+    if (res == null) return ReceiverState.stopped();
+    return ReceiverState.fromMap(res);
+  }
+
+  static Future<ReceiverState> startLiveReceiver() async {
+    final res =
+        await _method.invokeMethod<Map<Object?, Object?>>('startLiveReceiver');
+    if (res == null) return ReceiverState.stopped();
+    return ReceiverState.fromMap(res);
+  }
+
+  static Future<ReceiverState> stopLiveReceiver() async {
+    final res =
+        await _method.invokeMethod<Map<Object?, Object?>>('stopLiveReceiver');
+    if (res == null) return ReceiverState.stopped();
+    return ReceiverState.fromMap(res);
+  }
+
+  static Future<ClipboardSyncResult> syncClipboardNow({
+    String? text,
+    String? targetDeviceId,
+    bool autoResume = false,
+  }) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'syncClipboardNow',
+      {
+        if (text != null) 'text': text,
+        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+          'target_device_id': targetDeviceId,
+        'auto_resume': autoResume,
+      },
+    );
+    if (res == null) {
+      return const ClipboardSyncResult(
+        ok: false,
+        pushed: false,
+        pulledCount: 0,
+        pulledTextCount: 0,
+        pulledFileCount: 0,
+        message: '剪贴板同步失败',
+        error: '无法调用原生同步引擎',
+      );
+    }
+    return ClipboardSyncResult.fromMap(res);
+  }
+
+  static Future<Map<Object?, Object?>> pullPendingItems() async {
+    final res =
+        await _method.invokeMethod<Map<Object?, Object?>>('pullPendingItems');
+    return res ?? const {'ok': false, 'pulled_count': 0};
+  }
+
+  static Future<bool> copyToClipboard(String text) async {
+    final res = await _method.invokeMethod<bool>(
+      'copyToClipboard',
+      {'text': text},
+    );
+    return res ?? false;
+  }
+
+  static Future<Map<Object?, Object?>> openUri(
+    String uri, {
+    String? mimeType,
+  }) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'openUri',
+      {
+        'uri': uri,
+        if (mimeType != null && mimeType.isNotEmpty) 'mime_type': mimeType,
+      },
+    );
+    return res ?? const {'ok': false, 'error': '无法打开文件'};
+  }
+
+  static Future<Map<Object?, Object?>> pickMediaAndSend({
+    String? targetDeviceId,
+  }) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'pickMediaAndSend',
+      {
+        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+          'target_device_id': targetDeviceId,
+      },
+    );
+    return res ?? const {'ok': false};
+  }
+
+  static Future<Map<Object?, Object?>> pickFilesAndSend({
+    String? targetDeviceId,
+  }) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'pickFilesAndSend',
+      {
+        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+          'target_device_id': targetDeviceId,
+      },
+    );
+    return res ?? const {'ok': false};
+  }
+
+  static Future<bool> hasNotificationPermission() async {
+    final res = await _method.invokeMethod<bool>('hasNotificationPermission');
+    return res ?? true;
+  }
+
+  static Future<bool> requestNotificationPermission() async {
+    final res =
+        await _method.invokeMethod<bool>('requestNotificationPermission');
+    return res ?? false;
+  }
+
+  static Future<String?> consumePendingPairingUri() async {
+    return _method.invokeMethod<String?>('consumePendingPairingUri');
+  }
+}

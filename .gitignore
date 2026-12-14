@@ -1,0 +1,49 @@
+# Secrets, local runtime configs & certificates (NEVER commit!)
+.env
+.env.*
+*.env
+config.json
+local.properties
+*.pem
+*.key
+*.jks
+*.keystore
+*.p12
+
+# Built binaries & release artifacts (distributed via GitHub Releases)
+dist/
+*.exe
+*.apk
+*.aab
+*.gz
+*.zip
+server/data/
+data/
+
+# Go build/test artifacts
+*.test
+*.out
+coverage.*
+
+# Flutter & Android build artifacts
+android/.dart_tool/
+android/.flutter-plugins
+android/.flutter-plugins-dependencies
+android/.packages
+android/build/
+android/android/.gradle/
+android/android/local.properties
+android/android/app/debug/
+android/android/app/profile/
+android/android/app/release/
+android/android/captures/
+android/android/gradlew.bat.bak
+android/pubspec.lock
+
+# IDE & OS clutter
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+*.log

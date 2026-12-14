@@ -1,0 +1,301 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+const (
+	DefaultLANPort            = 18443
+	DefaultBatchMode          = BatchModeAtomic
+	DefaultSingleImageMode    = SingleImageBitmap
+	DefaultCacheRetentionDays = 7
+	DefaultCacheMaxMB         = 2048
+
+	BatchModeAtomic    = "atomic"
+	BatchModeImmediate = "immediate"
+
+	SingleImageBitmap = "bitmap"
+	SingleImageFile   = "file"
+)
+
+// Config represents the persistent Windows client configuration.
+type Config struct {
+	DeviceID               string `json:"device_id"`
+	DeviceName             string `json:"device_name"`
+	ServerURL              string `json:"server_url"`
+	Token                  string `json:"token"`
+	LANPort                int    `json:"lan_port"`
+	BatchMode              string `json:"batch_mode"`
+	SingleImageMode        string `json:"single_image_mode"`
+	CacheRetentionDays     int    `json:"cache_retention_days"`
+	CacheMaxMB             int    `json:"cache_max_mb"`
+	DefaultTargetID        string `json:"default_target_id,omitempty"`
+	AutoSyncClipboardText  bool   `json:"auto_sync_clipboard_text"`
+	AutoSyncClipboardImage bool   `json:"auto_sync_clipboard_image"`
+	HotkeyEnabled          bool   `json:"hotkey_enabled"`
+}
+
+// AppDataDir returns %LOCALAPPDATA%\AirClip (falling back to os.UserConfigDir()/AirClip).
+func AppDataDir() (string, error) {
+	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+		return filepath.Join(local, "AirClip"), nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user config dir: %w", err)
+	}
+	return filepath.Join(base, "AirClip"), nil
+}
+
+// DefaultConfigPath returns %LOCALAPPDATA%\AirClip\config.json.
+func DefaultConfigPath() (string, error) {
+	dir, err := AppDataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "config.json"), nil
+}
+
+// DefaultCacheDir returns %LOCALAPPDATA%\AirClip\cache.
+func DefaultCacheDir() (string, error) {
+	dir, err := AppDataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "cache"), nil
+}
+
+// PortableConfigPath returns the path to an adjacent config.json next to the current executable.
+func PortableConfigPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(exe), "config.json")
+}
+
+// GenerateDeviceID generates a random win-<8hex> identifier.
+func GenerateDeviceID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "win-00000000"
+	}
+	return "win-" + hex.EncodeToString(b[:])
+}
+
+// DefaultConfig creates a fresh config with sensible defaults.
+func DefaultConfig() Config {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "Windows-PC"
+	}
+	return Config{
+		DeviceID:               GenerateDeviceID(),
+		DeviceName:             strings.TrimSpace(host),
+		ServerURL:              "",
+		Token:                  "",
+		LANPort:                DefaultLANPort,
+		BatchMode:              DefaultBatchMode,
+		SingleImageMode:        DefaultSingleImageMode,
+		CacheRetentionDays:     DefaultCacheRetentionDays,
+		CacheMaxMB:             DefaultCacheMaxMB,
+		DefaultTargetID:        "",
+		AutoSyncClipboardText:  true,
+		AutoSyncClipboardImage: false,
+		HotkeyEnabled:          true,
+	}
+}
+
+// Normalize enforces defaults and strips accidental trailing slashes/whitespace.
+func (c *Config) Normalize() {
+	c.DeviceID = strings.TrimSpace(c.DeviceID)
+	if c.DeviceID == "" {
+		c.DeviceID = GenerateDeviceID()
+	}
+	c.DeviceName = strings.TrimSpace(c.DeviceName)
+	if c.DeviceName == "" {
+		host, err := os.Hostname()
+		if err != nil || strings.TrimSpace(host) == "" {
+			host = "Windows-PC"
+		}
+		c.DeviceName = strings.TrimSpace(host)
+	}
+	c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
+	c.Token = strings.TrimSpace(c.Token)
+	c.DefaultTargetID = strings.TrimSpace(c.DefaultTargetID)
+
+	if c.LANPort <= 0 || c.LANPort > 65535 {
+		c.LANPort = DefaultLANPort
+	}
+	if c.BatchMode != BatchModeAtomic && c.BatchMode != BatchModeImmediate {
+		c.BatchMode = DefaultBatchMode
+	}
+	if c.SingleImageMode != SingleImageBitmap && c.SingleImageMode != SingleImageFile {
+		c.SingleImageMode = DefaultSingleImageMode
+	}
+	if c.CacheRetentionDays <= 0 {
+		c.CacheRetentionDays = DefaultCacheRetentionDays
+	}
+	if c.CacheMaxMB <= 0 {
+		c.CacheMaxMB = DefaultCacheMaxMB
+	}
+}
+
+// unmarshalConfigWithDefaults populates v1.1 boolean defaults before unmarshaling so
+// legacy config.json files missing those keys receive sensible defaults, while explicit
+// false values in existing configs are preserved.
+func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
+	cfg := Config{
+		LANPort:                DefaultLANPort,
+		BatchMode:              DefaultBatchMode,
+		SingleImageMode:        DefaultSingleImageMode,
+		CacheRetentionDays:     DefaultCacheRetentionDays,
+		CacheMaxMB:             DefaultCacheMaxMB,
+		AutoSyncClipboardText:  true,
+		AutoSyncClipboardImage: false,
+		HotkeyEnabled:          true,
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, false, err
+	}
+	var rawMap map[string]any
+	_ = json.Unmarshal(data, &rawMap)
+	_, hasAutoText := rawMap["auto_sync_clipboard_text"]
+	_, hasAutoImage := rawMap["auto_sync_clipboard_image"]
+	_, hasHotkey := rawMap["hotkey_enabled"]
+
+	before := cfg
+	cfg.Normalize()
+	changed := cfg != before || !hasAutoText || !hasAutoImage || !hasHotkey
+	return cfg, changed, nil
+}
+
+// LoadFromPath loads config from primaryPath. If primaryPath does not exist and portablePath exists,
+// it imports the portable config and persists it to primaryPath. Otherwise it creates and saves defaults.
+func LoadFromPath(primaryPath, portablePath string) (Config, error) {
+	if data, err := os.ReadFile(primaryPath); err == nil {
+		cfg, changed, err := unmarshalConfigWithDefaults(data)
+		if err != nil {
+			return Config{}, fmt.Errorf("parse config %s: %w", primaryPath, err)
+		}
+		if changed {
+			_ = SaveToPath(primaryPath, cfg)
+		}
+		return cfg, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("read config %s: %w", primaryPath, err)
+	}
+
+	if portablePath != "" && portablePath != primaryPath {
+		if data, err := os.ReadFile(portablePath); err == nil {
+			cfg, _, err := unmarshalConfigWithDefaults(data)
+			if err != nil {
+				return Config{}, fmt.Errorf("parse portable config %s: %w", portablePath, err)
+			}
+			if err := SaveToPath(primaryPath, cfg); err != nil {
+				return Config{}, fmt.Errorf("persist imported config to %s: %w", primaryPath, err)
+			}
+			return cfg, nil
+		}
+	}
+
+	cfg := DefaultConfig()
+	cfg.Normalize()
+	if err := SaveToPath(primaryPath, cfg); err != nil {
+		return Config{}, fmt.Errorf("save default config to %s: %w", primaryPath, err)
+	}
+	return cfg, nil
+}
+
+// SaveToPath writes config atomically with 0600 permissions.
+func SaveToPath(path string, cfg Config) error {
+	cfg.Normalize()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("mkdir config dir: %w", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		// On Windows rename over existing file can occasionally fail if locked; fallback to direct write.
+		_ = os.Remove(tmp)
+		if werr := os.WriteFile(path, data, 0o600); werr != nil {
+			return fmt.Errorf("write config %s: %w", path, werr)
+		}
+	}
+	return nil
+}
+
+// Store provides thread-safe read/update access to Config with change listeners.
+type Store struct {
+	mu        sync.RWMutex
+	path      string
+	cfg       Config
+	listeners []func(Config)
+}
+
+// NewStore creates a Store backed by primaryPath (with optional portable fallback).
+func NewStore(primaryPath, portablePath string) (*Store, error) {
+	cfg, err := LoadFromPath(primaryPath, portablePath)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{
+		path: primaryPath,
+		cfg:  cfg,
+	}, nil
+}
+
+// Path returns the backing config.json path.
+func (s *Store) Path() string {
+	return s.path
+}
+
+// Get returns a copy of the current Config.
+func (s *Store) Get() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+// Update mutates the config, persists it to disk, and notifies all listeners.
+func (s *Store) Update(fn func(*Config)) (Config, error) {
+	s.mu.Lock()
+	next := s.cfg
+	fn(&next)
+	next.Normalize()
+	if err := SaveToPath(s.path, next); err != nil {
+		s.mu.Unlock()
+		return s.cfg, err
+	}
+	s.cfg = next
+	listeners := append([]func(Config){}, s.listeners...)
+	s.mu.Unlock()
+
+	for _, l := range listeners {
+		l(next)
+	}
+	return next, nil
+}
+
+// OnChange registers a callback invoked whenever Update persists a new config.
+func (s *Store) OnChange(fn func(Config)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, fn)
+}

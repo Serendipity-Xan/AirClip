@@ -1,0 +1,276 @@
+package com.airclip.airclip
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import org.json.JSONArray
+import java.security.SecureRandom
+
+class AirClipPrefs(context: Context) {
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadConfig(): AirClipConfig {
+        var deviceId = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty()
+        if (deviceId.isEmpty()) {
+            deviceId = generateAndroidDeviceId()
+            prefs.edit().putString(KEY_DEVICE_ID, deviceId).apply()
+        }
+        val defaultName = buildDefaultDeviceName()
+        val deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName)?.ifBlank { defaultName } ?: defaultName
+
+        return AirClipConfig(
+            deviceId = deviceId,
+            deviceName = deviceName,
+            serverUrl = prefs.getString(KEY_SERVER_URL, "")?.trim()?.trimEnd('/').orEmpty(),
+            token = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty(),
+            manualLanAddr = prefs.getString(KEY_MANUAL_LAN_ADDR, "")?.trim().orEmpty(),
+            defaultTargetId = prefs.getString(KEY_DEFAULT_TARGET_ID, "")?.trim().orEmpty(),
+            askWhenMultiple = prefs.getBoolean(KEY_ASK_WHEN_MULTIPLE, true),
+            lanProbeTimeoutMs = prefs.getInt(KEY_LAN_PROBE_TIMEOUT_MS, 300).coerceIn(100, 3000),
+            excludeFromRecents = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false),
+            themeMode = prefs.getString(KEY_THEME_MODE, "system") ?: "system",
+            seedColor = prefs.getInt(KEY_SEED_COLOR, DEFAULT_SEED_COLOR),
+            autoSyncClipboardOnResume = prefs.getBoolean(KEY_AUTO_SYNC_CLIPBOARD_ON_RESUME, true),
+            receiverAutoSleepMinutes = prefs.getInt(KEY_RECEIVER_AUTO_SLEEP_MINUTES, 30)
+                .let { if (it in setOf(0, 15, 30)) it else 30 }
+        )
+    }
+
+    fun saveConfig(updates: Map<String, Any?>): AirClipConfig {
+        val current = loadConfig()
+        val editor = prefs.edit()
+        if (updates.containsKey("device_name")) {
+            val v = (updates["device_name"] as? String)?.trim().orEmpty()
+            editor.putString(KEY_DEVICE_NAME, v.ifEmpty { current.deviceName })
+        }
+        if (updates.containsKey("server_url")) {
+            val v = (updates["server_url"] as? String)?.trim()?.trimEnd('/').orEmpty()
+            editor.putString(KEY_SERVER_URL, v)
+        }
+        if (updates.containsKey("token")) {
+            val v = (updates["token"] as? String)?.trim().orEmpty()
+            editor.putString(KEY_TOKEN, v)
+        }
+        if (updates.containsKey("manual_lan_addr")) {
+            val v = (updates["manual_lan_addr"] as? String)?.trim().orEmpty()
+            editor.putString(KEY_MANUAL_LAN_ADDR, v)
+        }
+        if (updates.containsKey("default_target_id")) {
+            val v = (updates["default_target_id"] as? String)?.trim().orEmpty()
+            editor.putString(KEY_DEFAULT_TARGET_ID, v)
+        }
+        if (updates.containsKey("ask_when_multiple")) {
+            (updates["ask_when_multiple"] as? Boolean)?.let {
+                editor.putBoolean(KEY_ASK_WHEN_MULTIPLE, it)
+            }
+        }
+        if (updates.containsKey("lan_probe_timeout_ms")) {
+            val raw = updates["lan_probe_timeout_ms"]
+            val v = when (raw) {
+                is Number -> raw.toInt()
+                is String -> raw.toIntOrNull()
+                else -> null
+            }
+            if (v != null) {
+                editor.putInt(KEY_LAN_PROBE_TIMEOUT_MS, v.coerceIn(100, 3000))
+            }
+        }
+        if (updates.containsKey("exclude_from_recents")) {
+            (updates["exclude_from_recents"] as? Boolean)?.let {
+                editor.putBoolean(KEY_EXCLUDE_FROM_RECENTS, it)
+            }
+        }
+        if (updates.containsKey("theme_mode")) {
+            val v = (updates["theme_mode"] as? String)?.trim().orEmpty()
+            if (v in setOf("system", "light", "dark")) {
+                editor.putString(KEY_THEME_MODE, v)
+            }
+        }
+        if (updates.containsKey("seed_color")) {
+            val raw = updates["seed_color"]
+            val v = when (raw) {
+                is Number -> raw.toInt()
+                else -> null
+            }
+            if (v != null) {
+                editor.putInt(KEY_SEED_COLOR, v)
+            }
+        }
+        if (updates.containsKey("auto_sync_clipboard_on_resume")) {
+            (updates["auto_sync_clipboard_on_resume"] as? Boolean)?.let {
+                editor.putBoolean(KEY_AUTO_SYNC_CLIPBOARD_ON_RESUME, it)
+            }
+        }
+        if (updates.containsKey("receiver_auto_sleep_minutes")) {
+            val raw = updates["receiver_auto_sleep_minutes"]
+            val v = when (raw) {
+                is Number -> raw.toInt()
+                is String -> raw.toIntOrNull()
+                else -> null
+            }
+            if (v != null && v in setOf(0, 15, 30)) {
+                editor.putInt(KEY_RECEIVER_AUTO_SLEEP_MINUTES, v)
+            }
+        }
+        editor.apply()
+        return loadConfig()
+    }
+
+    fun setExcludeFromRecents(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_EXCLUDE_FROM_RECENTS, enabled).apply()
+    }
+
+    fun isExcludeFromRecents(): Boolean = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
+
+    fun applyPairing(payload: PairingPayload): AirClipConfig {
+        val current = loadConfig()
+        val editor = prefs.edit()
+        if (payload.serverUrl.isNotBlank()) {
+            editor.putString(KEY_SERVER_URL, payload.serverUrl.trimEnd('/'))
+        }
+        if (payload.token.isNotBlank()) {
+            editor.putString(KEY_TOKEN, payload.token)
+        }
+        if (payload.lanAddr.isNotBlank() && current.manualLanAddr.isBlank()) {
+            editor.putString(KEY_MANUAL_LAN_ADDR, payload.lanAddr)
+        }
+        if (payload.targetId.isNotBlank()) {
+            editor.putString(KEY_DEFAULT_TARGET_ID, payload.targetId)
+        }
+        editor.apply()
+
+        if (payload.targetId.isNotBlank()) {
+            val existing = getCachedDevices().toMutableList()
+            val idx = existing.indexOfFirst { it.deviceId == payload.targetId }
+            val addrs = if (payload.lanAddr.isNotBlank()) listOf(payload.lanAddr) else emptyList()
+            val paired = DeviceInfo(
+                deviceId = payload.targetId,
+                name = payload.targetName.ifBlank { "My-PC" },
+                platform = "windows",
+                online = true,
+                lanAddrs = if (idx >= 0) (addrs + existing[idx].lanAddrs).distinct() else addrs,
+                lanCertFp = payload.certFp.ifBlank { if (idx >= 0) existing[idx].lanCertFp else "" },
+                lastSeen = System.currentTimeMillis() / 1000L
+            )
+            if (idx >= 0) existing[idx] = paired else existing.add(0, paired)
+            saveCachedDevices(existing)
+        }
+        return loadConfig()
+    }
+
+    fun getCachedDevices(): List<DeviceInfo> {
+        val raw = prefs.getString(KEY_CACHED_DEVICES, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<DeviceInfo>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val d = DeviceInfo.fromJson(obj)
+                if (d.deviceId.isNotBlank()) list.add(d)
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getRemoteDevices(): List<DeviceInfo> {
+        val selfId = loadConfig().deviceId
+        return getCachedDevices().filter { it.deviceId.isNotBlank() && it.deviceId != selfId }
+    }
+
+    fun saveCachedDevices(devices: List<DeviceInfo>) {
+        val arr = JSONArray()
+        for (d in devices) {
+            if (d.deviceId.isNotBlank()) arr.put(d.toJson())
+        }
+        prefs.edit().putString(KEY_CACHED_DEVICES, arr.toString()).apply()
+    }
+
+    fun getHistory(): List<TransferHistoryEntry> {
+        val raw = prefs.getString(KEY_HISTORY, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<TransferHistoryEntry>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                list.add(TransferHistoryEntry.fromJson(obj))
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    fun appendHistory(entry: TransferHistoryEntry) {
+        val list = getHistory().toMutableList()
+        list.add(0, entry)
+        val trimmed = if (list.size > MAX_HISTORY_ITEMS) list.subList(0, MAX_HISTORY_ITEMS) else list
+        val arr = JSONArray()
+        for (item in trimmed) arr.put(item.toJson())
+        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
+    }
+
+    @Synchronized
+    fun clearHistory() {
+        prefs.edit().putString(KEY_HISTORY, "[]").apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "airclip_prefs"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_TOKEN = "token"
+        private const val KEY_MANUAL_LAN_ADDR = "manual_lan_addr"
+        private const val KEY_DEFAULT_TARGET_ID = "default_target_id"
+        private const val KEY_ASK_WHEN_MULTIPLE = "ask_when_multiple"
+        private const val KEY_LAN_PROBE_TIMEOUT_MS = "lan_probe_timeout_ms"
+        private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_SEED_COLOR = "seed_color"
+        private const val KEY_AUTO_SYNC_CLIPBOARD_ON_RESUME = "auto_sync_clipboard_on_resume"
+        private const val KEY_RECEIVER_AUTO_SLEEP_MINUTES = "receiver_auto_sleep_minutes"
+        private const val KEY_CACHED_DEVICES = "cached_devices_json"
+        private const val KEY_HISTORY = "history_json"
+        private const val MAX_HISTORY_ITEMS = 120
+
+        const val DEFAULT_SEED_COLOR = 0xFF4F6BED.toInt() // FlClash Indigo Blue
+
+        fun applyExcludeFromRecents(context: Context, enabled: Boolean) {
+            try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+                am.appTasks?.forEach { task ->
+                    try {
+                        task.setExcludeFromRecents(enabled)
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun generateAndroidDeviceId(): String {
+            val bytes = ByteArray(4)
+            SecureRandom().nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            return "and-$hex"
+        }
+
+        private fun buildDefaultDeviceName(): String {
+            val model = Build.MODEL?.trim().orEmpty()
+            val brand = Build.BRAND?.trim().orEmpty()
+            return when {
+                model.isBlank() -> "Android Device"
+                brand.isNotBlank() && !model.startsWith(brand, ignoreCase = true) -> {
+                    val capBrand = brand.replaceFirstChar { it.uppercase() }
+                    "$capBrand $model"
+                }
+                else -> model
+            }
+        }
+    }
+}

@@ -1,0 +1,543 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/p2p"
+	"airclip/pc-windows/internal/protocol"
+)
+
+const (
+	initialBackoff    = 1 * time.Second
+	maxBackoff        = 30 * time.Second
+	lanWatchInterval  = 15 * time.Second
+	wsReadDeadline    = 90 * time.Second
+	wsWriteTimeout    = 15 * time.Second
+	ackRequestTimeout = 15 * time.Second
+)
+
+// TransferIngestor consumes a pulled transfer body.
+type TransferIngestor interface {
+	Ingest(meta protocol.TransferMeta, r io.Reader) (int64, error)
+}
+
+// Status summarizes the live VPS relay connection state for UI rendering.
+type Status struct {
+	Configured  bool
+	Connected   bool
+	OnlinePeers int
+	Devices     []protocol.DeviceInfo
+	LastError   string
+}
+
+// Options configures the VPS WebSocket & Relay client.
+type Options struct {
+	GetConfig          func() config.Config
+	GetLANAddrs        func() []string
+	CertFP             string
+	Ingestor           TransferIngestor
+	OnStatusChange     func(Status)
+	Logf               func(format string, args ...any)
+	P2PSTUNServers     []string      // nil uses p2p.DefaultSTUNServers; empty non-nil skips STUN (tests)
+	P2PIncludeLoopback bool          // for local loopback tests only
+	P2PPunchTimeout    time.Duration // optional override
+}
+
+// Client maintains the persistent VPS WebSocket signaling connection, periodic LAN IP reporting,
+// and streaming relay pulls / offline acks.
+type Client struct {
+	opts       Options
+	httpClient *http.Client
+
+	mu           sync.RWMutex
+	status       Status
+	inFlightPull map[string]struct{}
+
+	reconfigCh chan struct{}
+	cancelRun  context.CancelFunc
+	wg         sync.WaitGroup
+}
+
+// NewClient creates a new VPS Relay client.
+func NewClient(opts Options) *Client {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	return &Client{
+		opts: opts,
+		// No overall client Timeout so large streamed files don't abort mid-download.
+		httpClient:   &http.Client{Transport: transport},
+		inFlightPull: make(map[string]struct{}),
+		reconfigCh:   make(chan struct{}, 1),
+	}
+}
+
+// Start launches the background connection loop.
+func (c *Client) Start(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
+	c.cancelRun = cancel
+	c.wg.Add(1)
+	go c.runLoop(ctx)
+}
+
+// Close terminates the relay client and waits for background goroutines to exit.
+func (c *Client) Close() {
+	if c.cancelRun != nil {
+		c.cancelRun()
+	}
+	c.wg.Wait()
+}
+
+// NotifyConfigChanged signals the client to tear down any stale connection and reconnect immediately.
+func (c *Client) NotifyConfigChanged() {
+	select {
+	case c.reconfigCh <- struct{}{}:
+	default:
+	}
+}
+
+// Status returns the latest connection status snapshot.
+func (c *Client) Status() Status {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := c.status
+	out.Devices = append([]protocol.DeviceInfo(nil), c.status.Devices...)
+	return out
+}
+
+func (c *Client) logf(format string, args ...any) {
+	if c.opts.Logf != nil {
+		c.opts.Logf(format, args...)
+	}
+}
+
+func (c *Client) setStatus(next Status) {
+	c.mu.Lock()
+	c.status = next
+	c.mu.Unlock()
+	if c.opts.OnStatusChange != nil {
+		c.opts.OnStatusChange(next)
+	}
+}
+
+func (c *Client) runLoop(ctx context.Context) {
+	defer c.wg.Done()
+	backoff := initialBackoff
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		cfg := c.opts.GetConfig()
+		if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
+			c.setStatus(Status{
+				Configured: false,
+				Connected:  false,
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.reconfigCh:
+				backoff = initialBackoff
+				continue
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+
+		// Drain any pending reconfig signal before dialing.
+		select {
+		case <-c.reconfigCh:
+		default:
+		}
+
+		sessionCtx, sessionCancel := context.WithCancel(ctx)
+		var reconfigTriggered atomic.Bool
+		go func() {
+			select {
+			case <-c.reconfigCh:
+				reconfigTriggered.Store(true)
+				sessionCancel()
+			case <-sessionCtx.Done():
+			}
+		}()
+
+		wasConnected, err := c.runSession(ctx, sessionCtx, cfg)
+		sessionCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if reconfigTriggered.Load() {
+			backoff = initialBackoff
+			continue
+		}
+		if wasConnected {
+			backoff = initialBackoff
+		}
+
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+			c.logf("relay session ended: %v", err)
+		}
+		c.setStatus(Status{
+			Configured: true,
+			Connected:  false,
+			LastError:  errMsg,
+		})
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.reconfigCh:
+			backoff = initialBackoff
+		case <-time.After(backoff):
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
+// BuildWSURL converts an HTTP(S) server_url into its /api/v1/ws WebSocket URL.
+func BuildWSURL(serverURL string) (string, error) {
+	raw := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	if raw == "" {
+		return "", errors.New("server_url is empty")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse server_url: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		u.Scheme = "wss"
+	case "http", "ws":
+		u.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("unsupported server_url scheme %q", u.Scheme)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/ws"
+	return u.String(), nil
+}
+
+func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (bool, error) {
+	wsURL, err := BuildWSURL(cfg.ServerURL)
+	if err != nil {
+		return false, err
+	}
+
+	dialer := websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: 15 * time.Second,
+	}
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+cfg.Token)
+
+	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		return false, fmt.Errorf("ws dial %s: %w", wsURL, err)
+	}
+	defer conn.Close()
+
+	// Ensure context cancellation immediately unblocks ReadMessage.
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-doneWatch:
+		}
+	}()
+
+	var writeMu sync.Mutex
+	writeJSON := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+		return conn.WriteJSON(v)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(wsWriteTimeout))
+	})
+
+	initialLAN := c.opts.GetLANAddrs()
+	if initialLAN == nil {
+		initialLAN = []string{}
+	}
+	hello := protocol.WSHello{
+		Type:      "hello",
+		DeviceID:  cfg.DeviceID,
+		Name:      cfg.DeviceName,
+		Platform:  protocol.PlatformWindows,
+		LANAddrs:  initialLAN,
+		LANCertFP: c.opts.CertFP,
+	}
+	if err := writeJSON(hello); err != nil {
+		return false, fmt.Errorf("send hello: %w", err)
+	}
+
+	// Periodic LAN IP change watcher (every 15s).
+	lanCtx, lanCancel := context.WithCancel(ctx)
+	defer lanCancel()
+	go func() {
+		lastAddrs := append([]string(nil), initialLAN...)
+		ticker := time.NewTicker(lanWatchInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-lanCtx.Done():
+				return
+			case <-ticker.C:
+				curr := c.opts.GetLANAddrs()
+				if curr == nil {
+					curr = []string{}
+				}
+				if reflect.DeepEqual(curr, lastAddrs) {
+					continue
+				}
+				update := protocol.WSUpdateLAN{
+					Type:      "update_lan",
+					LANAddrs:  curr,
+					LANCertFP: c.opts.CertFP,
+				}
+				if err := writeJSON(update); err != nil {
+					return
+				}
+				lastAddrs = append([]string(nil), curr...)
+				c.logf("updated LAN addrs to server: %v", curr)
+			}
+		}
+	}()
+
+	connected := false
+	for {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			return connected, err
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+
+		var msg protocol.WSServerMessage
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.logf("ignore malformed ws message: %v", err)
+			continue
+		}
+
+		switch msg.Type {
+		case "welcome":
+			connected = true
+			c.setStatus(Status{
+				Configured:  true,
+				Connected:   true,
+				OnlinePeers: countOnlinePeers(msg.Devices, cfg.DeviceID),
+				Devices:     msg.Devices,
+			})
+			if len(msg.PendingItems) > 0 {
+				items := append([]protocol.TransferMeta(nil), msg.PendingItems...)
+				go c.drainPendingItems(ctx, cfg, items)
+			}
+
+		case "devices_updated":
+			c.setStatus(Status{
+				Configured:  true,
+				Connected:   true,
+				OnlinePeers: countOnlinePeers(msg.Devices, cfg.DeviceID),
+				Devices:     msg.Devices,
+			})
+
+		case "incoming_transfer":
+			if msg.Transfer != nil {
+				tr := *msg.Transfer
+				go c.pullTransfer(ctx, cfg, tr)
+			}
+
+		case "p2p_offer":
+			if msg.SessionID != "" {
+				sessionID := msg.SessionID
+				fromID := msg.FromDeviceID
+				remoteCandidates := append([]string(nil), msg.Candidates...)
+				c.wg.Add(1)
+				go func() {
+					defer c.wg.Done()
+					err := p2p.HandleOffer(clientCtx, p2p.OfferOptions{
+						SessionID:        sessionID,
+						Token:            cfg.Token,
+						FromDeviceID:     fromID,
+						RemoteCandidates: remoteCandidates,
+						SendAnswer: func(sid string, candidates []string) error {
+							if candidates == nil {
+								candidates = []string{}
+							}
+							return writeJSON(protocol.WSP2PAnswer{
+								Type:       "p2p_answer",
+								SessionID:  sid,
+								Candidates: candidates,
+							})
+						},
+						Ingestor:        c.opts.Ingestor,
+						STUNServers:     c.opts.P2PSTUNServers,
+						IncludeLoopback: c.opts.P2PIncludeLoopback,
+						PunchTimeout:    c.opts.P2PPunchTimeout,
+						Logf:            c.opts.Logf,
+					})
+					if err != nil && clientCtx.Err() == nil {
+						c.logf("p2p responder session %s ended: %v", sessionID, err)
+					}
+				}()
+			}
+		}
+	}
+}
+
+func countOnlinePeers(devices []protocol.DeviceInfo, selfID string) int {
+	n := 0
+	for _, d := range devices {
+		if d.Online && d.DeviceID != selfID {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Client) drainPendingItems(ctx context.Context, cfg config.Config, items []protocol.TransferMeta) {
+	for _, tr := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		c.pullTransfer(ctx, cfg, tr)
+	}
+}
+
+func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta protocol.TransferMeta) {
+	if meta.TransferID == "" {
+		return
+	}
+
+	c.mu.Lock()
+	if _, dup := c.inFlightPull[meta.TransferID]; dup {
+		c.mu.Unlock()
+		return
+	}
+	c.inFlightPull[meta.TransferID] = struct{}{}
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.inFlightPull, meta.TransferID)
+		c.mu.Unlock()
+	}()
+
+	pullURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/pull/" + url.PathEscape(meta.TransferID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pullURL, nil)
+	if err != nil {
+		c.logf("build pull request %s: %v", meta.TransferID, err)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		c.logf("pull transfer %s failed: %v", meta.TransferID, err)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		c.logf("pull transfer %s status %d: %s", meta.TransferID, resp.StatusCode, strings.TrimSpace(string(body)))
+		return
+	}
+
+	// Fill any missing metadata fields from response X-AirClip-* headers if present.
+	if hdrMeta, err := protocol.ParseTransferMetaFromHeaders(resp.Header, meta.Mode); err == nil {
+		if meta.BatchID == "" {
+			meta.BatchID = hdrMeta.BatchID
+		}
+		if meta.BatchTotal < 1 {
+			meta.BatchTotal = hdrMeta.BatchTotal
+		}
+		if meta.Filename == "" {
+			meta.Filename = hdrMeta.Filename
+		}
+		if meta.FromDeviceName == "" {
+			meta.FromDeviceName = hdrMeta.FromDeviceName
+		}
+		if meta.Kind == "" {
+			meta.Kind = hdrMeta.Kind
+		}
+		if meta.SyncSource == "" && hdrMeta.SyncSource != "" {
+			meta.SyncSource = hdrMeta.SyncSource
+		}
+	}
+	if meta.Mode == "" {
+		meta.Mode = protocol.ModeStream
+	}
+
+	if _, err := c.opts.Ingestor.Ingest(meta, resp.Body); err != nil {
+		c.logf("ingest relay transfer %s failed: %v", meta.TransferID, err)
+		return
+	}
+
+	if meta.Mode == protocol.ModeOffline {
+		c.ackOfflineTransfer(cfg, meta.TransferID)
+	}
+}
+
+func (c *Client) ackOfflineTransfer(cfg config.Config, transferID string) {
+	ackCtx, cancel := context.WithTimeout(context.Background(), ackRequestTimeout)
+	defer cancel()
+
+	ackURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/ack/" + url.PathEscape(transferID)
+	req, err := http.NewRequestWithContext(ackCtx, http.MethodDelete, ackURL, nil)
+	if err != nil {
+		c.logf("build ack request %s: %v", transferID, err)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		c.logf("ack transfer %s failed: %v", transferID, err)
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		c.logf("ack transfer %s unexpected status %d", transferID, resp.StatusCode)
+	}
+}

@@ -1,0 +1,39 @@
+[Unit]
+Description=AirClip Relay & Signaling Server
+Documentation=https://github.com/airclip
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=airclip
+Group=airclip
+
+# Install binary to /usr/local/bin/airclip-server
+# Create data dir: sudo install -d -o airclip -g airclip /var/lib/airclip
+# Create env file /etc/airclip/airclip.env (chmod 600, owned by airclip:airclip) containing:
+#   AIRCLIP_LISTEN=127.0.0.1:18080
+#   AIRCLIP_TOKEN=<your-32+-char-url-safe-token>
+#   AIRCLIP_DATA_DIR=/var/lib/airclip
+#   AIRCLIP_BASE_PATH=/airclip
+#   AIRCLIP_MAX_OFFLINE_FILE_BYTES=52428800
+#   AIRCLIP_MAX_OFFLINE_TOTAL_BYTES=209715200
+#   AIRCLIP_OFFLINE_TTL=24h
+EnvironmentFile=-/etc/airclip/airclip.env
+WorkingDirectory=/var/lib/airclip
+ExecStart=/usr/local/bin/airclip-server
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/airclip
+
+[Install]
+WantedBy=multi-user.target

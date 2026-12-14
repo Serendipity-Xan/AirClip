@@ -1,0 +1,26 @@
+services:
+  airclip-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: airclip-server:latest
+    container_name: airclip-server
+    restart: unless-stopped
+    ports:
+      # Bind to loopback by default; expose via Nginx/Caddy with HTTPS
+      - "127.0.0.1:18080:18080"
+    environment:
+      AIRCLIP_LISTEN: "0.0.0.0:18080"
+      # Generate with: openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+      AIRCLIP_TOKEN: "${AIRCLIP_TOKEN:?Please set AIRCLIP_TOKEN in your .env file}"
+      AIRCLIP_DATA_DIR: "/data"
+      AIRCLIP_MAX_OFFLINE_FILE_BYTES: "${AIRCLIP_MAX_OFFLINE_FILE_BYTES:-52428800}"
+      AIRCLIP_MAX_OFFLINE_TOTAL_BYTES: "${AIRCLIP_MAX_OFFLINE_TOTAL_BYTES:-209715200}"
+      AIRCLIP_OFFLINE_TTL: "${AIRCLIP_OFFLINE_TTL:-24h}"
+      # Optional subpath prefix; stripped if present so Nginx works with or without prefix stripping
+      AIRCLIP_BASE_PATH: "${AIRCLIP_BASE_PATH:-/airclip}"
+    volumes:
+      - airclip_data:/data
+
+volumes:
+  airclip_data:

@@ -1,0 +1,136 @@
+<div align="center">
+
+# AirClip
+
+**轻量、高速、低功耗的跨端文件与剪贴板直传工具（Android ↔ Windows + 自建中转）**  
+**Lightweight, ultra-fast, low-power cross-device file & clipboard delivery (Android ↔ Windows + Self-hosted Relay)**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Flutter](https://img.shields.io/badge/Flutter-Material%203-02569B?logo=flutter&logoColor=white)](https://flutter.dev/)
+[![Release](https://img.shields.io/github/v/release/Serendipity-Xan/AirClip?color=10B981)](https://github.com/Serendipity-Xan/AirClip/releases)
+
+[中文文档](#-中文文档) · [English](#-english) · [下载安装包 / Releases](https://github.com/Serendipity-Xan/AirClip/releases) · [协议规范](docs/PROTOCOL.md)
+
+</div>
+
+---
+
+## 🇨🇳 中文文档
+
+### 项目简介
+
+**AirClip** 专为解决「手机截图、批量照片、大视频和剪贴板传电脑繁琐」而生：在手机相册或截屏界面点 **系统分享 → AirClip**，内容自动通过 **局域网直连 → 公网 P2P 打洞直连 → 自建公网多路并发中转** 投递到电脑，直接写入 Windows 剪贴板（`Ctrl+V` 即粘贴，原生兼容 DeskBox 等剪贴板历史工具）；同时支持电脑向手机反向发送文件与双向剪贴板同步。
+
+### 核心特点
+
+- **极速三层智能路由（自动选路，无需手动切换）**
+  | 优先级 | 路由方式 | 典型场景 | 技术亮点 |
+  | :---: | :--- | :--- | :--- |
+  | **Tier 1** | **局域网 HTTPS 直连** | 同一 Wi-Fi / 局域网 | `300ms` 并发探测、自签 ECDSA TLS 证书指纹固定（防公共 Wi-Fi 窃听）、UDP `18444` 离线局域网发现，跑满 50–100 MB/s |
+  | **Tier 2** | **公网 P2P UDP 直连** | 手机 4G/5G ↔ 电脑宽带 | 服务端仅做 <1 KB 信令协调，STUN + UDP 双边打洞直连，AES-256-GCM 硬件加密 + 256 包 SACK 滑动窗口可靠传输，彻底绕开慢速跨境中转 |
+  | **Tier 3** | **自建 VPS 多路并发中转** | 双对称 NAT / 目标离线兜底 | 服务端 **4 MiB 环形内存缓冲（`RingPipe`）** 零落盘流式直通；大文件自动切片 **6 路并行 TCP** 上传，批量 **4 路并发**；目标离线时 ≤50 MB 暂存、上线自动拉取 |
+
+- **智能剪贴板与按平台自适应落盘**
+  - **Windows 接收端**：单张图片自动写入位图 `CF_DIB`（可直接 `Ctrl+V` 贴进微信/飞书/文档，同时本地保留原图）；批量多图 / 视频 / 任意文件流式落盘后合并写入文件列表 `CF_HDROP`（支持 **批次原子写入** 与 **逐个到达写入** 一键切换）；纯文本写入 `CF_UNICODETEXT`。内置 `OpenClipboard` 短重试与 7 天缓存保留，完美兼容 **DeskBox** 等第三方剪贴板管理器。
+  - **Android 接收端**：图片/视频零拷贝流式写入系统相册（`MediaStore` `Pictures/AirClip`、`Movies/AirClip`），普通文件保存至 `Download/AirClip`，纯文本自动写入剪贴板并弹通知。
+- **双向剪贴板同步（防回声死循环 + 零后台耗电）**
+  - 两端内置 **SHA-256 EchoGuard**，彻底杜绝双向同步死循环；
+  - **Windows 端**：监听系统剪贴板（可分别开关自动同步文本 ≤64 KB / 单张截图 ≤10 MB）、全局快捷键 **`Ctrl+Alt+S`** 一键发送当前剪贴板、资源管理器一键安装 **右键「发送到 → AirClip」**；
+  - **Android 端**：支持前台切回自动同步 + 下拉控制中心 **快捷设置磁贴（「AirClip 剪贴板」）**（任意 App 复制后下拉点一下秒同步，平时 0% 耗电）；需要大视频/实时接收时可在仪表盘按需开启「实时接收模式」（支持 15/30 分钟自动休眠）。
+- **多端平等节点模型**：协议不写死角色，2 台设备时零弹窗静默直发，≥3 台设备时支持设为默认目标或每次分享弹出轻量设备选择器。
+- **极轻量 & 高颜值**：
+  - **Go 服务端**：单二进制 ~6 MB，常驻内存仅 **~6 MB**；
+  - **Windows 托盘端**：纯 Go 零 CGO 单文件 `AirClip.exe`（~10 MB，无 Electron/WebView，无黑框常驻、支持开机自启与扫码配对页）；
+  - **Android 端**：**Flutter Material 3（FlClash 风格大圆角卡片 + 亮/暗/跟随系统 + 6 款强调色 + 隐藏后台任务 `excludeFromRecents`）** + **纯原生 Kotlin 分享与流式传输引擎**（点系统分享不唤醒 Flutter 引擎，`<30ms` 响应、64 KB 流式零拷贝、传完即退 0% 空闲耗电）。
+
+### 架构概览
+
+```mermaid
+flowchart LR
+    A["Android (FlClash UI + Native Kotlin Share)"] -->|Tier 1: 300ms LAN HTTPS| W["Windows Tray (Pure Go + DeskBox-safe Clipboard)"]
+    A <-->|Tier 2: STUN + UDP Hole Punching AES-256-GCM SACK| W
+    A <-->|Tier 3: Signaling / 6x Multipart RingPipe Relay| S["Self-hosted Go Server (6MB RAM)"]
+    S <-->|WebSocket + Streaming Pull| W
+```
+
+### 快速开始
+
+1. **下载安装包**：前往 [Releases](https://github.com/Serendipity-Xan/AirClip/releases) 下载：
+   - 服务端：`airclip-server-linux-amd64`（或使用 [deploy/](deploy/) 中的 Docker Compose / Systemd / Nginx 模板）
+   - 电脑端：`AirClip-windows-amd64.exe`
+   - 手机端：`AirClip-android-arm64-v8a.apk`
+2. **部署服务端**（Linux 推荐 Systemd + Nginx/Caddy 反代 HTTPS，务必在 Nginx 中设置 `client_max_body_size 0; proxy_request_buffering off; proxy_buffering off;`，完整配置见 [deploy/nginx-airclip-location.conf](deploy/nginx-airclip-location.conf)）：
+   ```bash
+   export AIRCLIP_LISTEN=127.0.0.1:18080
+   export AIRCLIP_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+   export AIRCLIP_DATA_DIR=/var/lib/airclip
+   ./airclip-server-linux-amd64
+   ```
+3. **配对使用**：
+   - 运行 `AirClip.exe`，右键系统托盘 → **配置服务器与密钥**，填入服务端 HTTPS 地址与 `AIRCLIP_TOKEN`；
+   - 右键托盘 → **显示配对二维码**；
+   - 手机安装打开 **AirClip** →「设置」→ **扫码配对** 扫描电脑二维码即可开始使用！
+
+### 从源码构建
+
+```powershell
+# 1. Go 服务端（交叉编译 Linux）
+cd server
+go test -v -race ./...
+$env:GOOS='linux'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
+go build -trimpath -ldflags="-s -w" -o dist/airclip-server-linux-amd64 ./cmd/airclip-server
+
+# 2. Windows 托盘端（纯 Go 零 CGO）
+cd ../pc-windows
+go test -v ./...
+$env:GOOS='windows'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
+go build -ldflags="-H windowsgui -s -w" -o dist/AirClip.exe ./cmd/airclip
+
+# 3. Android 端（Flutter Material 3 + 原生 Kotlin）
+cd ../android
+flutter analyze
+flutter test
+flutter build apk --release --split-per-abi
+```
+
+---
+
+## 🇺🇸 English
+
+### Overview
+
+**AirClip** is a lightweight, high-speed, low-power cross-device file and clipboard delivery suite designed around zero-friction daily workflows: tap **Share → AirClip** on any Android screenshot, batch gallery selection, large video, or text snippet, and it lands straight in your Windows clipboard (`Ctrl+V` ready, fully compatible with clipboard managers like DeskBox). It also supports full bidirectional PC → Phone file delivery and echo-safe clipboard synchronization.
+
+### Key Features
+
+- **3-Tier Automatic Smart Routing**
+  - **Tier 1 — LAN Direct HTTPS (50–100 MB/s)**: `300ms` concurrent LAN probe with pinned self-signed ECDSA TLS SHA-256 fingerprints (safe on shared Wi-Fi) + authenticated UDP `18444` offline-LAN discovery.
+  - **Tier 2 — Direct P2P UDP Hole Punching (WAN)**: Self-hosted server handles only <1 KB signaling; peers discover public mappings via STUN, perform simultaneous HMAC-authenticated UDP hole punching, and stream batches over an **AES-256-GCM encrypted, 256-packet SACK sliding-window** tunnel — bypassing slow/congested relay hops completely.
+  - **Tier 3 — Multi-Stream Parallel Self-Hosted Relay**: Backed by an in-memory **4 MiB `RingPipe`** (zero VPS disk usage when online), **6-way parallel chunked TCP uploads** for files > 512 KiB, 4-way batch concurrency, and automatic ≤ 50 MiB offline store-and-forward with TTL cleanup.
+- **Smart Platform-Adaptive Delivery**
+  - **Windows**: Single images write as `CF_DIB` bitmaps (while preserving originals in local cache) for instant `Ctrl+V` into chats/docs; multi-photo batches, videos, and arbitrary files stream to disk and write as `CF_HDROP` (toggleable between **atomic batch write** and **per-file immediate write**). Includes `OpenClipboard` retry logic and rolling cache retention for seamless **DeskBox** clipboard history compatibility.
+  - **Android**: Zero-copy streaming directly into `MediaStore` (`Pictures/AirClip`, `Movies/AirClip`) for instant Gallery visibility, `Download/AirClip` for documents, and `ClipboardManager` for text.
+- **Bidirectional Clipboard Sync (Echo-Safe & Low Power)**
+  - SHA-256 **EchoGuard** on both ends prevents feedback loops.
+  - **Windows**: `WM_CLIPBOARDUPDATE` listener with independent text/screenshot toggles, global hotkey **`Ctrl+Alt+S`**, native multi-file picker, and 1-click Explorer **Send To → AirClip** integration.
+  - **Android**: Zero-background-drain foreground auto-sync + native **Quick Settings Tile (`AirClip 剪贴板`)** for 1-tap clipboard sync from any app, plus an on-demand **Live Receiver Mode** with configurable auto-sleep.
+- **Ultra-Lightweight Footprint & FlClash-Inspired UI**
+  - **Go Server**: ~6 MB static binary, ~6 MB RSS RAM.
+  - **Windows Client**: Pure Go (`CGO_ENABLED=0`) single-file tray binary (~10 MB, no Electron/WebView).
+  - **Android Client**: **Flutter Material 3 UI** inspired by FlClash (rounded tonal surfaces, Light/Dark/System themes, 6 accent seeds, **Hide from Recents** toggle) paired with a **pure native Kotlin share & streaming engine** that handles share intents in `<30ms` without waking the Flutter engine (0% idle battery drain).
+
+### Quick Start
+
+1. Download binaries from [GitHub Releases](https://github.com/Serendipity-Xan/AirClip/releases) (`airclip-server-linux-amd64`, `AirClip-windows-amd64.exe`, `AirClip-android-arm64-v8a.apk`).
+2. Run `airclip-server` behind Nginx or Caddy with HTTPS and unbuffered streaming (see [deploy/](deploy/) for ready-to-use Systemd, Docker Compose, Nginx, and Caddy templates).
+3. Launch `AirClip.exe`, configure your server URL & shared token via the system tray menu, open **Show Pairing QR Code**, and scan it from the Android app to pair in one tap.
+
+### Protocol & Documentation
+
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Core multi-peer signaling, LAN TLS pinning, offline spool, and clipboard spec
+- [docs/P2P_PROTOCOL.md](docs/P2P_PROTOCOL.md) — v1.2 STUN + UDP hole-punching wire format (`ACP1`), AES-256-GCM SACK tunnel, and multipart relay spec
+
+### License
+
+[MIT](LICENSE)

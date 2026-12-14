@@ -1,0 +1,424 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"airclip/server/internal/protocol"
+)
+
+var (
+	ErrOfflineTooLarge  = errors.New("offline payload exceeds per-file limit")
+	ErrOfflineQuotaFull = errors.New("offline storage pool quota full")
+	ErrOfflineNotFound  = errors.New("offline transfer not found")
+)
+
+const spoolCopyBufSize = 64 * 1024
+
+// OfflineStore manages disk-backed offline spool files with per-file, total-pool, and TTL limits.
+type OfflineStore struct {
+	mu            sync.Mutex
+	dir           string
+	maxFileBytes  int64
+	maxTotalBytes int64
+	ttl           time.Duration
+	now           func() time.Time
+	items         map[string]protocol.TransferMeta
+	totalBytes    int64
+}
+
+// NewOfflineStore initializes the offline spool directory and restores valid non-expired entries.
+func NewOfflineStore(dataDir string, maxFileBytes, maxTotalBytes int64, ttl time.Duration) (*OfflineStore, error) {
+	dir := filepath.Join(dataDir, "offline")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create offline spool dir: %w", err)
+	}
+
+	s := &OfflineStore{
+		dir:           dir,
+		maxFileBytes:  maxFileBytes,
+		maxTotalBytes: maxTotalBytes,
+		ttl:           ttl,
+		now:           time.Now,
+		items:         make(map[string]protocol.TransferMeta),
+	}
+
+	if err := s.loadAndRecover(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// SetClock overrides the clock function (intended for deterministic TTL tests).
+func (s *OfflineStore) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fn == nil {
+		s.now = time.Now
+		return
+	}
+	s.now = fn
+}
+
+func (s *OfflineStore) loadAndRecover() error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return fmt.Errorf("read offline spool dir: %w", err)
+	}
+
+	validBins := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		fullPath := filepath.Join(s.dir, name)
+
+		// Remove leftover temporary files from interrupted uploads.
+		if strings.HasSuffix(name, ".tmp") {
+			_ = os.Remove(fullPath)
+			continue
+		}
+
+		if !strings.HasSuffix(name, ".meta.json") {
+			continue
+		}
+
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			_ = os.Remove(fullPath)
+			continue
+		}
+		var meta protocol.TransferMeta
+		if err := json.Unmarshal(raw, &meta); err != nil || !protocol.IsSafeID(meta.TransferID) {
+			_ = os.Remove(fullPath)
+			continue
+		}
+
+		binPath := s.binPath(meta.TransferID)
+		stat, err := os.Stat(binPath)
+		if err != nil || stat.IsDir() || s.isExpiredLocked(meta) {
+			_ = os.Remove(fullPath)
+			_ = os.Remove(binPath)
+			continue
+		}
+
+		meta.Size = stat.Size()
+		meta.Mode = protocol.ModeOffline
+		s.items[meta.TransferID] = meta
+		s.totalBytes += meta.Size
+		validBins[filepath.Base(binPath)] = struct{}{}
+	}
+
+	// Sweep orphan .bin files with no matching metadata.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".bin") {
+			if _, ok := validBins[name]; !ok {
+				_ = os.Remove(filepath.Join(s.dir, name))
+			}
+		}
+	}
+
+	return nil
+}
+
+// Save streams body into an offline spool file, enforcing per-file limit, total pool cap, and atomic commit.
+func (s *OfflineStore) Save(ctx context.Context, meta protocol.TransferMeta, body io.Reader) (protocol.TransferMeta, error) {
+	if !protocol.IsSafeID(meta.TransferID) {
+		return protocol.TransferMeta{}, fmt.Errorf("invalid transfer_id %q", meta.TransferID)
+	}
+
+	// 1. Header fast-fail for per-file limit.
+	if meta.Size > s.maxFileBytes {
+		return protocol.TransferMeta{}, ErrOfflineTooLarge
+	}
+
+	// 2. Evict expired entries and fast-fail known-size total pool quota.
+	s.mu.Lock()
+	s.evictExpiredLocked()
+	if meta.Size >= 0 && s.totalBytes+meta.Size > s.maxTotalBytes {
+		s.mu.Unlock()
+		return protocol.TransferMeta{}, ErrOfflineQuotaFull
+	}
+	s.mu.Unlock()
+
+	// 3. Stream body to a temporary file with strict byte cap (maxFileBytes + 1).
+	tmpBinPath := s.binPath(meta.TransferID) + ".tmp"
+	f, err := os.OpenFile(tmpBinPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return protocol.TransferMeta{}, fmt.Errorf("create temp offline file: %w", err)
+	}
+
+	cleanupTmp := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpBinPath)
+	}
+
+	limited := io.LimitReader(body, s.maxFileBytes+1)
+	buf := make([]byte, spoolCopyBufSize)
+	var written int64
+
+	for {
+		if err := ctx.Err(); err != nil {
+			cleanupTmp()
+			return protocol.TransferMeta{}, err
+		}
+
+		nr, readErr := limited.Read(buf)
+		if nr > 0 {
+			if written+int64(nr) > s.maxFileBytes {
+				cleanupTmp()
+				return protocol.TransferMeta{}, ErrOfflineTooLarge
+			}
+			nw, writeErr := f.Write(buf[:nr])
+			written += int64(nw)
+			if writeErr != nil {
+				cleanupTmp()
+				return protocol.TransferMeta{}, fmt.Errorf("write offline temp file: %w", writeErr)
+			}
+			if nw != nr {
+				cleanupTmp()
+				return protocol.TransferMeta{}, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			cleanupTmp()
+			return protocol.TransferMeta{}, fmt.Errorf("read upload body: %w", readErr)
+		}
+	}
+
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpBinPath)
+		return protocol.TransferMeta{}, fmt.Errorf("close offline temp file: %w", err)
+	}
+
+	// 4. Commit atomically under lock after checking total pool cap.
+	return s.CommitTempFile(meta, tmpBinPath, written)
+}
+
+// CheckQuota validates declaredSize against per-file and total offline pool limits.
+func (s *OfflineStore) CheckQuota(declaredSize int64) error {
+	if declaredSize > s.maxFileBytes {
+		return ErrOfflineTooLarge
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evictExpiredLocked()
+	if declaredSize >= 0 && s.totalBytes+declaredSize > s.maxTotalBytes {
+		return ErrOfflineQuotaFull
+	}
+	return nil
+}
+
+// CreateTempFile creates a writable temporary spool file in the offline directory
+// for parallel multipart chunk writes.
+func (s *OfflineStore) CreateTempFile(transferID string) (string, *os.File, error) {
+	if !protocol.IsSafeID(transferID) {
+		return "", nil, fmt.Errorf("invalid transfer_id %q", transferID)
+	}
+	tmpBinPath := s.binPath(transferID) + ".tmp"
+	f, err := os.OpenFile(tmpBinPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", nil, fmt.Errorf("create temp offline file: %w", err)
+	}
+	return tmpBinPath, f, nil
+}
+
+// CommitTempFile validates limits and atomically commits a closed temporary spool file
+// into the offline store. On error, tmpBinPath is removed.
+func (s *OfflineStore) CommitTempFile(meta protocol.TransferMeta, tmpBinPath string, written int64) (protocol.TransferMeta, error) {
+	if !protocol.IsSafeID(meta.TransferID) {
+		_ = os.Remove(tmpBinPath)
+		return protocol.TransferMeta{}, fmt.Errorf("invalid transfer_id %q", meta.TransferID)
+	}
+	if written > s.maxFileBytes {
+		_ = os.Remove(tmpBinPath)
+		return protocol.TransferMeta{}, ErrOfflineTooLarge
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.evictExpiredLocked()
+	if s.totalBytes+written > s.maxTotalBytes {
+		_ = os.Remove(tmpBinPath)
+		return protocol.TransferMeta{}, ErrOfflineQuotaFull
+	}
+
+	meta.Mode = protocol.ModeOffline
+	meta.Size = written
+	if meta.CreatedAt == 0 {
+		meta.CreatedAt = s.now().Unix()
+	}
+
+	finalBinPath := s.binPath(meta.TransferID)
+	if err := os.Rename(tmpBinPath, finalBinPath); err != nil {
+		_ = os.Remove(tmpBinPath)
+		return protocol.TransferMeta{}, fmt.Errorf("commit offline binary: %w", err)
+	}
+
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		_ = os.Remove(finalBinPath)
+		return protocol.TransferMeta{}, fmt.Errorf("marshal offline metadata: %w", err)
+	}
+
+	tmpMetaPath := s.metaPath(meta.TransferID) + ".tmp"
+	if err := os.WriteFile(tmpMetaPath, metaBytes, 0o644); err != nil {
+		_ = os.Remove(finalBinPath)
+		return protocol.TransferMeta{}, fmt.Errorf("write temp offline metadata: %w", err)
+	}
+	if err := os.Rename(tmpMetaPath, s.metaPath(meta.TransferID)); err != nil {
+		_ = os.Remove(tmpMetaPath)
+		_ = os.Remove(finalBinPath)
+		return protocol.TransferMeta{}, fmt.Errorf("commit offline metadata: %w", err)
+	}
+
+	s.items[meta.TransferID] = meta
+	s.totalBytes += written
+	return meta, nil
+}
+
+// Open opens a non-expired offline spool file for streaming to a receiver.
+func (s *OfflineStore) Open(transferID string) (protocol.TransferMeta, *os.File, error) {
+	if !protocol.IsSafeID(transferID) {
+		return protocol.TransferMeta{}, nil, ErrOfflineNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	meta, ok := s.items[transferID]
+	if !ok {
+		return protocol.TransferMeta{}, nil, ErrOfflineNotFound
+	}
+	if s.isExpiredLocked(meta) {
+		s.deleteLocked(transferID)
+		return protocol.TransferMeta{}, nil, ErrOfflineNotFound
+	}
+
+	f, err := os.Open(s.binPath(transferID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.deleteLocked(transferID)
+			return protocol.TransferMeta{}, nil, ErrOfflineNotFound
+		}
+		return protocol.TransferMeta{}, nil, err
+	}
+	return meta, f, nil
+}
+
+// Delete removes an offline spool item and its disk files immediately.
+func (s *OfflineStore) Delete(transferID string) bool {
+	if !protocol.IsSafeID(transferID) {
+		return false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleteLocked(transferID)
+}
+
+// PendingForDevice returns all non-expired pending offline items for the given device.
+func (s *OfflineStore) PendingForDevice(deviceID string) []protocol.TransferMeta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.evictExpiredLocked()
+
+	out := make([]protocol.TransferMeta, 0)
+	for _, meta := range s.items {
+		if meta.ToDeviceID == deviceID {
+			out = append(out, meta)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		if out[i].BatchID != out[j].BatchID {
+			return out[i].BatchID < out[j].BatchID
+		}
+		if out[i].BatchIndex != out[j].BatchIndex {
+			return out[i].BatchIndex < out[j].BatchIndex
+		}
+		return out[i].TransferID < out[j].TransferID
+	})
+	return out
+}
+
+// CleanExpired deletes all expired offline entries and returns the count removed.
+func (s *OfflineStore) CleanExpired() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evictExpiredLocked()
+}
+
+// Stats returns the current item count and total bytes stored in the offline pool.
+func (s *OfflineStore) Stats() (count int, totalBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.items), s.totalBytes
+}
+
+// Dir returns the offline spool directory path.
+func (s *OfflineStore) Dir() string {
+	return s.dir
+}
+
+func (s *OfflineStore) evictExpiredLocked() int {
+	removed := 0
+	for id, meta := range s.items {
+		if s.isExpiredLocked(meta) {
+			s.deleteLocked(id)
+			removed++
+		}
+	}
+	return removed
+}
+
+func (s *OfflineStore) isExpiredLocked(meta protocol.TransferMeta) bool {
+	if meta.CreatedAt <= 0 {
+		return false
+	}
+	age := s.now().Sub(time.Unix(meta.CreatedAt, 0))
+	return age >= s.ttl
+}
+
+func (s *OfflineStore) deleteLocked(transferID string) bool {
+	meta, ok := s.items[transferID]
+	if ok {
+		delete(s.items, transferID)
+		s.totalBytes -= meta.Size
+		if s.totalBytes < 0 {
+			s.totalBytes = 0
+		}
+	}
+	_ = os.Remove(s.binPath(transferID))
+	_ = os.Remove(s.metaPath(transferID))
+	return ok
+}
+
+func (s *OfflineStore) binPath(transferID string) string {
+	return filepath.Join(s.dir, transferID+".bin")
+}
+
+func (s *OfflineStore) metaPath(transferID string) string {
+	return filepath.Join(s.dir, transferID+".meta.json")
+}

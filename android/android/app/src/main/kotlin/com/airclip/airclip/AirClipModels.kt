@@ -1,0 +1,257 @@
+package com.airclip.airclip
+
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class DeviceInfo(
+    val deviceId: String,
+    val name: String,
+    val platform: String,
+    val online: Boolean,
+    val lanAddrs: List<String>,
+    val lanCertFp: String,
+    val lastSeen: Long,
+    val lanReachable: Boolean = false,
+    val lanLatencyMs: Long = -1L,
+    val bestLanAddr: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("device_id", deviceId)
+        put("name", name)
+        put("platform", platform)
+        put("online", online)
+        put("lan_addrs", JSONArray(lanAddrs))
+        put("lan_cert_fp", lanCertFp)
+        put("last_seen", lastSeen)
+        put("lan_reachable", lanReachable)
+        put("lan_latency_ms", lanLatencyMs)
+        put("best_lan_addr", bestLanAddr)
+    }
+
+    fun toMap(): Map<String, Any?> = mapOf(
+        "device_id" to deviceId,
+        "name" to name,
+        "platform" to platform,
+        "online" to online,
+        "lan_addrs" to lanAddrs,
+        "lan_cert_fp" to lanCertFp,
+        "last_seen" to lastSeen,
+        "lan_reachable" to lanReachable,
+        "lan_latency_ms" to lanLatencyMs,
+        "best_lan_addr" to bestLanAddr
+    )
+
+    companion object {
+        fun fromJson(obj: JSONObject): DeviceInfo {
+            val addrsArr = obj.optJSONArray("lan_addrs")
+            val addrs = mutableListOf<String>()
+            if (addrsArr != null) {
+                for (i in 0 until addrsArr.length()) {
+                    val v = addrsArr.optString(i, "").trim()
+                    if (v.isNotEmpty()) addrs.add(v)
+                }
+            }
+            return DeviceInfo(
+                deviceId = obj.optString("device_id", "").trim(),
+                name = obj.optString("name", "未命名设备").ifBlank { "未命名设备" },
+                platform = obj.optString("platform", "windows").ifBlank { "windows" },
+                online = obj.optBoolean("online", false),
+                lanAddrs = addrs,
+                lanCertFp = obj.optString("lan_cert_fp", "").trim().lowercase(),
+                lastSeen = obj.optLong("last_seen", 0L),
+                lanReachable = obj.optBoolean("lan_reachable", false),
+                lanLatencyMs = obj.optLong("lan_latency_ms", -1L),
+                bestLanAddr = obj.optString("best_lan_addr", "").trim()
+            )
+        }
+    }
+}
+
+data class AirClipConfig(
+    val deviceId: String,
+    val deviceName: String,
+    val serverUrl: String,
+    val token: String,
+    val manualLanAddr: String,
+    val defaultTargetId: String,
+    val askWhenMultiple: Boolean,
+    val lanProbeTimeoutMs: Int,
+    val excludeFromRecents: Boolean,
+    val themeMode: String, // "system" | "light" | "dark"
+    val seedColor: Int,
+    val autoSyncClipboardOnResume: Boolean = true,
+    val receiverAutoSleepMinutes: Int = 30
+) {
+    val isConfigured: Boolean
+        get() = token.isNotBlank() && (serverUrl.isNotBlank() || manualLanAddr.isNotBlank())
+
+    fun normalizedServerUrl(): String = serverUrl.trim().trimEnd('/')
+
+    fun toMap(): Map<String, Any?> = mapOf(
+        "device_id" to deviceId,
+        "device_name" to deviceName,
+        "server_url" to serverUrl,
+        "token" to token,
+        "manual_lan_addr" to manualLanAddr,
+        "default_target_id" to defaultTargetId,
+        "ask_when_multiple" to askWhenMultiple,
+        "lan_probe_timeout_ms" to lanProbeTimeoutMs,
+        "exclude_from_recents" to excludeFromRecents,
+        "theme_mode" to themeMode,
+        "seed_color" to seedColor,
+        "auto_sync_clipboard_on_resume" to autoSyncClipboardOnResume,
+        "receiver_auto_sleep_minutes" to receiverAutoSleepMinutes
+    )
+}
+
+data class TransferMeta(
+    val transferId: String,
+    val batchId: String,
+    val batchIndex: Int,
+    val batchTotal: Int,
+    val fromDeviceId: String,
+    val fromDeviceName: String,
+    val toDeviceId: String,
+    val kind: String, // "image" | "video" | "file" | "text"
+    val filename: String,
+    val mimeType: String,
+    val size: Long,
+    val mode: String, // "lan" | "stream" | "offline"
+    val syncSource: String = "share", // "share" | "clipboard"
+    val createdAt: Long = 0L
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): TransferMeta = TransferMeta(
+            transferId = obj.optString("transfer_id", "").trim(),
+            batchId = obj.optString("batch_id", "").trim(),
+            batchIndex = obj.optInt("batch_index", 0),
+            batchTotal = obj.optInt("batch_total", 1).coerceAtLeast(1),
+            fromDeviceId = obj.optString("from_device_id", "").trim(),
+            fromDeviceName = obj.optString("from_device_name", "远端设备").ifBlank { "远端设备" },
+            toDeviceId = obj.optString("to_device_id", "").trim(),
+            kind = obj.optString("kind", "file").ifBlank { "file" },
+            filename = obj.optString("filename", "file").ifBlank { "file" },
+            mimeType = obj.optString("mime_type", "application/octet-stream").ifBlank { "application/octet-stream" },
+            size = obj.optLong("size", -1L),
+            mode = obj.optString("mode", "offline").ifBlank { "offline" },
+            syncSource = obj.optString("sync_source", "share").ifBlank { "share" },
+            createdAt = obj.optLong("created_at", 0L)
+        )
+    }
+}
+
+data class TransferHistoryEntry(
+    val id: String,
+    val timestamp: Long,
+    val targetId: String,
+    val targetName: String,
+    val route: String, // "lan" | "p2p" | "stream" | "offline" | "failed"
+    val fileCount: Int,
+    val totalBytes: Long,
+    val primaryKind: String, // "image" | "video" | "file" | "text"
+    val summary: String,
+    val error: String?,
+    val durationMs: Long,
+    val direction: String = "sent", // "sent" | "received"
+    val syncSource: String = "share", // "share" | "clipboard"
+    val textPreview: String? = null,
+    val savedUri: String? = null
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("timestamp", timestamp)
+        put("target_id", targetId)
+        put("target_name", targetName)
+        put("route", route)
+        put("file_count", fileCount)
+        put("total_bytes", totalBytes)
+        put("primary_kind", primaryKind)
+        put("summary", summary)
+        if (error != null) put("error", error)
+        put("duration_ms", durationMs)
+        put("direction", direction)
+        put("sync_source", syncSource)
+        if (textPreview != null) put("text_preview", textPreview)
+        if (savedUri != null) put("saved_uri", savedUri)
+    }
+
+    fun toMap(): Map<String, Any?> = mapOf(
+        "id" to id,
+        "timestamp" to timestamp,
+        "target_id" to targetId,
+        "target_name" to targetName,
+        "route" to route,
+        "file_count" to fileCount,
+        "total_bytes" to totalBytes,
+        "primary_kind" to primaryKind,
+        "summary" to summary,
+        "error" to error,
+        "duration_ms" to durationMs,
+        "direction" to direction,
+        "sync_source" to syncSource,
+        "text_preview" to textPreview,
+        "saved_uri" to savedUri
+    )
+
+    companion object {
+        fun fromJson(obj: JSONObject): TransferHistoryEntry = TransferHistoryEntry(
+            id = obj.optString("id", ""),
+            timestamp = obj.optLong("timestamp", 0L),
+            targetId = obj.optString("target_id", ""),
+            targetName = obj.optString("target_name", "目标设备"),
+            route = obj.optString("route", "failed"),
+            fileCount = obj.optInt("file_count", 1),
+            totalBytes = obj.optLong("total_bytes", 0L),
+            primaryKind = obj.optString("primary_kind", "file"),
+            summary = obj.optString("summary", ""),
+            error = obj.optString("error", "").ifBlank { null },
+            durationMs = obj.optLong("duration_ms", 0L),
+            direction = obj.optString("direction", "sent").ifBlank { "sent" },
+            syncSource = obj.optString("sync_source", "share").ifBlank { "share" },
+            textPreview = obj.optString("text_preview", "").ifBlank { null },
+            savedUri = obj.optString("saved_uri", "").ifBlank { null }
+        )
+    }
+}
+
+data class PairingPayload(
+    val serverUrl: String,
+    val token: String,
+    val targetId: String,
+    val targetName: String,
+    val lanAddr: String,
+    val certFp: String
+) {
+    companion object {
+        fun parse(raw: String): PairingPayload? {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("airclip://", ignoreCase = true)) return null
+            val uri = try {
+                Uri.parse(trimmed)
+            } catch (_: Exception) {
+                return null
+            }
+            if (!uri.scheme.equals("airclip", ignoreCase = true)) return null
+            if (!uri.host.equals("pair", ignoreCase = true)) return null
+
+            val url = uri.getQueryParameter("url")?.trim()?.trimEnd('/') ?: ""
+            val token = uri.getQueryParameter("token")?.trim() ?: ""
+            if (token.isBlank()) return null
+
+            val targetId = uri.getQueryParameter("target_id")?.trim() ?: ""
+            val targetName = uri.getQueryParameter("target_name")?.trim() ?: ""
+            val lan = uri.getQueryParameter("lan")?.trim() ?: ""
+            val fp = uri.getQueryParameter("fp")?.trim()?.lowercase() ?: ""
+
+            return PairingPayload(
+                serverUrl = url,
+                token = token,
+                targetId = targetId,
+                targetName = targetName,
+                lanAddr = lan,
+                certFp = fp
+            )
+        }
+    }
+}

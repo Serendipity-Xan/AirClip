@@ -1,0 +1,1112 @@
+package sender
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
+	"airclip/pc-windows/internal/p2p"
+	"airclip/pc-windows/internal/protocol"
+)
+
+const (
+	DefaultLANProbeTimeout = 300 * time.Millisecond
+	StreamBufferSize       = 64 * 1024 // 64 KiB streaming buffer
+	MaxAutoSyncTextBytes   = 64 * 1024
+	MaxAutoSyncImageBytes  = 10 * 1024 * 1024
+
+	// Tier 3 parallel relay tuning per P2P_PROTOCOL.md sections 1 and 4.
+	MultipartThreshold    = 512 * 1024 // files > 512 KiB use parallel multipart upload
+	MultipartChunkSize    = 512 * 1024 // 512 KiB chunks
+	MultipartWorkers      = 6          // 6 parallel independent TCP workers for single large files
+	BatchMultipartWorkers = 3          // per-file chunk workers when uploading multiple large files concurrently
+	BatchFileConcurrency  = 4          // up to 4 concurrent files in multi-file batches
+	multipartChunkRetries = 2
+)
+
+// PushResult summarizes a completed single or batch outbound transfer.
+type PushResult struct {
+	Mode       string // "lan" | "p2p" | "stream" | "offline"
+	TransferID string
+	BatchID    string
+	Bytes      int64
+	Count      int
+	TargetName string
+}
+
+// APIError represents a structured HTTP error returned by the server or LAN peer.
+type APIError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		if e.Code != "" {
+			return fmt.Sprintf("HTTP %d (%s): %s", e.StatusCode, e.Code, e.Message)
+		}
+		return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("HTTP %d (%s)", e.StatusCode, e.Code)
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
+// FriendlyError converts sender errors (including HTTP 409 TARGET_OFFLINE_TOO_LARGE) into user-facing Chinese messages.
+func FriendlyError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case "TARGET_OFFLINE_TOO_LARGE":
+			if apiErr.Message != "" {
+				return apiErr.Message
+			}
+			return "目标设备离线，超过 50MB 的文件不暂存服务器"
+		case "TARGET_NOT_FOUND":
+			return "目标设备不存在或尚未注册"
+		case "OFFLINE_QUOTA_FULL":
+			return "服务器离线暂存空间已满，请先让目标设备上线收取"
+		case "RECEIVER_TIMEOUT":
+			return "目标设备在线但 20 秒内未接收，传输已超时"
+		case "UNAUTHORIZED":
+			return "共享密钥无效，请检查服务器与密钥配置"
+		}
+		if apiErr.Message != "" {
+			return apiErr.Message
+		}
+	}
+	return err.Error()
+}
+
+// RouteLabel returns a Chinese label for a transfer route mode.
+func RouteLabel(mode string) string {
+	switch mode {
+	case protocol.ModeLAN:
+		return "局域网直连"
+	case protocol.ModeP2P:
+		return "P2P 国内直连"
+	case protocol.ModeOffline:
+		return "离线暂存"
+	case protocol.ModeStream:
+		return "公网加速中转"
+	default:
+		return "公网加速中转"
+	}
+}
+
+// RemoteDevices filters out selfID and sorts remote devices (online first, then most recently seen).
+func RemoteDevices(devices []protocol.DeviceInfo, selfID string) []protocol.DeviceInfo {
+	out := make([]protocol.DeviceInfo, 0, len(devices))
+	for _, d := range devices {
+		if d.DeviceID == "" || d.DeviceID == selfID {
+			continue
+		}
+		out = append(out, d)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Online != out[j].Online {
+			return out[i].Online
+		}
+		if out[i].LastSeen != out[j].LastSeen {
+			return out[i].LastSeen > out[j].LastSeen
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+// ResolveTarget selects the active remote device using defaultTargetID -> sole peer -> first online/recent peer.
+func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string) (protocol.DeviceInfo, bool) {
+	remotes := RemoteDevices(devices, selfID)
+	if len(remotes) == 0 {
+		return protocol.DeviceInfo{}, false
+	}
+	if defaultTargetID != "" {
+		for _, d := range remotes {
+			if d.DeviceID == defaultTargetID {
+				return d, true
+			}
+		}
+	}
+	return remotes[0], true
+}
+
+// Sender implements AirClip's 3-tier outbound transfer engine:
+// Tier 1: LAN HTTPS (300ms pinned probe)
+// Tier 2: P2P UDP domestic direct tunnel (STUN + UDP hole punch + AES-256-GCM SACK)
+// Tier 3: VPS multi-stream parallel relay (4 concurrent files; 6 parallel TCP multipart workers for >512 KiB).
+type Sender struct {
+	getConfig          func() config.Config
+	relayClient        *http.Client
+	p2pOfferClient     *http.Client
+	lanProbeTimeout    time.Duration
+	disableP2P         bool
+	p2pSTUNServers     []string
+	p2pIncludeLoopback bool
+	p2pPunchTimeout    time.Duration
+	p2pOfferTimeout    time.Duration
+}
+
+// New creates a new outbound Sender backed by getConfig.
+func New(getConfig func() config.Config) *Sender {
+	// Disable HTTP/2 multiplexing (TLSNextProto empty non-nil map + ForceAttemptHTTP2=false)
+	// so Tier 3 parallel workers open genuinely independent TCP sockets across high-RTT WAN links.
+	relayTransport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		WriteBufferSize:       StreamBufferSize,
+		ReadBufferSize:        StreamBufferSize,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       24,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+	}
+	offerTransport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+	}
+	return &Sender{
+		getConfig:       getConfig,
+		relayClient:     &http.Client{Transport: relayTransport},
+		p2pOfferClient:  &http.Client{Transport: offerTransport},
+		lanProbeTimeout: DefaultLANProbeTimeout,
+	}
+}
+
+// FetchDevices queries GET <server_url>/api/v1/devices using the configured Bearer token.
+func (s *Sender) FetchDevices(ctx context.Context) ([]protocol.DeviceInfo, error) {
+	cfg := s.getConfig()
+	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("未配置服务器地址或共享密钥")
+	}
+
+	reqURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/devices"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build devices request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+
+	resp, err := s.relayClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch devices: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseAPIError(resp)
+	}
+
+	var parsed protocol.DevicesResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("decode devices response: %w", err)
+	}
+	return parsed.Devices, nil
+}
+
+// SendText sends UTF-8 text to target using 3-tier routing (LAN -> P2P -> Relay).
+func (s *Sender) SendText(ctx context.Context, target protocol.DeviceInfo, text string, syncSource string) (PushResult, error) {
+	if text == "" {
+		return PushResult{}, errors.New("文本内容为空")
+	}
+	payload := []byte(text)
+	batchID := generateBatchID()
+	item := uploadItem{
+		batchID:    batchID,
+		batchIndex: 0,
+		batchTotal: 1,
+		kind:       protocol.KindText,
+		filename:   "clipboard.txt",
+		mimeType:   "text/plain; charset=utf-8",
+		size:       int64(len(payload)),
+		syncSource: protocol.NormalizeSyncSource(syncSource),
+		openBody: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		},
+		openRange: func(offset, length int64) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload[offset : offset+length])), nil
+		},
+	}
+
+	return s.sendBatch(ctx, target, batchID, []uploadItem{item})
+}
+
+// SendImageBytes sends PNG image bytes to target using 3-tier routing (LAN -> P2P -> Parallel Relay).
+func (s *Sender) SendImageBytes(ctx context.Context, target protocol.DeviceInfo, filename string, pngBytes []byte, syncSource string) (PushResult, error) {
+	if len(pngBytes) == 0 {
+		return PushResult{}, errors.New("图片内容为空")
+	}
+	if strings.TrimSpace(filename) == "" {
+		filename = fmt.Sprintf("clipboard_%s.png", time.Now().Format("20060102_150405"))
+	}
+	batchID := generateBatchID()
+	item := uploadItem{
+		batchID:    batchID,
+		batchIndex: 0,
+		batchTotal: 1,
+		kind:       protocol.KindImage,
+		filename:   filename,
+		mimeType:   "image/png",
+		size:       int64(len(pngBytes)),
+		syncSource: protocol.NormalizeSyncSource(syncSource),
+		openBody: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(pngBytes)), nil
+		},
+		openRange: func(offset, length int64) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(pngBytes[offset : offset+length])), nil
+		},
+	}
+
+	return s.sendBatch(ctx, target, batchID, []uploadItem{item})
+}
+
+// SendFiles expands regular files (including top-level files inside passed directories), assigns a shared batch_id,
+// detects kind & MIME by extension, and routes through Tier 1 (LAN) -> Tier 2 (P2P UDP) -> Tier 3 (Parallel Relay)
+// with zero full-file RAM buffering.
+func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, paths []string, syncSource string) (PushResult, error) {
+	resolved, err := ExpandFilePaths(paths)
+	if err != nil {
+		return PushResult{}, err
+	}
+
+	batchID := generateBatchID()
+	normSource := protocol.NormalizeSyncSource(syncSource)
+
+	items := make([]uploadItem, 0, len(resolved))
+	for i, filePath := range resolved {
+		info, err := os.Stat(filePath)
+		if err != nil {
+			return PushResult{}, fmt.Errorf("无法读取文件 %s: %w", filepath.Base(filePath), err)
+		}
+		filename := filepath.Base(filePath)
+		kind, mimeType := DetectKindAndMime(filename)
+		p := filePath
+
+		items = append(items, uploadItem{
+			batchID:    batchID,
+			batchIndex: i,
+			batchTotal: len(resolved),
+			kind:       kind,
+			filename:   filename,
+			mimeType:   mimeType,
+			size:       info.Size(),
+			syncSource: normSource,
+			openBody: func() (io.ReadCloser, error) {
+				f, err := os.Open(p)
+				if err != nil {
+					return nil, err
+				}
+				return &bufferedFileCloser{
+					Reader: bufio.NewReaderSize(f, StreamBufferSize),
+					file:   f,
+				}, nil
+			},
+			openRange: func(offset, length int64) (io.ReadCloser, error) {
+				f, err := os.Open(p)
+				if err != nil {
+					return nil, err
+				}
+				return &sectionFileCloser{
+					Reader: io.NewSectionReader(f, offset, length),
+					file:   f,
+				}, nil
+			},
+		})
+	}
+
+	return s.sendBatch(ctx, target, batchID, items)
+}
+
+type bufferedFileCloser struct {
+	io.Reader
+	file *os.File
+}
+
+func (b *bufferedFileCloser) Close() error {
+	return b.file.Close()
+}
+
+type sectionFileCloser struct {
+	io.Reader
+	file *os.File
+}
+
+func (s *sectionFileCloser) Close() error {
+	return s.file.Close()
+}
+
+type uploadItem struct {
+	batchID    string
+	batchIndex int
+	batchTotal int
+	kind       string
+	filename   string
+	mimeType   string
+	size       int64
+	syncSource string
+	openBody   func() (io.ReadCloser, error)
+	openRange  func(offset, length int64) (io.ReadCloser, error)
+}
+
+func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
+	cfg := s.getConfig()
+	if strings.TrimSpace(cfg.Token) == "" {
+		return PushResult{}, errors.New("未配置共享密钥")
+	}
+
+	// Tier 1: LAN HTTPS direct (300ms pinned TLS probe).
+	lanAddr := s.probeLAN(ctx, target)
+	if lanAddr != "" && isValidCertFP(target.LANCertFP) {
+		lanClient := newPinnedLANClient(target.LANCertFP, 0)
+		lanEndpoint := "https://" + lanAddr + "/api/v1/lan/push"
+		var lanBytes int64
+		var lastTID string
+		lanFailedIdx := -1
+		var lanErr error
+
+		for i, item := range items {
+			res, err := s.doPush(ctx, cfg, target, lanEndpoint, lanClient, item, true)
+			if err != nil {
+				var apiErr *APIError
+				if strings.TrimSpace(cfg.ServerURL) == "" || errors.As(err, &apiErr) || ctx.Err() != nil {
+					return PushResult{}, err
+				}
+				lanFailedIdx = i
+				lanErr = err
+				break
+			}
+			lanBytes += res.Bytes
+			lastTID = res.TransferID
+		}
+		if lanFailedIdx == -1 {
+			return PushResult{
+				Mode:       protocol.ModeLAN,
+				TransferID: lastTID,
+				BatchID:    batchID,
+				Bytes:      lanBytes,
+				Count:      len(items),
+				TargetName: displayTargetName(target),
+			}, nil
+		}
+		// If LAN failed mid-batch after item 0, finish remaining items on Tier 3.
+		if lanFailedIdx > 0 {
+			remRes, err := s.sendBatchRelay(ctx, cfg, target, batchID, items[lanFailedIdx:])
+			if err != nil {
+				return PushResult{}, err
+			}
+			remRes.Bytes += lanBytes
+			remRes.Count = len(items)
+			return remRes, nil
+		}
+		_ = lanErr
+	}
+
+	if strings.TrimSpace(cfg.ServerURL) == "" {
+		return PushResult{}, errors.New("局域网直连不可达且未配置中转服务器地址")
+	}
+
+	// Tier 2: P2P UDP domestic direct tunnel when target is online and LAN failed.
+	if target.Online && !s.disableP2P {
+		p2pItems := make([]p2p.SendItem, len(items))
+		for i, it := range items {
+			p2pItems[i] = p2p.SendItem{
+				BatchID:    it.batchID,
+				BatchIndex: it.batchIndex,
+				BatchTotal: it.batchTotal,
+				Kind:       it.kind,
+				Filename:   it.filename,
+				MimeType:   it.mimeType,
+				Size:       it.size,
+				SyncSource: it.syncSource,
+				OpenBody:   it.openBody,
+			}
+		}
+		p2pRes, err := p2p.SendBatch(ctx, p2p.SendBatchOptions{
+			ServerURL:        cfg.ServerURL,
+			Token:            cfg.Token,
+			FromDeviceID:     cfg.DeviceID,
+			FromDeviceName:   cfg.DeviceName,
+			ToDeviceID:       target.DeviceID,
+			Items:            p2pItems,
+			HTTPClient:       s.p2pOfferClient,
+			STUNServers:      s.p2pSTUNServers,
+			IncludeLoopback:  s.p2pIncludeLoopback,
+			PunchTimeout:     s.p2pPunchTimeout,
+			OfferHTTPTimeout: s.p2pOfferTimeout,
+		})
+		if err == nil {
+			return PushResult{
+				Mode:       protocol.ModeP2P,
+				TransferID: p2pRes.SessionID,
+				BatchID:    batchID,
+				Bytes:      p2pRes.Bytes,
+				Count:      p2pRes.Count,
+				TargetName: displayTargetName(target),
+			}, nil
+		}
+		if ctx.Err() != nil {
+			return PushResult{}, ctx.Err()
+		}
+		// Seamless fallback to Tier 3 on target offline (409), answer timeout (504), or punch failure.
+	}
+
+	// Tier 3: VPS multi-stream parallel relay.
+	return s.sendBatchRelay(ctx, cfg, target, batchID, items)
+}
+
+func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
+	if len(items) == 1 {
+		res, err := s.pushRelayItem(ctx, cfg, target, items[0], MultipartWorkers)
+		if err != nil {
+			return PushResult{}, err
+		}
+		res.BatchID = batchID
+		res.Count = 1
+		res.TargetName = displayTargetName(target)
+		return res, nil
+	}
+
+	// Multi-file batch: upload up to 4 files concurrently.
+	concurrency := BatchFileConcurrency
+	if len(items) < concurrency {
+		concurrency = len(items)
+	}
+
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
+
+	type fileResult struct {
+		res PushResult
+		err error
+	}
+	results := make([]fileResult, len(items))
+	jobs := make(chan int, len(items))
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+
+	var firstErrMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if batchCtx.Err() != nil {
+					return
+				}
+				res, err := s.pushRelayItem(batchCtx, cfg, target, items[idx], BatchMultipartWorkers)
+				results[idx] = fileResult{res: res, err: err}
+				if err != nil {
+					firstErrMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancelBatch()
+					}
+					firstErrMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return PushResult{}, firstErr
+	}
+
+	var totalBytes int64
+	mode := protocol.ModeStream
+	var lastTID string
+	for _, fr := range results {
+		totalBytes += fr.res.Bytes
+		if fr.res.TransferID != "" {
+			lastTID = fr.res.TransferID
+		}
+		if fr.res.Mode == protocol.ModeOffline {
+			mode = protocol.ModeOffline
+		}
+	}
+
+	return PushResult{
+		Mode:       mode,
+		TransferID: lastTID,
+		BatchID:    batchID,
+		Bytes:      totalBytes,
+		Count:      len(items),
+		TargetName: displayTargetName(target),
+	}, nil
+}
+
+func (s *Sender) pushRelayItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, mpWorkers int) (PushResult, error) {
+	// Single files > 512 KiB (non-text) use parallel multipart relay; small files <= 512 KiB and text use /api/v1/relay/push.
+	if item.kind != protocol.KindText && item.size > MultipartThreshold && item.openRange != nil {
+		return s.pushMultipart(ctx, cfg, target, item, mpWorkers)
+	}
+	relayURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/push"
+	return s.doPush(ctx, cfg, target, relayURL, s.relayClient, item, false)
+}
+
+func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, workers int) (PushResult, error) {
+	baseURL := strings.TrimRight(cfg.ServerURL, "/")
+	chunkSize := int64(MultipartChunkSize)
+	chunkCount := int((item.size + chunkSize - 1) / chunkSize)
+	if chunkCount < 1 {
+		chunkCount = 1
+	}
+
+	// Step 1: POST /api/v1/relay/multipart/init
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/relay/multipart/init", nil)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("build multipart init request: %w", err)
+	}
+	applyAirClipHeaders(initReq.Header, cfg, target, item)
+	initReq.Header.Set(protocol.HeaderChunkSize, strconv.FormatInt(chunkSize, 10))
+	initReq.Header.Set(protocol.HeaderChunkCount, strconv.Itoa(chunkCount))
+
+	initResp, err := s.relayClient.Do(initReq)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("multipart init: %w", err)
+	}
+	defer initResp.Body.Close()
+
+	if initResp.StatusCode != http.StatusOK {
+		apiErr := parseAPIError(initResp)
+		// Graceful backwards-compatibility fallback if an older v1.1 server lacks multipart endpoints.
+		var parsedErr *APIError
+		if errors.As(apiErr, &parsedErr) && parsedErr.StatusCode == http.StatusNotFound && parsedErr.Code == "" {
+			return s.doPush(ctx, cfg, target, baseURL+"/api/v1/relay/push", s.relayClient, item, false)
+		}
+		return PushResult{}, apiErr
+	}
+
+	var initParsed protocol.MultipartInitResponse
+	if err := json.NewDecoder(io.LimitReader(initResp.Body, 64*1024)).Decode(&initParsed); err != nil {
+		return PushResult{}, fmt.Errorf("decode multipart init response: %w", err)
+	}
+	if !initParsed.OK || strings.TrimSpace(initParsed.TransferID) == "" {
+		return PushResult{}, &APIError{
+			StatusCode: initResp.StatusCode,
+			Code:       initParsed.Code,
+			Message:    initParsed.Error,
+		}
+	}
+
+	transferID := initParsed.TransferID
+	if initParsed.ChunkSize > 0 {
+		chunkSize = int64(initParsed.ChunkSize)
+		chunkCount = int((item.size + chunkSize - 1) / chunkSize)
+		if chunkCount < 1 {
+			chunkCount = 1
+		}
+	}
+
+	// Step 2: Parallel PUT /api/v1/relay/multipart/{transfer_id}/{chunk_index} across independent TCP workers.
+	if workers <= 0 {
+		workers = MultipartWorkers
+	}
+	if chunkCount < workers {
+		workers = chunkCount
+	}
+
+	mpCtx, cancelMP := context.WithCancel(ctx)
+	defer cancelMP()
+
+	jobs := make(chan int, chunkCount)
+	for i := 0; i < chunkCount; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var firstErrMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	escapedID := url.PathEscape(transferID)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if mpCtx.Err() != nil {
+					return
+				}
+				offset := int64(idx) * chunkSize
+				length := chunkSize
+				if offset+length > item.size {
+					length = item.size - offset
+				}
+
+				chunkURL := fmt.Sprintf("%s/api/v1/relay/multipart/%s/%d", baseURL, escapedID, idx)
+				var chunkErr error
+				for attempt := 0; attempt <= multipartChunkRetries; attempt++ {
+					if mpCtx.Err() != nil {
+						return
+					}
+					chunkErr = s.uploadMultipartChunk(mpCtx, cfg.Token, chunkURL, item, offset, length)
+					if chunkErr == nil {
+						break
+					}
+					var apiErr *APIError
+					if errors.As(chunkErr, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
+						break // Do not retry client/API rejections.
+					}
+				}
+				if chunkErr != nil {
+					firstErrMu.Lock()
+					if firstErr == nil {
+						firstErr = chunkErr
+						cancelMP()
+					}
+					firstErrMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return PushResult{}, firstErr
+	}
+
+	// Step 3: POST /api/v1/relay/multipart/{transfer_id}/complete
+	completeURL := fmt.Sprintf("%s/api/v1/relay/multipart/%s/complete", baseURL, escapedID)
+	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, completeURL, nil)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("build multipart complete request: %w", err)
+	}
+	compReq.Header.Set("Authorization", "Bearer "+cfg.Token)
+
+	compResp, err := s.relayClient.Do(compReq)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("multipart complete: %w", err)
+	}
+	defer compResp.Body.Close()
+
+	if compResp.StatusCode != http.StatusOK && compResp.StatusCode != http.StatusAccepted {
+		return PushResult{}, parseAPIError(compResp)
+	}
+
+	var compParsed protocol.RelayPushResponse
+	_ = json.NewDecoder(io.LimitReader(compResp.Body, 64*1024)).Decode(&compParsed)
+
+	mode := compParsed.Mode
+	if mode == "" {
+		mode = initParsed.Mode
+	}
+	if mode == "" {
+		if compResp.StatusCode == http.StatusAccepted {
+			mode = protocol.ModeOffline
+		} else {
+			mode = protocol.ModeStream
+		}
+	}
+	written := compParsed.Bytes
+	if written <= 0 {
+		written = item.size
+	}
+	return PushResult{
+		Mode:       mode,
+		TransferID: transferID,
+		Bytes:      written,
+	}, nil
+}
+
+func (s *Sender) uploadMultipartChunk(ctx context.Context, token, chunkURL string, item uploadItem, offset, length int64) error {
+	body, err := item.openRange(offset, length)
+	if err != nil {
+		return fmt.Errorf("open chunk range [%d:%d]: %w", offset, offset+length, err)
+	}
+	defer body.Close()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, chunkURL, body)
+	if err != nil {
+		return fmt.Errorf("build chunk PUT request: %w", err)
+	}
+	req.ContentLength = length
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/octet-stream")
+
+	resp, err := s.relayClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return parseAPIError(resp)
+	}
+	// Drain small JSON response body so HTTP/1.1 TCP connection is kept alive for reuse.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
+func applyAirClipHeaders(h http.Header, cfg config.Config, target protocol.DeviceInfo, item uploadItem) {
+	h.Set("Authorization", "Bearer "+cfg.Token)
+	h.Set("Content-Type", item.mimeType)
+	h.Set(protocol.HeaderFromID, cfg.DeviceID)
+	h.Set(protocol.HeaderFromName, url.PathEscape(cfg.DeviceName))
+	h.Set(protocol.HeaderToID, target.DeviceID)
+	h.Set(protocol.HeaderBatchID, item.batchID)
+	h.Set(protocol.HeaderBatchIndex, strconv.Itoa(item.batchIndex))
+	h.Set(protocol.HeaderBatchTotal, strconv.Itoa(item.batchTotal))
+	h.Set(protocol.HeaderKind, item.kind)
+	h.Set(protocol.HeaderFilename, url.PathEscape(item.filename))
+	h.Set(protocol.HeaderMime, item.mimeType)
+	h.Set(protocol.HeaderSize, strconv.FormatInt(item.size, 10))
+	h.Set(protocol.HeaderSyncSource, item.syncSource)
+}
+
+func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, endpoint string, client *http.Client, item uploadItem, isLAN bool) (PushResult, error) {
+	body, err := item.openBody()
+	if err != nil {
+		return PushResult{}, fmt.Errorf("open upload stream: %w", err)
+	}
+	defer body.Close()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("build push request: %w", err)
+	}
+	if item.size >= 0 {
+		req.ContentLength = item.size
+	}
+	applyAirClipHeaders(req.Header, cfg, target, item)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return PushResult{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return PushResult{}, parseAPIError(resp)
+	}
+
+	var parsed protocol.RelayPushResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed)
+
+	mode := parsed.Mode
+	if mode == "" {
+		if isLAN {
+			mode = protocol.ModeLAN
+		} else if resp.StatusCode == http.StatusAccepted {
+			mode = protocol.ModeOffline
+		} else {
+			mode = protocol.ModeStream
+		}
+	}
+	written := parsed.Bytes
+	if written <= 0 && item.size > 0 {
+		written = item.size
+	}
+	return PushResult{
+		Mode:       mode,
+		TransferID: parsed.TransferID,
+		Bytes:      written,
+	}, nil
+}
+
+// probeLAN concurrently probes all target.LANAddrs via GET /api/v1/lan/ping (300ms timeout,
+// TLS certificate pinned to target.LANCertFP) and returns the fastest reachable host:port.
+func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
+	if len(target.LANAddrs) == 0 || !isValidCertFP(target.LANCertFP) {
+		return ""
+	}
+	cfg := s.getConfig()
+	if strings.TrimSpace(cfg.Token) == "" {
+		return ""
+	}
+
+	timeout := s.lanProbeTimeout
+	if timeout <= 0 {
+		timeout = DefaultLANProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := newPinnedLANClient(target.LANCertFP, timeout)
+	winnerCh := make(chan string, 1)
+	var wg sync.WaitGroup
+
+	for _, rawAddr := range target.LANAddrs {
+		addr := strings.TrimSpace(rawAddr)
+		if addr == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(hostPort string) {
+			defer wg.Done()
+			pingURL := "https://" + hostPort + "/api/v1/lan/ping"
+			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, pingURL, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return
+			}
+			var ping protocol.LANPingResponse
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&ping); err != nil {
+				return
+			}
+			if !ping.OK {
+				return
+			}
+			if ping.DeviceID != "" && target.DeviceID != "" && ping.DeviceID != target.DeviceID {
+				return
+			}
+			select {
+			case winnerCh <- hostPort:
+				cancel()
+			default:
+			}
+		}(addr)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case addr := <-winnerCh:
+		return addr
+	case <-done:
+		select {
+		case addr := <-winnerCh:
+			return addr
+		default:
+			return ""
+		}
+	case <-probeCtx.Done():
+		select {
+		case addr := <-winnerCh:
+			return addr
+		default:
+			return ""
+		}
+	}
+}
+
+func newPinnedLANClient(expectedFP string, timeout time.Duration) *http.Client {
+	want := strings.ToLower(strings.TrimSpace(expectedFP))
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   2 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		WriteBufferSize:       StreamBufferSize,
+		ReadBufferSize:        StreamBufferSize,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, // Verified cryptographically via pinned leaf SHA-256 fingerprint below.
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("peer presented no TLS certificate")
+				}
+				got := lan.CertFingerprintDER(cs.PeerCertificates[0].Raw)
+				if !strings.EqualFold(got, want) {
+					return fmt.Errorf("LAN TLS cert fingerprint mismatch: got %s, want %s", got, want)
+				}
+				return nil
+			},
+		},
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+}
+
+func isValidCertFP(fp string) bool {
+	fp = strings.TrimSpace(fp)
+	if len(fp) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(fp)
+	return err == nil
+}
+
+func parseAPIError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var parsed protocol.ErrorResponse
+	if err := json.Unmarshal(raw, &parsed); err == nil && (parsed.Code != "" || parsed.Error != "") {
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Code:       parsed.Code,
+			Message:    parsed.Error,
+		}
+	}
+	return &APIError{
+		StatusCode: resp.StatusCode,
+		Message:    strings.TrimSpace(string(raw)),
+	}
+}
+
+func generateBatchID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("b_%d", time.Now().UnixNano())
+	}
+	return "b_" + hex.EncodeToString(b[:])
+}
+
+func displayTargetName(target protocol.DeviceInfo) string {
+	if strings.TrimSpace(target.Name) != "" {
+		return target.Name
+	}
+	return target.DeviceID
+}
+
+// ExpandFilePaths resolves file paths and expands top-level regular files in any passed directory.
+func ExpandFilePaths(paths []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+
+	addFile := func(p string) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = filepath.Clean(p)
+		}
+		key := strings.ToLower(abs)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, abs)
+	}
+
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if info.Mode().IsRegular() {
+			addFile(p)
+			continue
+		}
+		if info.IsDir() {
+			entries, err := os.ReadDir(p)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				childPath := filepath.Join(p, e.Name())
+				childInfo, err := os.Stat(childPath)
+				if err == nil && childInfo.Mode().IsRegular() {
+					addFile(childPath)
+				}
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		return nil, errors.New("未找到可发送的文件（空文件夹或路径不存在）")
+	}
+	return out, nil
+}
+
+// DetectKindAndMime infers protocol kind ("image"|"video"|"file") and MIME type from filename extension.
+func DetectKindAndMime(filename string) (kind string, mimeType string) {
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".png":
+		return protocol.KindImage, "image/png"
+	case ".jpg", ".jpeg":
+		return protocol.KindImage, "image/jpeg"
+	case ".webp":
+		return protocol.KindImage, "image/webp"
+	case ".gif":
+		return protocol.KindImage, "image/gif"
+	case ".bmp":
+		return protocol.KindImage, "image/bmp"
+	case ".heic", ".heif":
+		return protocol.KindImage, "image/heic"
+	case ".avif":
+		return protocol.KindImage, "image/avif"
+	case ".svg":
+		return protocol.KindImage, "image/svg+xml"
+	case ".mp4", ".m4v":
+		return protocol.KindVideo, "video/mp4"
+	case ".mov":
+		return protocol.KindVideo, "video/quicktime"
+	case ".mkv":
+		return protocol.KindVideo, "video/x-matroska"
+	case ".webm":
+		return protocol.KindVideo, "video/webm"
+	case ".avi":
+		return protocol.KindVideo, "video/x-msvideo"
+	case ".flv":
+		return protocol.KindVideo, "video/x-flv"
+	}
+
+	if ext != "" {
+		if detected := mime.TypeByExtension(ext); detected != "" {
+			if strings.HasPrefix(detected, "image/") {
+				return protocol.KindImage, detected
+			}
+			if strings.HasPrefix(detected, "video/") {
+				return protocol.KindVideo, detected
+			}
+			return protocol.KindFile, detected
+		}
+	}
+	return protocol.KindFile, "application/octet-stream"
+}

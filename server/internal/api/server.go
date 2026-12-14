@@ -1,0 +1,822 @@
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"airclip/server/internal/config"
+	"airclip/server/internal/protocol"
+	"airclip/server/internal/relay"
+	"airclip/server/internal/store"
+)
+
+const (
+	DefaultReceiverTimeout = 20 * time.Second
+	DefaultP2POfferTimeout = 2500 * time.Millisecond
+	DefaultCleanInterval   = 5 * time.Minute
+	streamCopyBufSize      = 64 * 1024
+	helloReadTimeout       = 15 * time.Second
+)
+
+var errReceiverTimeout = errors.New("receiver did not claim stream in time")
+
+// Server implements the AirClip HTTP REST and WebSocket signaling/relay API.
+type Server struct {
+	cfg              *config.Config
+	devices          *store.DeviceStore
+	offline          *store.OfflineStore
+	hub              *relay.Hub
+	logger           *slog.Logger
+	handler          http.Handler
+	upgrader         websocket.Upgrader
+	receiverTimeout  time.Duration
+	p2pOfferTimeout  time.Duration
+	cleanInterval    time.Duration
+	multipartMu      sync.Mutex
+	multipart        map[string]*multipartSession
+	multipartIdleTTL time.Duration
+	shutdownCh       chan struct{}
+	shutdownOnce     sync.Once
+}
+
+// NewServer constructs a fully wired AirClip server with persistent stores.
+func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	deviceStore, err := store.NewDeviceStore(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("init device store: %w", err)
+	}
+
+	offlineStore, err := store.NewOfflineStore(
+		cfg.DataDir,
+		cfg.MaxOfflineFileBytes,
+		cfg.MaxOfflineTotalBytes,
+		cfg.OfflineTTL,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("init offline store: %w", err)
+	}
+
+	s := &Server{
+		cfg:              cfg,
+		devices:          deviceStore,
+		offline:          offlineStore,
+		hub:              relay.NewHub(),
+		logger:           logger,
+		receiverTimeout:  DefaultReceiverTimeout,
+		p2pOfferTimeout:  DefaultP2POfferTimeout,
+		cleanInterval:    DefaultCleanInterval,
+		multipart:        make(map[string]*multipartSession),
+		multipartIdleTTL: DefaultMultipartIdleTTL,
+		shutdownCh:       make(chan struct{}),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin: func(r *http.Request) bool {
+				return true
+			},
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("POST /api/v1/devices/register", s.requireAuth(s.handleRegisterDevice))
+	mux.HandleFunc("GET /api/v1/devices", s.requireAuth(s.handleListDevices))
+	mux.HandleFunc("GET /api/v1/ws", s.requireWSAuth(s.handleWS))
+	mux.HandleFunc("POST /api/v1/p2p/offer", s.requireAuth(s.handleP2POffer))
+	mux.HandleFunc("POST /api/v1/relay/push", s.requireAuth(s.handleRelayPush))
+	mux.HandleFunc("POST /api/v1/relay/multipart/init", s.requireAuth(s.handleMultipartInit))
+	mux.HandleFunc("PUT /api/v1/relay/multipart/{transfer_id}/{chunk_index}", s.requireAuth(s.handleMultipartChunk))
+	mux.HandleFunc("POST /api/v1/relay/multipart/{transfer_id}/complete", s.requireAuth(s.handleMultipartComplete))
+	mux.HandleFunc("GET /api/v1/relay/pending", s.requireAuth(s.handleRelayPending))
+	mux.HandleFunc("GET /api/v1/relay/pull/{transfer_id}", s.requireAuth(s.handleRelayPull))
+	mux.HandleFunc("DELETE /api/v1/relay/ack/{transfer_id}", s.requireAuth(s.handleRelayAck))
+
+	s.handler = s.stripBasePathMiddleware(mux)
+	s.startMultipartJanitor()
+	return s, nil
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// Hub returns the underlying WebSocket/stream hub.
+func (s *Server) Hub() *relay.Hub {
+	return s.hub
+}
+
+// OfflineStore returns the offline spool store.
+func (s *Server) OfflineStore() *store.OfflineStore {
+	return s.offline
+}
+
+// DeviceStore returns the device registry store.
+func (s *Server) DeviceStore() *store.DeviceStore {
+	return s.devices
+}
+
+// SetReceiverTimeout overrides the wait time for an online target to pull a live stream.
+func (s *Server) SetReceiverTimeout(d time.Duration) {
+	if d > 0 {
+		s.receiverTimeout = d
+	}
+}
+
+// SetP2POfferTimeout overrides the wait time for a P2P answer frame (default 2.5s).
+func (s *Server) SetP2POfferTimeout(d time.Duration) {
+	if d > 0 {
+		s.p2pOfferTimeout = d
+	}
+}
+
+// SetMultipartIdleTTL overrides the idle expiry duration for abandoned multipart uploads (default 2m).
+func (s *Server) SetMultipartIdleTTL(d time.Duration) {
+	if d > 0 {
+		s.multipartMu.Lock()
+		s.multipartIdleTTL = d
+		s.multipartMu.Unlock()
+	}
+}
+
+// StartCleaner launches the periodic background offline TTL cleaner until ctx is cancelled.
+func (s *Server) StartCleaner(ctx context.Context) {
+	interval := s.cleanInterval
+	if interval <= 0 {
+		interval = DefaultCleanInterval
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if removed := s.offline.CleanExpired(); removed > 0 {
+					s.logger.Info("cleaned expired offline transfers", "removed", removed)
+				}
+			}
+		}
+	}()
+}
+
+// Shutdown closes active WebSocket clients, cleans up multipart sessions, and cancels unclaimed streams.
+func (s *Server) Shutdown() {
+	s.shutdownOnce.Do(func() {
+		close(s.shutdownCh)
+		s.abortAllMultipart()
+		s.hub.CloseAll()
+	})
+}
+
+// stripBasePathMiddleware strips cfg.BasePath if present while still accepting already-stripped paths.
+func (s *Server) stripBasePathMiddleware(next http.Handler) http.Handler {
+	basePath := s.cfg.BasePath
+	if basePath == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == basePath || strings.HasPrefix(r.URL.Path, basePath+"/") {
+			r2 := r.Clone(r.Context())
+			trimmed := strings.TrimPrefix(r.URL.Path, basePath)
+			if trimmed == "" {
+				trimmed = "/"
+			}
+			r2.URL.Path = trimmed
+			if r.URL.RawPath != "" && strings.HasPrefix(r.URL.RawPath, basePath) {
+				rawTrimmed := strings.TrimPrefix(r.URL.RawPath, basePath)
+				if rawTrimmed == "" {
+					rawTrimmed = "/"
+				}
+				r2.URL.RawPath = rawTrimmed
+			}
+			next.ServeHTTP(w, r2)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkToken(extractBearerToken(r)) {
+			writeError(w, http.StatusUnauthorized, protocol.ErrCodeUnauthorized, "invalid or missing bearer token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) requireWSAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := extractBearerToken(r)
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		if !s.checkToken(token) {
+			writeError(w, http.StatusUnauthorized, protocol.ErrCodeUnauthorized, "invalid or missing token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) checkToken(candidate string) bool {
+	if candidate == "" || s.cfg.Token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.cfg.Token)) == 1
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if auth == "" {
+		return ""
+	}
+	const prefix = "Bearer "
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return ""
+	}
+	return strings.TrimSpace(auth[len(prefix):])
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, protocol.HealthResponse{
+		OK:      true,
+		Version: protocol.Version,
+	})
+}
+
+func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RegisterDeviceRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid JSON body")
+		return
+	}
+	req.DeviceID = strings.TrimSpace(req.DeviceID)
+	if req.DeviceID == "" {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "device_id is required")
+		return
+	}
+
+	if _, err := s.devices.Register(req); err != nil {
+		s.logger.Error("failed to register device", "device_id", req.DeviceID, "err", err)
+		writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to persist device")
+		return
+	}
+
+	devices := s.devices.List()
+	s.hub.BroadcastJSON(protocol.WSDevicesUpdatedMessage{
+		Type:    "devices_updated",
+		Devices: devices,
+	})
+
+	writeJSON(w, http.StatusOK, protocol.DevicesResponse{
+		OK:      true,
+		Devices: devices,
+	})
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, protocol.DevicesResponse{
+		OK:      true,
+		Devices: s.devices.List(),
+	})
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		s.logger.Warn("websocket upgrade failed", "err", err)
+		return
+	}
+	conn.SetReadLimit(256 * 1024)
+
+	// Step 1: Read mandatory initial hello frame.
+	_ = conn.SetReadDeadline(time.Now().Add(helloReadTimeout))
+	var hello protocol.WSClientMessage
+	if err := conn.ReadJSON(&hello); err != nil {
+		_ = conn.Close()
+		return
+	}
+	hello.DeviceID = strings.TrimSpace(hello.DeviceID)
+	if hello.Type != "hello" || hello.DeviceID == "" {
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "first frame must be hello with device_id"),
+			time.Now().Add(2*time.Second),
+		)
+		_ = conn.Close()
+		return
+	}
+
+	// Step 2: Mark device online and send welcome directly before entering hub broadcasts.
+	if _, err := s.devices.SetOnline(protocol.DeviceInfo{
+		DeviceID:  hello.DeviceID,
+		Name:      strings.TrimSpace(hello.Name),
+		Platform:  strings.TrimSpace(hello.Platform),
+		LanAddrs:  hello.LanAddrs,
+		LanCertFP: strings.TrimSpace(hello.LanCertFP),
+	}); err != nil {
+		s.logger.Error("failed to mark device online", "device_id", hello.DeviceID, "err", err)
+		_ = conn.Close()
+		return
+	}
+
+	devices := s.devices.List()
+	pending := s.offline.PendingForDevice(hello.DeviceID)
+	welcome := protocol.WSWelcomeMessage{
+		Type:         "welcome",
+		Devices:      devices,
+		PendingItems: pending,
+	}
+
+	_, pongTimeout, writeTimeout := s.hub.Timeouts()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := conn.WriteJSON(welcome); err != nil {
+		if !s.hub.IsOnline(hello.DeviceID) {
+			_, _ = s.devices.SetOffline(hello.DeviceID)
+		}
+		_ = conn.Close()
+		return
+	}
+
+	// Step 3: Register client, start writer goroutine, notify peers.
+	client := relay.NewClient(hello.DeviceID, conn)
+	s.hub.RegisterClient(client)
+	go s.hub.RunWriter(client)
+
+	s.logger.Info("device connected", "device_id", hello.DeviceID, "name", hello.Name, "pending", len(pending))
+	s.hub.BroadcastJSONExcept(hello.DeviceID, protocol.WSDevicesUpdatedMessage{
+		Type:    "devices_updated",
+		Devices: devices,
+	})
+
+	defer func() {
+		client.Close()
+		if s.hub.UnregisterClient(client) {
+			if _, err := s.devices.SetOffline(hello.DeviceID); err != nil {
+				s.logger.Error("failed to mark device offline", "device_id", hello.DeviceID, "err", err)
+			}
+			s.logger.Info("device disconnected", "device_id", hello.DeviceID)
+			s.hub.BroadcastJSON(protocol.WSDevicesUpdatedMessage{
+				Type:    "devices_updated",
+				Devices: s.devices.List(),
+			})
+		}
+	}()
+
+	// Step 4: Configure heartbeat pong deadline & read subsequent control frames.
+	_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongTimeout))
+	})
+
+	for {
+		var msg protocol.WSClientMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return
+		}
+		// Any valid inbound message also confirms liveness.
+		_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
+
+		switch msg.Type {
+		case "update_lan":
+			if _, ok, err := s.devices.UpdateLAN(hello.DeviceID, msg.LanAddrs, strings.TrimSpace(msg.LanCertFP)); err != nil {
+				s.logger.Error("failed to update LAN info", "device_id", hello.DeviceID, "err", err)
+			} else if ok {
+				s.hub.BroadcastJSON(protocol.WSDevicesUpdatedMessage{
+					Type:    "devices_updated",
+					Devices: s.devices.List(),
+				})
+			}
+		case "p2p_answer":
+			sessionID := strings.TrimSpace(msg.SessionID)
+			if protocol.IsSafeID(sessionID) {
+				s.hub.DeliverP2PAnswer(sessionID, hello.DeviceID, msg.Candidates)
+			}
+		case "ping":
+			// Optional application-level keepalive.
+		}
+	}
+}
+
+func (s *Server) handleP2POffer(w http.ResponseWriter, r *http.Request) {
+	var req protocol.P2POfferRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid JSON body")
+		return
+	}
+
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	req.FromDeviceID = strings.TrimSpace(req.FromDeviceID)
+	req.ToDeviceID = strings.TrimSpace(req.ToDeviceID)
+	if !protocol.IsSafeID(req.SessionID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid or missing session_id")
+		return
+	}
+	if !protocol.IsSafeID(req.FromDeviceID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid or missing from_device_id")
+		return
+	}
+	if !protocol.IsSafeID(req.ToDeviceID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid or missing to_device_id")
+		return
+	}
+	if req.Candidates == nil {
+		req.Candidates = make([]string, 0)
+	}
+
+	if !s.hub.IsOnline(req.ToDeviceID) {
+		writeError(w, http.StatusConflict, protocol.ErrCodeTargetOffline, "target device offline")
+		return
+	}
+
+	answerCh, err := s.hub.RegisterP2POffer(req.SessionID, req.ToDeviceID)
+	if err != nil {
+		writeError(w, http.StatusConflict, protocol.ErrCodeBadRequest, "duplicate p2p session_id")
+		return
+	}
+	defer s.hub.CancelP2POffer(req.SessionID)
+
+	pushed := s.hub.SendJSON(req.ToDeviceID, protocol.WSP2POfferMessage{
+		Type:         "p2p_offer",
+		SessionID:    req.SessionID,
+		FromDeviceID: req.FromDeviceID,
+		Candidates:   req.Candidates,
+	})
+	if !pushed {
+		writeError(w, http.StatusConflict, protocol.ErrCodeTargetOffline, "target device offline")
+		return
+	}
+
+	timer := time.NewTimer(s.p2pOfferTimeout)
+	defer timer.Stop()
+
+	select {
+	case candidates := <-answerCh:
+		if candidates == nil {
+			candidates = make([]string, 0)
+		}
+		writeJSON(w, http.StatusOK, protocol.P2POfferResponse{
+			OK:         true,
+			SessionID:  req.SessionID,
+			Candidates: candidates,
+		})
+	case <-timer.C:
+		writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeP2PTimeout, "p2p answer timeout")
+	case <-r.Context().Done():
+		return
+	}
+}
+
+func (s *Server) handleRelayPush(w http.ResponseWriter, r *http.Request) {
+	meta, err := parsePushHeaders(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, err.Error())
+		return
+	}
+
+	if _, exists := s.devices.Get(meta.ToDeviceID); !exists {
+		writeError(w, http.StatusNotFound, protocol.ErrCodeTargetNotFound, "target device not found")
+		return
+	}
+
+	// Online path: zero-disk live io.Pipe streaming relay.
+	if s.hub.IsOnline(meta.ToDeviceID) {
+		meta.Mode = protocol.ModeStream
+		sess := s.hub.CreateStream(meta)
+
+		pushed := s.hub.SendJSON(meta.ToDeviceID, protocol.WSIncomingTransferMessage{
+			Type:     "incoming_transfer",
+			Transfer: meta,
+		})
+		if pushed {
+			s.serveLiveStreamPush(w, r, sess)
+			return
+		}
+
+		// Target dropped right as we attempted to signal it; cancel stream and fall back to offline spool.
+		s.hub.CancelStream(meta.TransferID, errors.New("target disconnected before signal"))
+	}
+
+	// Offline path: disk spool with <=50MiB single-file and <=200MiB pool limits.
+	s.serveOfflinePush(w, r, meta)
+}
+
+func (s *Server) serveLiveStreamPush(w http.ResponseWriter, r *http.Request, sess *relay.StreamSession) {
+	timer := time.NewTimer(s.receiverTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-sess.Claimed():
+		// Receiver connected to pull endpoint; start streaming.
+	case <-timer.C:
+		if s.hub.CancelStream(sess.Meta.TransferID, errReceiverTimeout) {
+			writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeReceiverTimeout, "target device did not pull transfer within 20s")
+			return
+		}
+		// Receiver won the claim race at the same instant; proceed.
+	case <-r.Context().Done():
+		if !s.hub.CancelStream(sess.Meta.TransferID, r.Context().Err()) {
+			sess.CloseWriter(r.Context().Err())
+		}
+		return
+	}
+
+	// Cancel blocked pipe write if sender disconnects mid-stream.
+	copyDone := make(chan struct{})
+	go func() {
+		select {
+		case <-r.Context().Done():
+			sess.CloseWriter(r.Context().Err())
+		case <-copyDone:
+		}
+	}()
+
+	buf := make([]byte, streamCopyBufSize)
+	written, copyErr := io.CopyBuffer(sess.Writer(), r.Body, buf)
+	close(copyDone)
+
+	if copyErr != nil {
+		sess.CloseWriter(copyErr)
+	} else {
+		sess.CloseWriter(nil)
+	}
+
+	// Wait until receiver finishes reading & flushing all bytes.
+	var recvErr error
+	select {
+	case recvErr = <-sess.Done():
+	case <-r.Context().Done():
+		recvErr = r.Context().Err()
+	}
+
+	if copyErr != nil || recvErr != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		writeError(w, http.StatusBadGateway, protocol.ErrCodeStreamAborted, "live stream aborted before completion")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, protocol.RelayPushResponse{
+		OK:         true,
+		TransferID: sess.Meta.TransferID,
+		Mode:       protocol.ModeStream,
+		Bytes:      written,
+	})
+}
+
+func (s *Server) serveOfflinePush(w http.ResponseWriter, r *http.Request, meta protocol.TransferMeta) {
+	meta.Mode = protocol.ModeOffline
+	saved, err := s.offline.Save(r.Context(), meta, r.Body)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrOfflineTooLarge):
+			writeError(
+				w,
+				http.StatusConflict,
+				protocol.ErrCodeTargetOfflineTooLarge,
+				"目标设备离线，超过 50MB 的文件不暂存服务器",
+			)
+		case errors.Is(err, store.ErrOfflineQuotaFull):
+			writeError(
+				w,
+				http.StatusInsufficientStorage,
+				protocol.ErrCodeOfflineQuotaFull,
+				"离线缓存池已满，请稍后再试或等待目标设备上线拉取",
+			)
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+			return
+		default:
+			s.logger.Error("failed to save offline transfer", "transfer_id", meta.TransferID, "err", err)
+			writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to store offline transfer")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, protocol.RelayPushResponse{
+		OK:         true,
+		TransferID: saved.TransferID,
+		Mode:       protocol.ModeOffline,
+		Bytes:      saved.Size,
+	})
+}
+
+func (s *Server) handleRelayPending(w http.ResponseWriter, r *http.Request) {
+	deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+	if !protocol.IsSafeID(deviceID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid or missing device_id")
+		return
+	}
+	items := s.offline.PendingForDevice(deviceID)
+	if items == nil {
+		items = make([]protocol.TransferMeta, 0)
+	}
+	writeJSON(w, http.StatusOK, protocol.RelayPendingResponse{
+		OK:    true,
+		Items: items,
+	})
+}
+
+func (s *Server) handleRelayPull(w http.ResponseWriter, r *http.Request) {
+	transferID := strings.TrimSpace(r.PathValue("transfer_id"))
+	if !protocol.IsSafeID(transferID) {
+		writeError(w, http.StatusNotFound, protocol.ErrCodeTransferNotFound, "transfer not found")
+		return
+	}
+
+	// 1. Check live stream sessions first.
+	if sess, ok := s.hub.ClaimStream(transferID); ok {
+		defer sess.CloseReader(nil)
+
+		protocol.WriteTransferHeaders(w.Header(), sess.Meta)
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+
+		pullDone := make(chan struct{})
+		go func() {
+			select {
+			case <-r.Context().Done():
+				sess.CloseReader(r.Context().Err())
+			case <-pullDone:
+			}
+		}()
+
+		buf := make([]byte, streamCopyBufSize)
+		_, copyErr := io.CopyBuffer(w, sess.Reader(), buf)
+		close(pullDone)
+
+		if copyErr == nil && r.Context().Err() != nil {
+			copyErr = r.Context().Err()
+		}
+		if copyErr != nil {
+			sess.CloseReader(copyErr)
+		}
+		sess.Finish(copyErr)
+		return
+	}
+
+	// 2. Fallback to offline spool files.
+	meta, f, err := s.offline.Open(transferID)
+	if err != nil {
+		if errors.Is(err, store.ErrOfflineNotFound) {
+			writeError(w, http.StatusNotFound, protocol.ErrCodeTransferNotFound, "transfer not found")
+			return
+		}
+		s.logger.Error("failed to open offline transfer", "transfer_id", transferID, "err", err)
+		writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to read offline transfer")
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	protocol.WriteTransferHeaders(w.Header(), meta)
+	w.WriteHeader(http.StatusOK)
+	buf := make([]byte, streamCopyBufSize)
+	_, _ = io.CopyBuffer(w, f, buf)
+}
+
+func (s *Server) handleRelayAck(w http.ResponseWriter, r *http.Request) {
+	transferID := strings.TrimSpace(r.PathValue("transfer_id"))
+	if !protocol.IsSafeID(transferID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid transfer_id")
+		return
+	}
+	s.offline.Delete(transferID)
+	writeJSON(w, http.StatusOK, protocol.AckResponse{OK: true})
+}
+
+func parsePushHeaders(r *http.Request) (protocol.TransferMeta, error) {
+	h := r.Header
+	toID := strings.TrimSpace(h.Get(protocol.HeaderToID))
+	if toID == "" {
+		return protocol.TransferMeta{}, errors.New("X-AirClip-To-Id header is required")
+	}
+
+	fromID := strings.TrimSpace(h.Get(protocol.HeaderFromID))
+	fromName := protocol.DecodeHeaderValue(strings.TrimSpace(h.Get(protocol.HeaderFromName)))
+	if fromName == "" {
+		fromName = fromID
+	}
+
+	batchID := strings.TrimSpace(h.Get(protocol.HeaderBatchID))
+	if batchID == "" {
+		batchID = protocol.NewID("b_")
+	}
+
+	batchIndex := 0
+	if v := strings.TrimSpace(h.Get(protocol.HeaderBatchIndex)); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return protocol.TransferMeta{}, errors.New("X-AirClip-Batch-Index must be a non-negative integer")
+		}
+		batchIndex = n
+	}
+
+	batchTotal := 1
+	if v := strings.TrimSpace(h.Get(protocol.HeaderBatchTotal)); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return protocol.TransferMeta{}, errors.New("X-AirClip-Batch-Total must be >= 1")
+		}
+		batchTotal = n
+	}
+	if batchIndex >= batchTotal {
+		return protocol.TransferMeta{}, errors.New("X-AirClip-Batch-Index must be < X-AirClip-Batch-Total")
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(h.Get(protocol.HeaderKind)))
+	if kind == "" {
+		kind = protocol.KindFile
+	}
+	if !protocol.IsValidKind(kind) {
+		return protocol.TransferMeta{}, fmt.Errorf("invalid X-AirClip-Kind %q", kind)
+	}
+
+	filename := protocol.DecodeHeaderValue(strings.TrimSpace(h.Get(protocol.HeaderFilename)))
+	if filename == "" {
+		if kind == protocol.KindText {
+			filename = "clipboard.txt"
+		} else {
+			filename = "unnamed"
+		}
+	}
+
+	mimeType := strings.TrimSpace(h.Get(protocol.HeaderMime))
+	if mimeType == "" {
+		if kind == protocol.KindText {
+			mimeType = "text/plain; charset=utf-8"
+		} else {
+			mimeType = "application/octet-stream"
+		}
+	}
+
+	size := r.ContentLength // -1 if unknown
+	if v := strings.TrimSpace(h.Get(protocol.HeaderSize)); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < -1 {
+			return protocol.TransferMeta{}, errors.New("X-AirClip-Size must be an integer >= -1")
+		}
+		size = n
+	}
+
+	syncSource := strings.ToLower(strings.TrimSpace(h.Get(protocol.HeaderSyncSource)))
+	if syncSource == "" {
+		syncSource = protocol.SyncSourceShare
+	}
+	if !protocol.IsValidSyncSource(syncSource) {
+		return protocol.TransferMeta{}, fmt.Errorf("invalid X-AirClip-Sync-Source %q", syncSource)
+	}
+
+	return protocol.TransferMeta{
+		TransferID:     protocol.NewID("tr_"),
+		BatchID:        batchID,
+		BatchIndex:     batchIndex,
+		BatchTotal:     batchTotal,
+		FromDeviceID:   fromID,
+		FromDeviceName: fromName,
+		ToDeviceID:     toID,
+		Kind:           kind,
+		Filename:       filename,
+		MimeType:       mimeType,
+		Size:           size,
+		SyncSource:     syncSource,
+		CreatedAt:      time.Now().Unix(),
+	}, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, protocol.ErrorResponse{
+		OK:    false,
+		Code:  code,
+		Error: message,
+	})
+}

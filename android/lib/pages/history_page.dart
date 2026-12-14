@@ -1,0 +1,514 @@
+import 'package:flutter/material.dart';
+
+import '../models/airclip_models.dart';
+import '../theme/airclip_theme.dart';
+import '../widgets/fl_card.dart';
+
+enum _HistoryFilter { all, sent, received }
+
+class HistoryPage extends StatefulWidget {
+  const HistoryPage({
+    super.key,
+    required this.records,
+    required this.onRefresh,
+    required this.onClear,
+    required this.onCopyText,
+    required this.onOpenUri,
+  });
+
+  final List<TransferRecord> records;
+  final Future<void> Function() onRefresh;
+  final VoidCallback onClear;
+  final ValueChanged<String> onCopyText;
+  final void Function(String uri, String kind) onOpenUri;
+
+  @override
+  State<HistoryPage> createState() => _HistoryPageState();
+}
+
+class _HistoryPageState extends State<HistoryPage> {
+  _HistoryFilter _filter = _HistoryFilter.all;
+
+  List<TransferRecord> get _filteredRecords => switch (_filter) {
+        _HistoryFilter.all => widget.records,
+        _HistoryFilter.sent =>
+          widget.records.where((r) => !r.isReceived).toList(),
+        _HistoryFilter.received =>
+          widget.records.where((r) => r.isReceived).toList(),
+      };
+
+  String _dateGroupLabel(DateTime dt) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(dt.year, dt.month, dt.day);
+    final diff = today.difference(target).inDays;
+    if (diff == 0) return '今天';
+    if (diff == 1) return '昨天';
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    return '${dt.year}-$m-$d';
+  }
+
+  String _formatClock(DateTime dt) {
+    final h = dt.hour.toString().padLeft(2, '0');
+    final m = dt.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final filtered = _filteredRecords;
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      appBar: AppBar(
+        title: const Text('传输记录'),
+        actions: [
+          if (widget.records.isNotEmpty)
+            TextButton.icon(
+              onPressed: () => _confirmClear(context),
+              icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+              label: const Text('清空'),
+            ),
+          const SizedBox(width: 6),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<_HistoryFilter>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment<_HistoryFilter>(
+                        value: _HistoryFilter.all,
+                        label: Text('全部'),
+                        icon: Icon(Icons.all_inbox_rounded, size: 16),
+                      ),
+                      ButtonSegment<_HistoryFilter>(
+                        value: _HistoryFilter.sent,
+                        label: Text('已发送'),
+                        icon: Icon(Icons.north_east_rounded, size: 16),
+                      ),
+                      ButtonSegment<_HistoryFilter>(
+                        value: _HistoryFilter.received,
+                        label: Text('已接收'),
+                        icon: Icon(Icons.south_west_rounded, size: 16),
+                      ),
+                    ],
+                    selected: {_filter},
+                    onSelectionChanged: (set) {
+                      if (set.isNotEmpty) {
+                        setState(() => _filter = set.first);
+                      }
+                    },
+                  ),
+                ),
+                if (filtered.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  _buildRouteSummaryBar(filtered),
+                ],
+              ],
+            ),
+          ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: widget.onRefresh,
+              child: filtered.isEmpty
+                  ? ListView(
+                      padding: const EdgeInsets.all(24),
+                      children: [
+                        const SizedBox(height: 64),
+                        Center(
+                          child: Column(
+                            children: [
+                              Container(
+                                width: 64,
+                                height: 64,
+                                decoration: BoxDecoration(
+                                  color: scheme.surfaceContainerHigh,
+                                  borderRadius: BorderRadius.circular(22),
+                                ),
+                                child: Icon(
+                                  Icons.history_rounded,
+                                  size: 32,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              Text(
+                                _emptyHeadline(),
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _emptyDetail(),
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  height: 1.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    )
+                  : _buildGroupedList(context, filtered),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRouteSummaryBar(List<TransferRecord> items) {
+    final lanCount = items.where((r) => r.route == 'lan').length;
+    final p2pCount = items.where((r) => r.route == 'p2p').length;
+    final streamCount = items.where((r) => r.route == 'stream').length;
+    final offlineCount = items.where((r) => r.route == 'offline').length;
+
+    final pills = <Widget>[];
+    if (lanCount > 0) {
+      pills.add(StatusPill(
+        label: '局域网 $lanCount',
+        color: AirClipTheme.lanGreen,
+        icon: Icons.wifi_rounded,
+        compact: true,
+      ));
+    }
+    if (p2pCount > 0) {
+      pills.add(StatusPill(
+        label: 'P2P 国内直连 $p2pCount',
+        color: AirClipTheme.p2pTeal,
+        icon: Icons.bolt_rounded,
+        compact: true,
+      ));
+    }
+    if (streamCount > 0) {
+      pills.add(StatusPill(
+        label: '公网流式 $streamCount',
+        color: AirClipTheme.relayBlue,
+        icon: Icons.cloud_done_rounded,
+        compact: true,
+      ));
+    }
+    if (offlineCount > 0) {
+      pills.add(StatusPill(
+        label: '离线暂存 $offlineCount',
+        color: AirClipTheme.offlineAmber,
+        icon: Icons.inventory_2_rounded,
+        compact: true,
+      ));
+    }
+    if (pills.isEmpty) return const SizedBox.shrink();
+    return Wrap(spacing: 6, runSpacing: 6, children: pills);
+  }
+
+  String _emptyHeadline() => switch (_filter) {
+        _HistoryFilter.all => '暂无传输记录',
+        _HistoryFilter.sent => '暂无已发送记录',
+        _HistoryFilter.received => '暂无已接收记录',
+      };
+
+  String _emptyDetail() => switch (_filter) {
+        _HistoryFilter.received =>
+          '从电脑端同步剪贴板、图片或文件后\n接收到的内容会按类型自动归档并显示在这里',
+        _ => '从相册、截图或文件管理器点击「分享 → AirClip」\n发送与接收记录会实时同步到这里',
+      };
+
+  Widget _buildGroupedList(BuildContext context, List<TransferRecord> items) {
+    final grouped = <String, List<TransferRecord>>{};
+    for (final r in items) {
+      final key = _dateGroupLabel(r.dateTime);
+      grouped.putIfAbsent(key, () => []).add(r);
+    }
+
+    final children = <Widget>[];
+    grouped.forEach((groupTitle, groupItems) {
+      children.add(SectionHeader(
+        title: '$groupTitle · ${groupItems.length} 条',
+      ));
+      for (final item in groupItems) {
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _HistoryItemCard(
+              record: item,
+              timeLabel: _formatClock(item.dateTime),
+              onCopyText: widget.onCopyText,
+              onOpenUri: widget.onOpenUri,
+            ),
+          ),
+        );
+      }
+      children.add(const SizedBox(height: 8));
+    });
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 28),
+      children: children,
+    );
+  }
+
+  Future<void> _confirmClear(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空传输记录'),
+        content: const Text('确定清空本地保存的所有传输历史记录吗？此操作不会删除已保存的文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) widget.onClear();
+  }
+}
+
+class _HistoryItemCard extends StatelessWidget {
+  const _HistoryItemCard({
+    required this.record,
+    required this.timeLabel,
+    required this.onCopyText,
+    required this.onOpenUri,
+  });
+
+  final TransferRecord record;
+  final String timeLabel;
+  final ValueChanged<String> onCopyText;
+  final void Function(String uri, String kind) onOpenUri;
+
+  (String, Color, IconData) _routeMeta() => switch (record.route) {
+        'lan' => ('局域网直连', AirClipTheme.lanGreen, Icons.wifi_rounded),
+        'p2p' => ('P2P 国内直连', AirClipTheme.p2pTeal, Icons.bolt_rounded),
+        'stream' => ('公网流式', AirClipTheme.relayBlue, Icons.cloud_done_rounded),
+        'offline' => (
+            '离线暂存',
+            AirClipTheme.offlineAmber,
+            Icons.inventory_2_rounded
+          ),
+        _ => ('失败', AirClipTheme.errorRed, Icons.error_outline_rounded),
+      };
+
+  IconData _kindIcon() => switch (record.primaryKind) {
+        'image' => Icons.image_rounded,
+        'video' => Icons.movie_rounded,
+        'text' => Icons.notes_rounded,
+        _ => Icons.insert_drive_file_rounded,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final (routeText, routeColor, routeIcon) = _routeMeta();
+
+    final isText = record.primaryKind == 'text';
+    final copyableText = (record.textPreview ?? record.summary).trim();
+    final canOpenUri =
+        !isText && record.savedUri != null && record.savedUri!.isNotEmpty;
+
+    VoidCallback? cardTap;
+    if (isText && copyableText.isNotEmpty) {
+      cardTap = () => onCopyText(copyableText);
+    } else if (canOpenUri) {
+      cardTap = () => onOpenUri(record.savedUri!, record.primaryKind);
+    }
+
+    final directionArrow = record.isReceived ? '↓' : '↑';
+    final directionColor =
+        record.isReceived ? AirClipTheme.lanGreen : scheme.primary;
+    final peerPrefix = record.isReceived ? '来自' : '发往';
+
+    return FlCard(
+      padding: const EdgeInsets.all(15),
+      borderRadius: 20,
+      onTap: cardTap,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: routeColor.withValues(alpha: isDark ? 0.18 : 0.11),
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                    child: Icon(_kindIcon(), color: routeColor, size: 20),
+                  ),
+                  Positioned(
+                    right: -4,
+                    bottom: -4,
+                    child: Container(
+                      width: 18,
+                      height: 18,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: directionColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: scheme.surfaceContainerLow,
+                          width: 1.8,
+                        ),
+                      ),
+                      child: Text(
+                        directionArrow,
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                          height: 1.0,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      record.summary.isEmpty ? '未命名传输' : record.summary,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '$peerPrefix ${record.targetName} · ${record.fileCount} 项 · ${formatBytes(record.totalBytes)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 7),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        StatusPill(
+                          label: routeText,
+                          color: routeColor,
+                          icon: routeIcon,
+                          compact: true,
+                        ),
+                        if (record.isClipboard)
+                          const StatusPill(
+                            label: '剪贴板',
+                            color: AirClipTheme.clipboardPurple,
+                            icon: Icons.content_paste_rounded,
+                            compact: true,
+                          ),
+                        Text(
+                          '$timeLabel · ${formatDuration(record.durationMs)}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              if (canOpenUri)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6, top: 2),
+                  child: Icon(
+                    Icons.open_in_new_rounded,
+                    size: 18,
+                    color: scheme.primary,
+                  ),
+                )
+              else if (isText && copyableText.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6, top: 2),
+                  child: Icon(
+                    Icons.copy_rounded,
+                    size: 17,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
+          ),
+          if (isText && copyableText.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest
+                    .withValues(alpha: isDark ? 0.42 : 0.55),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                copyableText,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.4,
+                  color: scheme.onSurface.withValues(alpha: 0.88),
+                ),
+              ),
+            ),
+          ],
+          if (record.error != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AirClipTheme.errorRed
+                    .withValues(alpha: isDark ? 0.16 : 0.08),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                record.error!,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AirClipTheme.errorRed,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

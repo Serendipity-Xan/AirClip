@@ -1,0 +1,488 @@
+package qr
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"html/template"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/protocol"
+)
+
+// WebUI serves on-demand local-only (127.0.0.1) HTML pages for Pairing QR and Settings.
+// The listener is started lazily on first use and protected by a per-process random secret token.
+type WebUI struct {
+	store       *config.Store
+	getLANAddrs func() []string
+	getDevices  func() []protocol.DeviceInfo
+	certFP      string
+
+	mu      sync.Mutex
+	server  *http.Server
+	baseURL string
+	secret  string
+}
+
+// NewWebUI creates a lazy local WebUI helper.
+func NewWebUI(store *config.Store, getLANAddrs func() []string, certFP string) *WebUI {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return &WebUI{
+		store:       store,
+		getLANAddrs: getLANAddrs,
+		certFP:      certFP,
+		secret:      hex.EncodeToString(b[:]),
+	}
+}
+
+// SetDevicesProvider registers an optional callback returning known cluster devices for the target selector.
+func (u *WebUI) SetDevicesProvider(fn func() []protocol.DeviceInfo) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.getDevices = fn
+}
+
+func (u *WebUI) ensureStarted() (string, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.baseURL != "" {
+		return u.baseURL, nil
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", fmt.Errorf("listen local webui: %w", err)
+	}
+	addr := ln.Addr().(*net.TCPAddr)
+	u.baseURL = fmt.Sprintf("http://127.0.0.1:%d", addr.Port)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/pair", u.requireSecret(u.handlePair))
+	mux.HandleFunc("/config", u.requireSecret(u.handleConfig))
+
+	u.server = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		_ = u.server.Serve(ln)
+	}()
+	return u.baseURL, nil
+}
+
+// PairURL ensures the local WebUI server is running and returns the authenticated pairing URL.
+func (u *WebUI) PairURL() (string, error) {
+	base, err := u.ensureStarted()
+	if err != nil {
+		return "", err
+	}
+	return base + "/pair?k=" + u.secret, nil
+}
+
+// ConfigURL ensures the local WebUI server is running and returns the authenticated settings URL.
+func (u *WebUI) ConfigURL() (string, error) {
+	base, err := u.ensureStarted()
+	if err != nil {
+		return "", err
+	}
+	return base + "/config?k=" + u.secret, nil
+}
+
+// Close shuts down the local WebUI HTTP server if it was started.
+func (u *WebUI) Close(ctx context.Context) error {
+	u.mu.Lock()
+	srv := u.server
+	u.mu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	return srv.Shutdown(ctx)
+}
+
+func (u *WebUI) requireSecret(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := r.URL.Query().Get("k")
+		if got == "" {
+			got = r.FormValue("k")
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(u.secret)) != 1 {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r)
+	}
+}
+
+type pairPageData struct {
+	DeviceName   string
+	DeviceID     string
+	ServerURL    string
+	Configured   bool
+	LANAddrs     []string
+	PrimaryLAN   string
+	CertFP       string
+	PairURI      string
+	QRDataURI    template.URL
+	ConfigLink   string
+	ConfigPath   string
+	BatchMode    string
+	SingleImgMod string
+}
+
+func (u *WebUI) handlePair(w http.ResponseWriter, r *http.Request) {
+	cfg := u.store.Get()
+	lanAddrs := u.getLANAddrs()
+	primaryLAN := ""
+	if len(lanAddrs) > 0 {
+		primaryLAN = lanAddrs[0]
+	}
+
+	uri := BuildPairURI(cfg, primaryLAN, u.certFP)
+	pngBytes, err := EncodePNG(uri, 300)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	data := pairPageData{
+		DeviceName:   cfg.DeviceName,
+		DeviceID:     cfg.DeviceID,
+		ServerURL:    cfg.ServerURL,
+		Configured:   cfg.ServerURL != "" && cfg.Token != "",
+		LANAddrs:     lanAddrs,
+		PrimaryLAN:   primaryLAN,
+		CertFP:       u.certFP,
+		PairURI:      uri,
+		QRDataURI:    template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)),
+		ConfigLink:   "/config?k=" + u.secret,
+		ConfigPath:   u.store.Path(),
+		BatchMode:    cfg.BatchMode,
+		SingleImgMod: cfg.SingleImageMode,
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = pairTmpl.Execute(w, data)
+}
+
+type configPageData struct {
+	Config        config.Config
+	RemoteDevices []protocol.DeviceInfo
+	Secret        string
+	ConfigPath    string
+	PairLink      string
+	Saved         bool
+	ErrorMsg      string
+}
+
+func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
+	cfg := u.store.Get()
+	u.mu.Lock()
+	getDevices := u.getDevices
+	u.mu.Unlock()
+
+	var remotes []protocol.DeviceInfo
+	if getDevices != nil {
+		for _, d := range getDevices() {
+			if d.DeviceID != "" && d.DeviceID != cfg.DeviceID {
+				remotes = append(remotes, d)
+			}
+		}
+	}
+
+	data := configPageData{
+		Config:        cfg,
+		RemoteDevices: remotes,
+		Secret:        u.secret,
+		ConfigPath:    u.store.Path(),
+		PairLink:      "/pair?k=" + u.secret,
+	}
+
+	if r.Method == http.MethodPost {
+		if err := r.ParseForm(); err != nil {
+			data.ErrorMsg = "表单解析失败: " + err.Error()
+		} else {
+			serverURL := strings.TrimRight(strings.TrimSpace(r.FormValue("server_url")), "/")
+			token := strings.TrimSpace(r.FormValue("token"))
+			deviceName := strings.TrimSpace(r.FormValue("device_name"))
+			defaultTargetID := strings.TrimSpace(r.FormValue("default_target_id"))
+			batchMode := strings.TrimSpace(r.FormValue("batch_mode"))
+			singleImg := strings.TrimSpace(r.FormValue("single_image_mode"))
+			lanPort, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("lan_port")))
+			retDays, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_retention_days")))
+			maxMB, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_max_mb")))
+			autoSyncText := r.FormValue("auto_sync_clipboard_text") == "on" || r.FormValue("auto_sync_clipboard_text") == "true"
+			autoSyncImage := r.FormValue("auto_sync_clipboard_image") == "on" || r.FormValue("auto_sync_clipboard_image") == "true"
+			hotkeyEnabled := r.FormValue("hotkey_enabled") == "on" || r.FormValue("hotkey_enabled") == "true"
+
+			updated, err := u.store.Update(func(c *config.Config) {
+				c.ServerURL = serverURL
+				c.Token = token
+				c.DefaultTargetID = defaultTargetID
+				c.AutoSyncClipboardText = autoSyncText
+				c.AutoSyncClipboardImage = autoSyncImage
+				c.HotkeyEnabled = hotkeyEnabled
+				if deviceName != "" {
+					c.DeviceName = deviceName
+				}
+				if lanPort > 0 && lanPort <= 65535 {
+					c.LANPort = lanPort
+				}
+				if batchMode == config.BatchModeAtomic || batchMode == config.BatchModeImmediate {
+					c.BatchMode = batchMode
+				}
+				if singleImg == config.SingleImageBitmap || singleImg == config.SingleImageFile {
+					c.SingleImageMode = singleImg
+				}
+				if retDays > 0 {
+					c.CacheRetentionDays = retDays
+				}
+				if maxMB > 0 {
+					c.CacheMaxMB = maxMB
+				}
+			})
+			if err != nil {
+				data.ErrorMsg = "保存配置失败: " + err.Error()
+			} else {
+				data.Config = updated
+				data.Saved = true
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = configTmpl.Execute(w, data)
+}
+
+var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AirClip 配对二维码</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --accent:#4f46e5; --accent2:#6366f1; --border:#334155; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding:32px 16px; }
+  .card { width:100%; max-width:560px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.35); }
+  h1 { margin:0 0 6px; font-size:22px; }
+  .sub { color:var(--muted); font-size:13px; margin:0 0 20px; }
+  .warn { background:rgba(245,158,11,.15); border:1px solid rgba(245,158,11,.45); color:#fde68a; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:18px; }
+  .warn a { color:#fff; font-weight:600; }
+  .qr-wrap { background:#fff; border-radius:14px; padding:16px; width:fit-content; margin:0 auto 20px; }
+  .qr-wrap img { display:block; width:260px; height:260px; }
+  .meta { background:rgba(15,23,42,.6); border:1px solid var(--border); border-radius:10px; padding:14px; font-size:13px; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:6px 0; border-bottom:1px solid rgba(51,65,85,.6); }
+  .row:last-child { border-bottom:none; }
+  .k { color:var(--muted); flex-shrink:0; }
+  .v { font-family:Consolas,monospace; word-break:break-all; text-align:right; }
+  .uri-box { margin-top:16px; }
+  .uri-box label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .uri-row { display:flex; gap:8px; }
+  .uri-row input { flex:1; background:#0f172a; border:1px solid var(--border); color:var(--text); border-radius:8px; padding:9px 10px; font-family:Consolas,monospace; font-size:12px; }
+  button, .btn { background:var(--accent); color:#fff; border:none; border-radius:8px; padding:9px 14px; font-size:13px; font-weight:600; cursor:pointer; text-decoration:none; display:inline-block; }
+  button:hover, .btn:hover { background:var(--accent2); }
+  .actions { display:flex; justify-content:space-between; align-items:center; margin-top:20px; }
+  .link { color:#a5b4fc; text-decoration:none; font-size:13px; }
+  .link:hover { text-decoration:underline; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>AirClip 手机扫码配对</h1>
+    <p class="sub">使用 AirClip Android 客户端扫描下方二维码，即可自动导入服务器、密钥与局域网直连证书指纹。</p>
+    {{if not .Configured}}
+    <div class="warn">尚未配置公网服务器地址或共享密钥，请先前往 <a href="{{.ConfigLink}}">配置服务器与密钥</a> 后刷新本页。</div>
+    {{end}}
+    <div class="qr-wrap">
+      <img src="{{.QRDataURI}}" alt="AirClip Pair QR Code">
+    </div>
+    <div class="meta">
+      <div class="row"><span class="k">本机名称 / ID</span><span class="v">{{.DeviceName}} ({{.DeviceID}})</span></div>
+      <div class="row"><span class="k">服务器地址</span><span class="v">{{if .ServerURL}}{{.ServerURL}}{{else}}未配置{{end}}</span></div>
+      <div class="row"><span class="k">局域网直连地址</span><span class="v">{{if .PrimaryLAN}}{{.PrimaryLAN}}{{else}}未检测到局域网 IP{{end}}</span></div>
+      <div class="row"><span class="k">TLS 证书指纹</span><span class="v">{{.CertFP}}</span></div>
+    </div>
+    <div class="uri-box">
+      <label>配对 URI（可直接复制到手机端导入）</label>
+      <div class="uri-row">
+        <input id="pairUri" type="text" readonly value="{{.PairURI}}">
+        <button type="button" onclick="copyUri(this)">复制</button>
+      </div>
+    </div>
+    <div class="actions">
+      <a class="link" href="{{.ConfigLink}}">配置服务器与密钥 &rarr;</a>
+      <span style="color:var(--muted);font-size:12px;">配置文件：{{.ConfigPath}}</span>
+    </div>
+  </div>
+<script>
+function copyUri(btn) {
+  const el = document.getElementById('pairUri');
+  el.select();
+  const done = () => {
+    const old = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => btn.textContent = old, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done).catch(() => { document.execCommand('copy'); done(); });
+  } else {
+    document.execCommand('copy');
+    done();
+  }
+}
+</script>
+</body>
+</html>`))
+
+var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AirClip 配置</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --accent:#4f46e5; --accent2:#6366f1; --border:#334155; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding:32px 16px; }
+  .card { width:100%; max-width:560px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.35); }
+  h1 { margin:0 0 6px; font-size:22px; }
+  .sub { color:var(--muted); font-size:13px; margin:0 0 20px; }
+  .ok { background:rgba(16,185,129,.15); border:1px solid rgba(16,185,129,.45); color:#6ee7b7; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:16px; }
+  .err { background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.45); color:#fca5a5; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:16px; }
+  .field { margin-bottom:14px; }
+  label { display:block; font-size:13px; color:#cbd5e1; margin-bottom:6px; font-weight:500; }
+  input, select { width:100%; background:#0f172a; border:1px solid var(--border); color:var(--text); border-radius:8px; padding:10px 12px; font-size:13px; }
+  input[type="checkbox"] { width:auto; margin:0; accent-color:var(--accent); }
+  .checks { background:rgba(15,23,42,.55); border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; flex-direction:column; gap:10px; }
+  .check-item { display:flex; align-items:center; gap:10px; margin:0; font-weight:400; cursor:pointer; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .token-row { display:flex; gap:8px; }
+  .token-row input { flex:1; font-family:Consolas,monospace; }
+  button { background:var(--accent); color:#fff; border:none; border-radius:8px; padding:10px 16px; font-size:13px; font-weight:600; cursor:pointer; }
+  button:hover { background:var(--accent2); }
+  button.sec { background:#334155; }
+  button.sec:hover { background:#475569; }
+  .actions { display:flex; justify-content:space-between; align-items:center; margin-top:20px; }
+  .link { color:#a5b4fc; text-decoration:none; font-size:13px; }
+  .link:hover { text-decoration:underline; }
+  .hint { font-size:12px; color:var(--muted); margin-top:4px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>AirClip 服务器与接收设置</h1>
+    <p class="sub">保存后会立即写入配置文件并自动重连服务器，无需重启客户端。</p>
+    {{if .Saved}}<div class="ok">配置已保存并立即生效！你可以前往 <a class="link" href="{{.PairLink}}">配对二维码页面</a> 供手机扫码。</div>{{end}}
+    {{if .ErrorMsg}}<div class="err">{{.ErrorMsg}}</div>{{end}}
+    <form method="POST" action="/config?k={{.Secret}}">
+      <input type="hidden" name="k" value="{{.Secret}}">
+      <div class="field">
+        <label>中转服务器地址 (server_url)</label>
+        <input name="server_url" type="url" placeholder="https://clip.example.com/airclip" value="{{.Config.ServerURL}}">
+        <div class="hint">不带末尾斜杠，例如 https://clip.example.com/airclip 或 http://127.0.0.1:18080</div>
+      </div>
+      <div class="field">
+        <label>集群共享密钥 (token)</label>
+        <div class="token-row">
+          <input id="tokenInput" name="token" type="password" placeholder="至少 32 位随机密钥" value="{{.Config.Token}}">
+          <button type="button" class="sec" onclick="toggleToken()">显隐</button>
+          <button type="button" class="sec" onclick="genToken()">随机生成</button>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>本机显示名称</label>
+          <input name="device_name" type="text" value="{{.Config.DeviceName}}">
+        </div>
+        <div class="field">
+          <label>局域网直连端口（重启生效）</label>
+          <input name="lan_port" type="number" min="1" max="65535" value="{{.Config.LANPort}}">
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>批量接收模式</label>
+          <select name="batch_mode">
+            <option value="atomic" {{if eq .Config.BatchMode "atomic"}}selected{{end}}>收齐后一次性写入剪贴板（默认）</option>
+            <option value="immediate" {{if eq .Config.BatchMode "immediate"}}selected{{end}}>逐个到达立即写入剪贴板</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>单张图片写入方式</label>
+          <select name="single_image_mode">
+            <option value="bitmap" {{if eq .Config.SingleImageMode "bitmap"}}selected{{end}}>优先写入位图 CF_DIB（适合直接 Ctrl+V）</option>
+            <option value="file" {{if eq .Config.SingleImageMode "file"}}selected{{end}}>按文件写入 CF_HDROP</option>
+          </select>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>缓存保留天数</label>
+          <input name="cache_retention_days" type="number" min="1" max="365" value="{{.Config.CacheRetentionDays}}">
+        </div>
+        <div class="field">
+          <label>缓存上限 (MiB)</label>
+          <input name="cache_max_mb" type="number" min="64" max="102400" value="{{.Config.CacheMaxMB}}">
+        </div>
+      </div>
+      <div class="field">
+        <label>默认发送目标设备 (default_target_id)</label>
+        {{if .RemoteDevices}}
+        <select name="default_target_id">
+          <option value="" {{if eq .Config.DefaultTargetID ""}}selected{{end}}>自动选择（优先在线设备）</option>
+          {{range .RemoteDevices}}
+          <option value="{{.DeviceID}}" {{if eq $.Config.DefaultTargetID .DeviceID}}selected{{end}}>{{.Name}} ({{.Platform}} · {{if .Online}}在线{{else}}离线{{end}})</option>
+          {{end}}
+        </select>
+        {{else}}
+        <input name="default_target_id" type="text" placeholder="留空则自动选择已配对设备" value="{{.Config.DefaultTargetID}}">
+        {{end}}
+        <div class="hint">用于剪贴板同步、快捷键 Ctrl+Alt+S、选择文件发送以及资源管理器「发送到 → AirClip」</div>
+      </div>
+      <div class="checks">
+        <label class="check-item">
+          <input type="checkbox" name="auto_sync_clipboard_text" {{if .Config.AutoSyncClipboardText}}checked{{end}}>
+          <span>剪贴板自动同步：文本（单条 ≤ 64 KiB，Ctrl+C 自动同步到目标设备）</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" name="auto_sync_clipboard_image" {{if .Config.AutoSyncClipboardImage}}checked{{end}}>
+          <span>剪贴板自动同步：单张截图（≤ 10 MiB，自动压缩为 PNG 同步）</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" name="hotkey_enabled" {{if .Config.HotkeyEnabled}}checked{{end}}>
+          <span>启用全局快捷键 Ctrl+Alt+S 立即推送当前剪贴板（文本 / 截图 / 复制的文件）</span>
+        </label>
+      </div>
+      <div class="actions">
+        <a class="link" href="{{.PairLink}}">&larr; 返回配对二维码</a>
+        <button type="submit">保存配置</button>
+      </div>
+    </form>
+  </div>
+<script>
+function toggleToken() {
+  const el = document.getElementById('tokenInput');
+  el.type = el.type === 'password' ? 'text' : 'password';
+}
+function genToken() {
+  const arr = new Uint8Array(24);
+  crypto.getRandomValues(arr);
+  const b64 = btoa(String.fromCharCode(...arr)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const el = document.getElementById('tokenInput');
+  el.value = b64;
+  el.type = 'text';
+}
+</script>
+</body>
+</html>`))

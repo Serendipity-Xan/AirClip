@@ -1,0 +1,21 @@
+name: airclip
+description: "AirClip - Low-power LAN-first cross-device clipboard & file relay."
+publish_to: 'none'
+version: 1.2.0+3
+
+environment:
+  sdk: ^3.8.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  mobile_scanner: ^6.0.10
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
