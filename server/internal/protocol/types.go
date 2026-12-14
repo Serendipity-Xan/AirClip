@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const Version = "1.2.0"
+const Version = "1.2.2"
 
 // HTTP headers defined by PROTOCOL.md.
 const (

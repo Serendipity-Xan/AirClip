@@ -290,6 +290,21 @@ func (s *OfflineStore) CommitTempFile(meta protocol.TransferMeta, tmpBinPath str
 		return protocol.TransferMeta{}, fmt.Errorf("commit offline metadata: %w", err)
 	}
 
+	// Incremental clipboard coalescing: for offline clipboard text items, replace any
+	// earlier queued clipboard text for the same target device while preserving all files/shares.
+	if meta.Kind == protocol.KindText && meta.SyncSource == protocol.SyncSourceClipboard {
+		for id, existing := range s.items {
+			if id == meta.TransferID {
+				continue
+			}
+			if existing.ToDeviceID == meta.ToDeviceID &&
+				existing.Kind == protocol.KindText &&
+				existing.SyncSource == protocol.SyncSourceClipboard {
+				s.deleteLocked(id)
+			}
+		}
+	}
+
 	s.items[meta.TransferID] = meta
 	s.totalBytes += written
 	return meta, nil

@@ -161,8 +161,8 @@ func TestHealthAndAuthRejection(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode health: %v", err)
 	}
-	if protocol.Version != "1.2.0" {
-		t.Fatalf("protocol.Version = %q, want 1.2.0", protocol.Version)
+	if protocol.Version != "1.2.2" {
+		t.Fatalf("protocol.Version = %q, want 1.2.2", protocol.Version)
 	}
 	if !health.OK || health.Version != protocol.Version {
 		t.Fatalf("unexpected health response: %+v", health)
@@ -1147,8 +1147,29 @@ func TestRelayPendingAndClipboardSyncSource(t *testing.T) {
 		t.Fatalf("expected empty items [] after ack, got out=%+v raw=%s", afterAckOut, afterAckRaw)
 	}
 
-	// 9. Expired offline items are omitted by GET /api/v1/relay/pending.
-	_ = pushOffline("will expire", "expiring.txt", protocol.SyncSourceClipboard)
+	// 9. Incremental clipboard coalescing: multiple offline clipboard texts keep only the latest,
+	// while explicit share texts/files are all preserved.
+	staleClip := pushOffline("stale clipboard 1", "clipboard.txt", protocol.SyncSourceClipboard)
+	keptShare := pushOffline("explicit share kept", "share.txt", protocol.SyncSourceShare)
+	latestClip := pushOffline("latest clipboard 2", "clipboard.txt", protocol.SyncSourceClipboard)
+
+	coalescedOut, _ := getPending("and-11223344")
+	if !coalescedOut.OK || len(coalescedOut.Items) != 2 {
+		t.Fatalf("expected 2 items after clipboard coalescing (1 share + 1 latest clip), got %+v", coalescedOut.Items)
+	}
+	seenIDs := map[string]bool{}
+	for _, it := range coalescedOut.Items {
+		seenIDs[it.TransferID] = true
+	}
+	if seenIDs[staleClip.TransferID] {
+		t.Fatalf("expected stale clipboard item %s evicted, but still present", staleClip.TransferID)
+	}
+	if !seenIDs[keptShare.TransferID] || !seenIDs[latestClip.TransferID] {
+		t.Fatalf("expected keptShare (%s) and latestClip (%s) present, got %+v", keptShare.TransferID, latestClip.TransferID, seenIDs)
+	}
+	pullAndCheck(latestClip.TransferID, protocol.SyncSourceClipboard, "latest clipboard 2")
+
+	// 10. Expired offline items are omitted by GET /api/v1/relay/pending.
 	future := time.Now().Add(2 * time.Hour)
 	env.srv.OfflineStore().SetClock(func() time.Time { return future })
 	expiredOut, expiredRaw := getPending("and-11223344")
