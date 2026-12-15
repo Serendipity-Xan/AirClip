@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -32,21 +35,31 @@ const (
 
 // Config represents the persistent Windows client configuration.
 type Config struct {
-	DeviceID               string `json:"device_id"`
-	DeviceName             string `json:"device_name"`
-	ServerURL              string `json:"server_url"`
-	Token                  string `json:"token"`
-	LANPort                int    `json:"lan_port"`
-	BatchMode              string `json:"batch_mode"`
-	SingleImageMode        string `json:"single_image_mode"`
-	CacheRetentionDays     int    `json:"cache_retention_days"`
-	CacheMaxMB             int    `json:"cache_max_mb"`
-	DefaultTargetID        string `json:"default_target_id,omitempty"`
-	AutoSyncClipboardText  bool   `json:"auto_sync_clipboard_text"`
-	AutoSyncClipboardImage bool   `json:"auto_sync_clipboard_image"`
-	HotkeyEnabled          bool   `json:"hotkey_enabled"`
-	QuickSendHotkey        string `json:"quick_send_hotkey"`
-	RelayMaxThreads        int    `json:"relay_max_threads"`
+	Routes                 map[string]Route  `json:"routes,omitempty"`
+	Disconnect             bool              `json:"disconnect,omitempty"`
+	ReceiveDir             string            `json:"receive_dir,omitempty"`
+	Theme                  string            `json:"theme,omitempty"`
+	DeviceID               string            `json:"device_id"`
+	DeviceName             string            `json:"device_name"`
+	ServerURL              string            `json:"server_url"`
+	Token                  string            `json:"token"`
+	LANPort                int               `json:"lan_port"`
+	BatchMode              string            `json:"batch_mode"`
+	SingleImageMode        string            `json:"single_image_mode"`
+	CacheRetentionDays     int               `json:"cache_retention_days"`
+	CacheMaxMB             int               `json:"cache_max_mb"`
+	DefaultTargetID        string            `json:"default_target_id,omitempty"`
+	SendLANOnly            bool              `json:"send_lan_only,omitempty"`
+	HiddenDeviceIDs        []string          `json:"hidden_device_ids,omitempty"`
+	Aliases                map[string]string `json:"device_aliases,omitempty"`
+	Pinned                 map[string]bool   `json:"pinned_devices,omitempty"`
+	FilesKey               string            `json:"files_key,omitempty"`
+	ClipboardKey           string            `json:"clipboard_key,omitempty"`
+	AutoSyncClipboardText  bool              `json:"auto_sync_clipboard_text"`
+	AutoSyncClipboardImage bool              `json:"auto_sync_clipboard_image"`
+	HotkeyEnabled          bool              `json:"hotkey_enabled"`
+	QuickSendHotkey        string            `json:"quick_send_hotkey"`
+	RelayMaxThreads        int               `json:"relay_max_threads"`
 }
 
 // AppDataDir returns %LOCALAPPDATA%\AirClip (falling back to os.UserConfigDir()/AirClip).
@@ -124,6 +137,8 @@ func DefaultConfig() Config {
 		CacheRetentionDays:     DefaultCacheRetentionDays,
 		CacheMaxMB:             DefaultCacheMaxMB,
 		DefaultTargetID:        "",
+		// Legacy configs omit false. Only fresh installs opt in to LAN-only sending.
+		SendLANOnly:            true,
 		AutoSyncClipboardText:  false,
 		AutoSyncClipboardImage: false,
 		HotkeyEnabled:          true,
@@ -152,6 +167,9 @@ func (c *Config) Normalize() {
 		c.Token = GenerateToken()
 	}
 	c.DefaultTargetID = strings.TrimSpace(c.DefaultTargetID)
+	if c.Hidden(c.DefaultTargetID) {
+		c.DefaultTargetID = ""
+	}
 
 	if c.LANPort <= 0 || c.LANPort > 65535 {
 		c.LANPort = DefaultLANPort
@@ -169,6 +187,13 @@ func (c *Config) Normalize() {
 		c.CacheMaxMB = DefaultCacheMaxMB
 	}
 	c.QuickSendHotkey = NormalizeHotkey(c.QuickSendHotkey)
+	if spec, e := ParseHotkey(c.QuickSendHotkey); e == nil && !spec.IsDragTrigger() {
+		if c.HotkeyEnabled && !spec.IsMouse() && c.ClipboardKey == "" {
+			c.ClipboardKey = spec.Canonical()
+		}
+		c.HotkeyEnabled = false
+		c.QuickSendHotkey = DefaultQuickSendHotkey
+	}
 	if c.RelayMaxThreads <= 0 {
 		c.RelayMaxThreads = DefaultRelayMaxThreads
 	} else if c.RelayMaxThreads < MinRelayMaxThreads {
@@ -205,45 +230,54 @@ func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 
 	before := cfg
 	cfg.Normalize()
-	changed := cfg != before || !hasHotkey || !hasQuickHotkey || !hasRelayThreads
+	changed := !reflect.DeepEqual(cfg, before) || !hasHotkey || !hasQuickHotkey || !hasRelayThreads
 	return cfg, changed, nil
 }
 
 // LoadFromPath loads config from primaryPath. If primaryPath does not exist and portablePath exists,
 // it imports the portable config and persists it to primaryPath. Otherwise it creates and saves defaults.
 func LoadFromPath(primaryPath, portablePath string) (Config, error) {
+	cfg, _, err := loadConfig(primaryPath, portablePath)
+	return cfg, err
+}
+
+// created is true only after successfully persisting a brand new configuration.
+// Importing an existing portable config is an upgrade, even on its first run here.
+func loadConfig(primaryPath, portablePath string) (cfg Config, created bool, err error) {
 	if data, err := os.ReadFile(primaryPath); err == nil {
 		cfg, changed, err := unmarshalConfigWithDefaults(data)
 		if err != nil {
-			return Config{}, fmt.Errorf("parse config %s: %w", primaryPath, err)
+			return Config{}, false, fmt.Errorf("parse config %s: %w", primaryPath, err)
 		}
 		if changed {
 			_ = SaveToPath(primaryPath, cfg)
 		}
-		return cfg, nil
+		return cfg, false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return Config{}, fmt.Errorf("read config %s: %w", primaryPath, err)
+		return Config{}, false, fmt.Errorf("read config %s: %w", primaryPath, err)
 	}
 
 	if portablePath != "" && portablePath != primaryPath {
 		if data, err := os.ReadFile(portablePath); err == nil {
 			cfg, _, err := unmarshalConfigWithDefaults(data)
 			if err != nil {
-				return Config{}, fmt.Errorf("parse portable config %s: %w", portablePath, err)
+				return Config{}, false, fmt.Errorf("parse portable config %s: %w", portablePath, err)
 			}
 			if err := SaveToPath(primaryPath, cfg); err != nil {
-				return Config{}, fmt.Errorf("persist imported config to %s: %w", primaryPath, err)
+				return Config{}, false, fmt.Errorf("persist imported config to %s: %w", primaryPath, err)
 			}
-			return cfg, nil
+			return cfg, false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Config{}, false, fmt.Errorf("read portable config %s: %w", portablePath, err)
 		}
 	}
 
-	cfg := DefaultConfig()
+	cfg = DefaultConfig()
 	cfg.Normalize()
 	if err := SaveToPath(primaryPath, cfg); err != nil {
-		return Config{}, fmt.Errorf("save default config to %s: %w", primaryPath, err)
+		return Config{}, false, fmt.Errorf("save default config to %s: %w", primaryPath, err)
 	}
-	return cfg, nil
+	return cfg, true, nil
 }
 
 // SaveToPath writes config atomically with 0600 permissions.
@@ -282,14 +316,17 @@ type Store struct {
 
 // NewStore creates a Store backed by primaryPath (with optional portable fallback).
 func NewStore(primaryPath, portablePath string) (*Store, error) {
-	cfg, err := LoadFromPath(primaryPath, portablePath)
+	s, _, err := OpenStore(primaryPath, portablePath)
+	return s, err
+}
+
+// OpenStore additionally reports whether the caller should apply first-run defaults.
+func OpenStore(primaryPath, portablePath string) (*Store, bool, error) {
+	cfg, created, err := loadConfig(primaryPath, portablePath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &Store{
-		path: primaryPath,
-		cfg:  cfg,
-	}, nil
+	return &Store{path: primaryPath, cfg: cfg}, created, nil
 }
 
 // Path returns the backing config.json path.
@@ -297,29 +334,40 @@ func (s *Store) Path() string {
 	return s.path
 }
 
+func (c Config) Hidden(id string) bool { return id != "" && slices.Contains(c.HiddenDeviceIDs, id) }
+
+func (c Config) clone() Config {
+	c.HiddenDeviceIDs = slices.Clone(c.HiddenDeviceIDs)
+	c.Aliases = maps.Clone(c.Aliases)
+	c.Pinned = maps.Clone(c.Pinned)
+	c.Routes = maps.Clone(c.Routes)
+	return c
+}
+
 // Get returns a copy of the current Config.
 func (s *Store) Get() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return s.cfg.clone()
 }
 
 // Update mutates the config, persists it to disk, and notifies all listeners.
 func (s *Store) Update(fn func(*Config)) (Config, error) {
 	s.mu.Lock()
-	next := s.cfg
+	next := s.cfg.clone()
 	fn(&next)
 	next.Normalize()
 	if err := SaveToPath(s.path, next); err != nil {
+		previous := s.cfg.clone()
 		s.mu.Unlock()
-		return s.cfg, err
+		return previous, err
 	}
-	s.cfg = next
+	s.cfg = next.clone()
 	listeners := append([]func(Config){}, s.listeners...)
 	s.mu.Unlock()
 
 	for _, l := range listeners {
-		l(next)
+		l(next.clone())
 	}
 	return next, nil
 }

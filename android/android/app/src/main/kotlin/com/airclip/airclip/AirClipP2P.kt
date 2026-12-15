@@ -1,5 +1,7 @@
 package com.airclip.airclip
 
+import org.json.JSONObject
+
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -575,6 +577,7 @@ object AirClipP2P {
         fromDeviceId: String,
         toDeviceId: String,
         items: List<BatchItem>,
+        prefs: AirClipPrefs? = null,
         onStatus: (String) -> Unit = {},
         onItemProgress: (fileIdx: Int, bytesAcked: Long) -> Unit = { _, _ -> }
     ): BatchSendResult {
@@ -619,6 +622,7 @@ object AirClipP2P {
             val sessionKey = deriveSessionKey(token, sessionId)
 
             onStatus("正在通过信令协商 P2P 国内直连...")
+            if (prefs?.loadConfig()?.disconnected == true) return BatchSendResult(false, 0, 0, errorMessage = "已断开服务器")
             val offerRes = postP2POffer(
                 serverBaseUrl = base,
                 token = token,
@@ -669,7 +673,9 @@ object AirClipP2P {
                 sessionKey = sessionKey,
                 sessionId = sessionId,
                 items = items,
-                onItemProgress = onItemProgress
+                onItemProgress = onItemProgress,
+                policyProvider = { prefs?.loadConfig()?.routes?.get(toDeviceId)?.policy },
+                onPolicy = { if (prefs != null) Routes.exchange(prefs, toDeviceId, it, token) }
             )
         } finally {
             transport.close()
@@ -782,6 +788,8 @@ object AirClipP2P {
         sessionKey: ByteArray,
         sessionId: String,
         items: List<BatchItem>,
+        policyProvider: () -> RoutePolicy? = { null },
+        onPolicy: (JSONObject) -> Unit = {},
         onItemProgress: (fileIdx: Int, bytesAcked: Long) -> Unit = { _, _ -> }
     ): BatchSendResult {
         val encCipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -824,6 +832,8 @@ object AirClipP2P {
                     punchAckPkt = punchAckPkt,
                     fileIdx = fileIdx,
                     meta = startMeta,
+                    policy = policyProvider(),
+                    onPolicy = onPolicy,
                     streamProvider = item.streamProvider,
                     nextNonce = ::nextNonce,
                     encCipher = encCipher,
@@ -832,6 +842,7 @@ object AirClipP2P {
                     recvBuf = recvBuf,
                     onProgress = { acked -> onItemProgress(idx, acked) }
                 )
+                TransferTasks.get(item.req)?.finish(true)
                 completedCount += 1
                 totalBytesSent += fileBytes
             } catch (e: Exception) {
@@ -839,7 +850,7 @@ object AirClipP2P {
                     ok = false,
                     completedCount = completedCount,
                     bytesTransferred = totalBytesSent,
-                    errorCode = "P2P_TRANSFER_ERROR",
+                    errorCode = if (e is RouteRejected) "ROUTE_DISABLED" else "P2P_TRANSFER_ERROR",
                     errorMessage = e.message ?: "P2P 传输中断"
                 )
             }
@@ -880,6 +891,8 @@ object AirClipP2P {
         var lastFastRetransmitMs: Long = 0L
     )
 
+    private class RouteRejected : IOException("对方已关闭 P2P 直连")
+
     private fun sendSingleFile(
         transport: UdpTransport,
         remoteAddr: InetSocketAddress,
@@ -888,6 +901,8 @@ object AirClipP2P {
         punchAckPkt: ByteArray,
         fileIdx: Int,
         meta: FileStartMeta,
+        policy: RoutePolicy?,
+        onPolicy: (JSONObject) -> Unit,
         streamProvider: () -> InputStream,
         nextNonce: () -> Int,
         encCipher: Cipher,
@@ -897,7 +912,7 @@ object AirClipP2P {
         onProgress: (Long) -> Unit
     ): Long {
         // 1. FILE_START handshake (retry every 150ms, up to 2000ms)
-        val startPayload = encodeFileStartJson(meta).toByteArray(Charsets.UTF_8)
+        val startPayload = encodeFileStartJson(meta, policy).toByteArray(Charsets.UTF_8)
         val startDeadline = System.currentTimeMillis() + 2000L
         var nextStartSend = 0L
         var startAcked = false
@@ -925,9 +940,11 @@ object AirClipP2P {
                 continue
             }
             val decoded = openFrame(sessionKey, pkt.data, pkt.length, ROLE_RESPONDER, decCipher, keySpec) ?: continue
-            if (decoded.type == TYPE_FILE_START_ACK && decoded.fileIdx == fileIdx) {
-                startAcked = true
-            }
+            if (decoded.fileIdx != fileIdx || (decoded.type != TYPE_FILE_START_ACK && decoded.type != TYPE_SESSION_CLOSE)) continue
+            val reply = if (decoded.payload.isEmpty()) null else runCatching { JSONObject(String(decoded.payload, Charsets.UTF_8)) }.getOrNull()
+            reply?.optJSONObject("policy")?.let(onPolicy)
+            if (decoded.type == TYPE_SESSION_CLOSE && reply?.optString("code") == "ROUTE_DISABLED") throw RouteRejected()
+            startAcked = decoded.type == TYPE_FILE_START_ACK
         }
         if (!startAcked) {
             throw IOException("P2P 等待对端 FILE_START_ACK 超时")
@@ -979,6 +996,9 @@ object AirClipP2P {
 
         streamProvider().use { rawIn ->
             while (!eofReached || baseSeq < nextSeqToRead) {
+                val task=TransferTasks.get(meta.batchId,meta.batchIndex)
+                if(task?.state=="cancelled") throw IOException("传输已取消")
+                if(task?.state=="paused" || task?.remote=="paused") {task.await();lastProgressMs=System.currentTimeMillis()}
                 val nowBeforeSend = System.currentTimeMillis()
                 if (nowBeforeSend - lastProgressMs > STALL_TIMEOUT_MS) {
                     throw IOException("P2P 传输超时（15 秒无进展）")
@@ -1160,6 +1180,7 @@ object AirClipP2P {
         peerCandidateStrings: List<String>,
         sendAnswer: (localCandidates: List<String>) -> Unit,
         onActivity: () -> Unit = {},
+        negotiate: (FileStartMeta, JSONObject?) -> Pair<Boolean, RoutePolicy?> = { _, _ -> true to null },
         onReceiveFile: (meta: FileStartMeta, stream: InputStream) -> Boolean
     ): SessionReceiveResult {
         val socket = try {
@@ -1180,6 +1201,7 @@ object AirClipP2P {
                 sessionKey = sessionKey,
                 sessionId = sessionId,
                 onActivity = onActivity,
+                negotiate = negotiate,
                 onReceiveFile = onReceiveFile
             )
         } finally {
@@ -1197,6 +1219,7 @@ object AirClipP2P {
         sessionId: String,
         punchTimeoutMs: Long = PUNCH_TIMEOUT_MS,
         onActivity: () -> Unit = {},
+        negotiate: (FileStartMeta, JSONObject?) -> Pair<Boolean, RoutePolicy?> = { _, _ -> true to null },
         onReceiveFile: (meta: FileStartMeta, stream: InputStream) -> Boolean
     ): SessionReceiveResult {
         val encCipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1276,6 +1299,8 @@ object AirClipP2P {
         var filesReceived = 0
         var sessionTotalBytes = 0L
 
+        var routeReply = ByteArray(0)
+        var rejected = false
         fun sendControl(type: Byte, fileIdx: Int, seq: Int, payload: ByteArray, repeatCount: Int = 1) {
             repeat(repeatCount) {
                 val frame = sealFrame(
@@ -1389,18 +1414,29 @@ object AirClipP2P {
 
                 TYPE_FILE_START -> {
                     if (frame.fileIdx in completedFiles) {
-                        sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, ByteArray(0))
+                        sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, routeReply)
                         return true
                     }
                     if (activeFileIdx == frame.fileIdx) {
                         // Duplicate FILE_START retransmission
-                        sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, ByteArray(0))
+                        sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, routeReply)
                         return true
                     }
                     if (activeFileIdx != null) {
                         abortActiveFile("切换到新文件")
                     }
-                    val meta = decodeFileStartJson(String(frame.payload, Charsets.UTF_8)) ?: return true
+                    val raw = String(frame.payload, Charsets.UTF_8)
+                    val meta = decodeFileStartJson(raw) ?: return true
+                    val incoming = runCatching { JSONObject(raw).optJSONObject("policy") }.getOrNull()
+                    val (accepted, policy) = negotiate(meta, incoming)
+                    val reply = JSONObject().put("policy", policy?.json())
+                    if (!accepted) {
+                        rejected = true
+                        val error = reply.put("code", "ROUTE_DISABLED").toString().toByteArray()
+                        sendControl(TYPE_SESSION_CLOSE, frame.fileIdx, 0, error, repeatCount = 3)
+                        return false
+                    }
+                    routeReply = if (policy == null) ByteArray(0) else reply.toString().toByteArray()
                     val chunkStream = ChunkQueueInputStream(capacity = 64)
                     activeFileIdx = frame.fileIdx
                     activeMeta = meta
@@ -1419,7 +1455,7 @@ object AirClipP2P {
                             false
                         }
                     })
-                    sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, ByteArray(0))
+                    sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, routeReply)
                 }
 
                 TYPE_DATA -> {
@@ -1492,6 +1528,9 @@ object AirClipP2P {
 
             while (keepRunning) {
                 val now = System.currentTimeMillis()
+                val job=activeMeta?.let{TransferTasks.get(it.batchId,it.batchIndex)}
+                if(job?.state=="cancelled"){abortActiveFile("已取消");break}
+                if(job?.state=="paused" || job?.remote=="paused") lastActivityMs=now
                 if (now - lastActivityMs > STALL_TIMEOUT_MS) {
                     if (activeFileIdx != null) {
                         abortActiveFile("P2P 接收超时（15 秒无活动）")
@@ -1517,7 +1556,7 @@ object AirClipP2P {
             }
 
             return SessionReceiveResult(
-                ok = filesReceived > 0 || activeFileIdx == null,
+                ok = !rejected && (filesReceived > 0 || activeFileIdx == null),
                 filesReceived = filesReceived,
                 totalBytes = sessionTotalBytes
             )
@@ -1746,7 +1785,7 @@ object AirClipP2P {
         return sb.toString()
     }
 
-    fun encodeFileStartJson(meta: FileStartMeta): String {
+    fun encodeFileStartJson(meta: FileStartMeta, policy: RoutePolicy? = null): String {
         return buildString(256) {
             append("{\"batch_id\":\"").append(escapeJson(meta.batchId)).append('"')
             append(",\"batch_index\":").append(meta.batchIndex)
@@ -1759,6 +1798,7 @@ object AirClipP2P {
             append(",\"mime_type\":\"").append(escapeJson(meta.mimeType)).append('"')
             append(",\"size\":").append(meta.size)
             append(",\"sync_source\":\"").append(escapeJson(meta.syncSource)).append('"')
+            if (policy != null) append(",\"policy\":").append(policy.json())
             append('}')
         }
     }

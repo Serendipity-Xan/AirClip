@@ -57,6 +57,6 @@ func SetEnabled(enabled bool) error {
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-	quoted := fmt.Sprintf(`"%s"`, exePath)
+	quoted := fmt.Sprintf(`"%s" --tray`, exePath)
 	return k.SetStringValue(valueName, quoted)
 }

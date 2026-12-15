@@ -9,6 +9,10 @@ local.properties
 *.jks
 *.keystore
 *.p12
+*.b64
+key.properties
+android/android/key.properties
+android/android/app/*.jks
 
 # Built binaries & release artifacts (distributed via GitHub Releases)
 dist/
@@ -31,6 +35,7 @@ android/.flutter-plugins
 android/.flutter-plugins-dependencies
 android/.packages
 android/build/
+android/android/build/
 android/android/.gradle/
 android/android/local.properties
 android/android/app/debug/

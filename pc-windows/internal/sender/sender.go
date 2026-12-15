@@ -27,26 +27,59 @@ import (
 	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/p2p"
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/transfer"
 )
 
 const (
 	DefaultLANProbeTimeout = 300 * time.Millisecond
-	StreamBufferSize       = 64 * 1024 // 64 KiB streaming buffer
+	StreamBufferSize       = 64 * 1024       // 64 KiB relay streaming buffer
+	LANStreamBufferSize    = 512 * 1024      // 512 KiB LAN streaming/transport buffer
+	LANTCPSocketBufferSize = 2 * 1024 * 1024 // 2 MiB TCP SO_SNDBUF / SO_RCVBUF for LAN
 	MaxAutoSyncTextBytes   = 64 * 1024
 	MaxAutoSyncImageBytes  = 10 * 1024 * 1024
 
+	// Tier 1 LAN parallel multipart tuning: zero extra RTT on <= 8 MiB files, 4~6 independent HTTP/1.1 TCP workers on large files.
+	LANMultipartThreshold   = 8 * 1024 * 1024  // files > 8 MiB use parallel LAN multipart
+	LANMultipartLargeTier   = 64 * 1024 * 1024 // > 64 MiB scales from 4 to 6 workers
+	LANMultipartChunkSize   = 4 * 1024 * 1024  // 4 MiB chunks
+	LANMultipartBaseWorkers = 4
+	LANMultipartMaxWorkers  = 6
+	LANBatchFileConcurrency = 4
+
 	// Tier 3 adaptive parallel relay tuning: avoid multipart init/complete RTT overhead on small/medium files.
-	MultipartThreshold     = 2 * 1024 * 1024  // files > 2 MiB use adaptive parallel multipart upload
-	MultipartMediumTier    = 5 * 1024 * 1024  // 2..5 MiB -> cap at 4 workers
-	MultipartLargeTier     = 15 * 1024 * 1024 // 5..15 MiB -> cap at 6 workers; >15 MiB -> up to configured max
-	MultipartChunkSize     = 512 * 1024       // 512 KiB chunks (12 * 512 KiB = 6 MiB < server 8 MiB window)
-	MultipartMinWorkers    = config.MinRelayMaxThreads
-	MultipartWorkers       = config.DefaultRelayMaxThreads // default 6 parallel TCP workers
-	MultipartMaxWorkers    = config.MaxRelayMaxThreads     // configurable up to 12
-	BatchMultipartWorkers  = 3                             // baseline per-file chunk workers in multi-file batches
-	BatchFileConcurrency   = 4                             // up to 4 concurrent files in multi-file batches
-	multipartChunkRetries  = 2
+	MultipartThreshold    = 2 * 1024 * 1024  // files > 2 MiB use adaptive parallel multipart upload
+	MultipartMediumTier   = 5 * 1024 * 1024  // 2..5 MiB -> cap at 4 workers
+	MultipartLargeTier    = 15 * 1024 * 1024 // 5..15 MiB -> cap at 6 workers; >15 MiB -> up to configured max
+	MultipartChunkSize    = 512 * 1024       // 512 KiB chunks (12 * 512 KiB = 6 MiB < server 8 MiB window)
+	MultipartMinWorkers   = config.MinRelayMaxThreads
+	MultipartWorkers      = config.DefaultRelayMaxThreads // default 6 parallel TCP workers
+	MultipartMaxWorkers   = config.MaxRelayMaxThreads     // configurable up to 12
+	BatchMultipartWorkers = 3                             // baseline per-file chunk workers in multi-file batches
+	BatchFileConcurrency  = 4                             // up to 4 concurrent files in multi-file batches
+	multipartChunkRetries = 2
 )
+
+// EffectiveLANMultipartWorkers computes the adaptive concurrency level for a Tier-1 LAN upload:
+//   - text, unknown size, or <= 8 MiB -> 1 (single-stream /api/v1/lan/push)
+//   - 8..64 MiB                       -> min(4, chunkCount)
+//   - > 64 MiB                        -> min(6, chunkCount)
+func EffectiveLANMultipartWorkers(fileSize int64, kind string) int {
+	if kind == protocol.KindText || fileSize <= LANMultipartThreshold {
+		return 1
+	}
+	workers := LANMultipartBaseWorkers
+	if fileSize > LANMultipartLargeTier {
+		workers = LANMultipartMaxWorkers
+	}
+	chunkCount := int((fileSize + int64(LANMultipartChunkSize) - 1) / int64(LANMultipartChunkSize))
+	if chunkCount < workers {
+		workers = chunkCount
+	}
+	if workers < 1 {
+		return 1
+	}
+	return workers
+}
 
 // NormalizeRelayMaxThreads clamps configured thread count into [1..12], defaulting to 6.
 func NormalizeRelayMaxThreads(n int) int {
@@ -180,18 +213,24 @@ func RemoteDevices(devices []protocol.DeviceInfo, selfID string) []protocol.Devi
 		out = append(out, d)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].LANFound != out[j].LANFound {
+			return out[i].LANFound
+		}
 		if out[i].Online != out[j].Online {
 			return out[i].Online
 		}
 		if out[i].LastSeen != out[j].LastSeen {
 			return out[i].LastSeen > out[j].LastSeen
 		}
+		if strings.EqualFold(out[i].Name, out[j].Name) {
+			return out[i].DeviceID < out[j].DeviceID
+		}
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	return out
 }
 
-// ResolveTarget selects the active remote device using defaultTargetID -> sole peer -> first online/recent peer.
+// ResolveTarget respects pinned IDs. Automatic sends must not guess between offline records.
 func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string) (protocol.DeviceInfo, bool) {
 	remotes := RemoteDevices(devices, selfID)
 	if len(remotes) == 0 {
@@ -203,6 +242,10 @@ func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string
 				return d, true
 			}
 		}
+		return protocol.DeviceInfo{}, false
+	}
+	if len(remotes) > 1 && !remotes[0].LANFound && !remotes[0].Online {
+		return protocol.DeviceInfo{}, false
 	}
 	return remotes[0], true
 }
@@ -213,6 +256,7 @@ func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string
 // Tier 3: VPS multi-stream parallel relay (4 concurrent files; 6 parallel TCP multipart workers for >512 KiB).
 type Sender struct {
 	getConfig          func() config.Config
+	store              *config.Store
 	relayClient        *http.Client
 	p2pOfferClient     *http.Client
 	lanProbeTimeout    time.Duration
@@ -224,7 +268,11 @@ type Sender struct {
 }
 
 // New creates a new outbound Sender backed by getConfig.
-func New(getConfig func() config.Config) *Sender {
+func New(getConfig func() config.Config, stores ...*config.Store) *Sender {
+	var store *config.Store
+	if len(stores) > 0 {
+		store = stores[0]
+	}
 	// Disable HTTP/2 multiplexing (TLSNextProto empty non-nil map + ForceAttemptHTTP2=false)
 	// so Tier 3 parallel workers open genuinely independent TCP sockets across high-RTT WAN links.
 	relayTransport := &http.Transport{
@@ -256,6 +304,7 @@ func New(getConfig func() config.Config) *Sender {
 	}
 	return &Sender{
 		getConfig:       getConfig,
+		store:           store,
 		relayClient:     &http.Client{Transport: relayTransport},
 		p2pOfferClient:  &http.Client{Transport: offerTransport},
 		lanProbeTimeout: DefaultLANProbeTimeout,
@@ -321,12 +370,12 @@ func (s *Sender) GetServerConfig(ctx context.Context) (protocol.ServerConfigResp
 }
 
 // UpdateServerConfig updates PUT <server_url>/api/v1/server/config (min 50 MB, no upper cap).
-func (s *Sender) UpdateServerConfig(ctx context.Context, maxOfflineMB int64) (protocol.ServerConfigResponse, error) {
+func (s *Sender) UpdateServerConfig(ctx context.Context, maxOfflineMB, ttlSeconds int64) (protocol.ServerConfigResponse, error) {
 	cfg := s.getConfig()
 	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
 		return protocol.ServerConfigResponse{}, errors.New("未配置服务器地址或共享密钥")
 	}
-	bodyBytes, _ := json.Marshal(protocol.ServerConfigUpdateRequest{MaxOfflineMB: maxOfflineMB})
+	bodyBytes, _ := json.Marshal(protocol.ServerConfigUpdateRequest{MaxOfflineMB: maxOfflineMB, OfflineTTLSeconds: ttlSeconds})
 	reqURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/server/config"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -442,7 +491,7 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 					return nil, err
 				}
 				return &bufferedFileCloser{
-					Reader: bufio.NewReaderSize(f, StreamBufferSize),
+					Reader: bufio.NewReaderSize(f, LANStreamBufferSize),
 					file:   f,
 				}, nil
 			},
@@ -481,6 +530,7 @@ func (s *sectionFileCloser) Close() error {
 }
 
 type uploadItem struct {
+	task       *transfer.Task
 	batchID    string
 	batchIndex int
 	batchTotal int
@@ -493,68 +543,104 @@ type uploadItem struct {
 	openRange  func(offset, length int64) (io.ReadCloser, error)
 }
 
+var ErrLANProbe = errors.New("局域网安全连接失败，未上传公网。请检查手机是否在前台、两端是否允许互访")
+
 func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
+	if target.DeviceID == s.getConfig().DeviceID {
+		return PushResult{}, errors.New("不能发送给本机")
+	}
+	for i := range items {
+		it := &items[i]
+		it.task = transfer.Begin(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true)
+	}
+	res, err := s.routeBatch(ctx, target, batchID, items)
+	if s.store != nil && ctx.Err() == nil && routeRejected(err) {
+		res, err = s.retryRoute(ctx, target, batchID, items)
+	}
+	cancelled := 0
+	for _, it := range items {
+		if it.task.State() == transfer.Cancelled {
+			cancelled++
+		}
+		it.task.Finish(err == nil)
+	}
+	if cancelled == len(items) {
+		return PushResult{}, transfer.ErrCancelled
+	}
+	res.Count = max(0, res.Count-cancelled)
+	return res, err
+}
+func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
 	cfg := s.getConfig()
 	if strings.TrimSpace(cfg.Token) == "" {
 		return PushResult{}, errors.New("未配置共享密钥")
 	}
 
-	// Tier 1: LAN HTTPS direct (300ms pinned TLS probe).
-	lanAddr := s.probeLAN(ctx, target)
+	if cfg.Hidden(target.DeviceID) {
+		return PushResult{}, errors.New("目标已在本机隐藏，请重新选择设备")
+	}
+	lanAddr := s.prepareRoute(ctx, cfg, &target)
+	current := s.getConfig()
+	if cfg.Token != current.Token || cfg.DeviceID != current.DeviceID || current.Hidden(target.DeviceID) {
+		return PushResult{}, errors.New("设备或配对信息已更改，请重新选择设备")
+	}
+	cfg = current
+	policy := cfg.Routes[target.DeviceID]
+	allowed := cfg.Allowed(target.DeviceID)
+	if allowed == 0 {
+		return PushResult{}, errors.New("已断开服务器，所选通道不可用")
+	}
+	target.LANOnly = allowed == config.Local || (policy.Effective() == 0 && target.LANOnly)
+	if allowed&config.Local == 0 {
+		lanAddr = ""
+	}
+	if target.LANOnly && lanAddr == "" {
+		return PushResult{}, fmt.Errorf("目标 %s %w", target.Hint(), ErrLANProbe)
+	}
 	if lanAddr != "" && isValidCertFP(target.LANCertFP) {
-		lanClient := newPinnedLANClient(target.LANCertFP, 0)
-		lanEndpoint := "https://" + lanAddr + "/api/v1/lan/push"
-		var lanBytes int64
-		var lastTID string
-		lanFailedIdx := -1
-		var lanErr error
-
-		for i, item := range items {
-			res, err := s.doPush(ctx, cfg, target, lanEndpoint, lanClient, item, true)
-			if err != nil {
-				var apiErr *APIError
-				if strings.TrimSpace(cfg.ServerURL) == "" || errors.As(err, &apiErr) || ctx.Err() != nil {
-					return PushResult{}, err
-				}
-				lanFailedIdx = i
-				lanErr = err
-				break
-			}
-			lanBytes += res.Bytes
-			lastTID = res.TransferID
+		lanRes, completedBytes, remaining, lanErr := s.sendBatchLAN(ctx, cfg, target, batchID, lanAddr, items)
+		if lanErr == nil {
+			return lanRes, nil
 		}
-		if lanFailedIdx == -1 {
-			return PushResult{
-				Mode:       protocol.ModeLAN,
-				TransferID: lastTID,
-				BatchID:    batchID,
-				Bytes:      lanBytes,
-				Count:      len(items),
-				TargetName: displayTargetName(target),
-			}, nil
+		var apiErr *APIError
+		if errors.Is(lanErr, transfer.ErrCancelled) || target.LANOnly || strings.TrimSpace(cfg.ServerURL) == "" || errors.As(lanErr, &apiErr) || ctx.Err() != nil {
+			return PushResult{}, lanErr
 		}
-		// If LAN failed mid-batch after item 0, finish remaining items on Tier 3.
-		if lanFailedIdx > 0 {
-			remRes, err := s.sendBatchRelay(ctx, cfg, target, batchID, items[lanFailedIdx:])
+		// Continue only unconfirmed items, using the batch's original policy.
+		if len(remaining) < len(items) && len(remaining) > 0 {
+			remRes, err := s.routeWAN(ctx, cfg, target, batchID, remaining)
 			if err != nil {
 				return PushResult{}, err
 			}
-			remRes.Bytes += lanBytes
+			remRes.Bytes += completedBytes
 			remRes.Count = len(items)
 			return remRes, nil
 		}
-		_ = lanErr
 	}
 
 	if strings.TrimSpace(cfg.ServerURL) == "" {
 		return PushResult{}, errors.New("局域网直连不可达且未配置中转服务器地址")
 	}
 
+	return s.routeWAN(ctx, cfg, target, batchID, items)
+}
+func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
+	allowed := cfg.Allowed(target.DeviceID)
+	// Keep route preferences frozen for the batch. An explicit disconnect or
+	// replacement of the server/account still forbids a new WAN connection.
+	unchanged := func() bool {
+		now := s.getConfig()
+		return !now.Disconnect && now.ServerURL == cfg.ServerURL && now.Token == cfg.Token && now.DeviceID == cfg.DeviceID
+	}
+	if !unchanged() {
+		return PushResult{}, errors.New("通道已更改，请重发")
+	}
 	// Tier 2: P2P UDP domestic direct tunnel when target is online and LAN failed.
-	if target.Online && !s.disableP2P {
+	if allowed&config.Direct != 0 && target.Online && !s.disableP2P {
 		p2pItems := make([]p2p.SendItem, len(items))
 		for i, it := range items {
 			p2pItems[i] = p2p.SendItem{
+				Task:       it.task,
 				BatchID:    it.batchID,
 				BatchIndex: it.batchIndex,
 				BatchTotal: it.batchTotal,
@@ -563,10 +649,20 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 				MimeType:   it.mimeType,
 				Size:       it.size,
 				SyncSource: it.syncSource,
-				OpenBody:   it.openBody,
+				OpenBody: func() (io.ReadCloser, error) {
+					f, e := it.openBody()
+					if e != nil {
+						return nil, e
+					}
+					return struct {
+						io.Reader
+						io.Closer
+					}{it.task.Reader(ctx, f), f}, nil
+				},
 			}
 		}
 		p2pRes, err := p2p.SendBatch(ctx, p2p.SendBatchOptions{
+			Store:            s.store,
 			ServerURL:        cfg.ServerURL,
 			Token:            cfg.Token,
 			FromDeviceID:     cfg.DeviceID,
@@ -579,6 +675,15 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 			PunchTimeout:     s.p2pPunchTimeout,
 			OfferHTTPTimeout: s.p2pOfferTimeout,
 		})
+		if err != nil && (routeRejected(err) || allowed&config.Relay == 0 || !unchanged()) {
+			return PushResult{}, err
+		}
+		if err != nil && p2pRes.Count > 0 && p2pRes.Count < len(items) {
+			res, sendErr := s.sendBatchRelay(ctx, cfg, target, batchID, items[p2pRes.Count:])
+			res.Count += p2pRes.Count
+			res.Bytes += p2pRes.Bytes
+			return res, sendErr
+		}
 		if err == nil {
 			return PushResult{
 				Mode:       protocol.ModeP2P,
@@ -595,8 +700,326 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 		// Seamless fallback to Tier 3 on target offline (409), answer timeout (504), or punch failure.
 	}
 
-	// Tier 3: VPS multi-stream parallel relay.
+	if allowed&config.Relay == 0 || !unchanged() {
+		return PushResult{}, errors.New("直连不可用或通道已更改，未转公网中转")
+	}
 	return s.sendBatchRelay(ctx, cfg, target, batchID, items)
+}
+
+func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID, lanAddr string, items []uploadItem) (PushResult, int64, []uploadItem, error) {
+	lanClient := newPinnedLANClient(target.LANCertFP, 0)
+	defer lanClient.CloseIdleConnections()
+
+	if len(items) == 1 {
+		res, err := s.pushLANItem(ctx, cfg, target, lanAddr, lanClient, items[0])
+		if err != nil {
+			return PushResult{}, 0, items, err
+		}
+		res.Mode = protocol.ModeLAN
+		res.BatchID = batchID
+		res.Count = 1
+		res.TargetName = displayTargetName(target)
+		return res, res.Bytes, nil, nil
+	}
+
+	var smallIdxs []int
+	var largeIdxs []int
+	for i, it := range items {
+		if EffectiveLANMultipartWorkers(it.size, it.kind) > 1 && it.openRange != nil {
+			largeIdxs = append(largeIdxs, i)
+		} else {
+			smallIdxs = append(smallIdxs, i)
+		}
+	}
+
+	done := make([]bool, len(items))
+	results := make([]PushResult, len(items))
+	var stateMu sync.Mutex
+	var firstErr error
+
+	// 1. Small/medium items: upload concurrently (up to 4) on shared HTTP/1.1 Keep-Alive TLS pool.
+	if len(smallIdxs) > 0 {
+		concurrency := LANBatchFileConcurrency
+		if len(smallIdxs) < concurrency {
+			concurrency = len(smallIdxs)
+		}
+		batchCtx, cancelBatch := context.WithCancel(ctx)
+		jobs := make(chan int, len(smallIdxs))
+		for _, idx := range smallIdxs {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < concurrency; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if batchCtx.Err() != nil {
+						return
+					}
+					res, err := s.pushLANItem(batchCtx, cfg, target, lanAddr, lanClient, items[idx])
+					stateMu.Lock()
+					if err != nil {
+						if firstErr == nil {
+							firstErr = err
+							cancelBatch()
+						}
+					} else {
+						done[idx] = true
+						results[idx] = res
+					}
+					stateMu.Unlock()
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		cancelBatch()
+	}
+
+	// 2. Large items (> 8 MiB): 1 file at a time with 4~6 parallel chunk workers.
+	if firstErr == nil {
+		for _, idx := range largeIdxs {
+			if ctx.Err() != nil {
+				firstErr = ctx.Err()
+				break
+			}
+			res, err := s.pushLANItem(ctx, cfg, target, lanAddr, lanClient, items[idx])
+			if err != nil {
+				firstErr = err
+				break
+			}
+			done[idx] = true
+			results[idx] = res
+		}
+	}
+
+	var totalBytes int64
+	var lastTID string
+	var remaining []uploadItem
+	for i, it := range items {
+		if done[i] {
+			totalBytes += results[i].Bytes
+			if results[i].TransferID != "" {
+				lastTID = results[i].TransferID
+			}
+		} else {
+			remaining = append(remaining, it)
+		}
+	}
+
+	if firstErr != nil {
+		return PushResult{}, totalBytes, remaining, firstErr
+	}
+	return PushResult{
+		Mode:       protocol.ModeLAN,
+		TransferID: lastTID,
+		BatchID:    batchID,
+		Bytes:      totalBytes,
+		Count:      len(items),
+		TargetName: displayTargetName(target),
+	}, totalBytes, nil, nil
+}
+
+func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoint, token, route string, run func(context.Context) (PushResult, error)) (PushResult, error) {
+	if it.task == nil {
+		return run(ctx)
+	}
+	t := it.task
+	if t.State() == transfer.Cancelled {
+		if it.batchTotal > 1 {
+			return PushResult{}, nil
+		}
+		return PushResult{}, transfer.ErrCancelled
+	}
+	t.Route(route)
+	ctx, cancel := t.Bind(ctx)
+	defer cancel()
+	stop := t.Sync(ctx, client, endpoint, token)
+	defer stop()
+	var res PushResult
+	err := t.Wait(ctx)
+	if err == nil {
+		res, err = run(ctx)
+	}
+	if t.State() == transfer.Cancelled {
+		if it.batchTotal > 1 {
+			return PushResult{}, nil
+		}
+		return PushResult{}, transfer.ErrCancelled
+	}
+	if err == nil {
+		t.Finish(true)
+	}
+	return res, err
+}
+func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr string, client *http.Client, item uploadItem) (PushResult, error) {
+	return item.controlled(ctx, client, "https://"+lanAddr+"/api/v1/lan/control", cfg.Token, protocol.ModeLAN, func(ctx context.Context) (PushResult, error) {
+		workers := EffectiveLANMultipartWorkers(item.size, item.kind)
+		if workers > 1 && item.openRange != nil {
+			return s.pushLANMultipart(ctx, cfg, target, lanAddr, client, item, workers)
+		}
+		return s.doPush(ctx, cfg, target, "https://"+lanAddr+"/api/v1/lan/push", client, item, true)
+	})
+}
+
+func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr string, client *http.Client, item uploadItem, workers int) (PushResult, error) {
+	baseURL := "https://" + lanAddr
+	chunkSize := int64(LANMultipartChunkSize)
+	chunkCount := int((item.size + chunkSize - 1) / chunkSize)
+	if chunkCount < 1 {
+		chunkCount = 1
+	}
+
+	// Step 1: POST /api/v1/lan/multipart/init
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/lan/multipart/init", nil)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("build LAN multipart init request: %w", err)
+	}
+	applyAirClipHeaders(initReq.Header, cfg, target, item)
+	initReq.Header.Set(protocol.HeaderChunkSize, strconv.FormatInt(chunkSize, 10))
+	initReq.Header.Set(protocol.HeaderChunkCount, strconv.Itoa(chunkCount))
+
+	initResp, err := client.Do(initReq)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("LAN multipart init: %w", err)
+	}
+	defer initResp.Body.Close()
+
+	if initResp.StatusCode != http.StatusOK {
+		apiErr := parseAPIError(initResp)
+		// Graceful backwards-compatibility fallback if peer lacks /api/v1/lan/multipart/*.
+		if initResp.StatusCode == http.StatusNotFound {
+			return s.doPush(ctx, cfg, target, baseURL+"/api/v1/lan/push", client, item, true)
+		}
+		return PushResult{}, apiErr
+	}
+
+	var initParsed protocol.MultipartInitResponse
+	if err := json.NewDecoder(io.LimitReader(initResp.Body, 64*1024)).Decode(&initParsed); err != nil {
+		return PushResult{}, fmt.Errorf("decode LAN multipart init response: %w", err)
+	}
+	if !initParsed.OK || strings.TrimSpace(initParsed.TransferID) == "" {
+		return PushResult{}, &APIError{
+			StatusCode: initResp.StatusCode,
+			Code:       initParsed.Code,
+			Message:    initParsed.Error,
+		}
+	}
+
+	transferID := initParsed.TransferID
+	if initParsed.ChunkSize > 0 {
+		chunkSize = int64(initParsed.ChunkSize)
+		chunkCount = int((item.size + chunkSize - 1) / chunkSize)
+		if chunkCount < 1 {
+			chunkCount = 1
+		}
+	}
+
+	// Step 2: Parallel PUT /api/v1/lan/multipart/{transfer_id}/{chunk_index} across independent HTTP/1.1 TLS sockets.
+	if workers <= 0 {
+		workers = LANMultipartBaseWorkers
+	}
+	if chunkCount < workers {
+		workers = chunkCount
+	}
+
+	mpCtx, cancelMP := context.WithCancel(ctx)
+	defer cancelMP()
+
+	jobs := make(chan int, chunkCount)
+	for i := 0; i < chunkCount; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var firstErrMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	escapedID := url.PathEscape(transferID)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if mpCtx.Err() != nil {
+					return
+				}
+				offset := int64(idx) * chunkSize
+				length := chunkSize
+				if offset+length > item.size {
+					length = item.size - offset
+				}
+				chunkURL := fmt.Sprintf("%s/api/v1/lan/multipart/%s/%d", baseURL, escapedID, idx)
+				var chunkErr error
+				for attempt := 0; attempt <= multipartChunkRetries; attempt++ {
+					if mpCtx.Err() != nil {
+						return
+					}
+					chunkErr = s.uploadMultipartChunkWithClient(mpCtx, client, cfg.Token, chunkURL, item, offset, length)
+					if chunkErr == nil {
+						break
+					}
+					var apiErr *APIError
+					if errors.As(chunkErr, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
+						break
+					}
+				}
+				if chunkErr != nil {
+					firstErrMu.Lock()
+					if firstErr == nil {
+						firstErr = chunkErr
+						cancelMP()
+					}
+					firstErrMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return PushResult{}, firstErr
+	}
+
+	// Step 3: POST /api/v1/lan/multipart/{transfer_id}/complete
+	completeURL := fmt.Sprintf("%s/api/v1/lan/multipart/%s/complete", baseURL, escapedID)
+	if err := item.task.Wait(ctx); err != nil {
+		return PushResult{}, err
+	}
+	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, completeURL, nil)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("build LAN multipart complete request: %w", err)
+	}
+	compReq.Header.Set("Authorization", "Bearer "+cfg.Token)
+
+	compResp, err := client.Do(compReq)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("LAN multipart complete: %w", err)
+	}
+	defer compResp.Body.Close()
+
+	if compResp.StatusCode != http.StatusOK {
+		return PushResult{}, parseAPIError(compResp)
+	}
+
+	var compParsed protocol.RelayPushResponse
+	_ = json.NewDecoder(io.LimitReader(compResp.Body, 64*1024)).Decode(&compParsed)
+	written := compParsed.Bytes
+	if written <= 0 {
+		written = item.size
+	}
+	return PushResult{
+		Mode:       protocol.ModeLAN,
+		TransferID: transferID,
+		Bytes:      written,
+	}, nil
 }
 
 func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
@@ -703,13 +1126,15 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 }
 
 func (s *Sender) pushRelayItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, maxThreads int) (PushResult, error) {
-	// Adaptive multipart: only files > 2 MiB with effective workers > 1 use multipart; smaller files & text use single-stream push.
-	effectiveWorkers := EffectiveMultipartWorkers(item.size, maxThreads, item.kind)
-	if effectiveWorkers > 1 && item.openRange != nil {
-		return s.pushMultipart(ctx, cfg, target, item, effectiveWorkers)
-	}
-	relayURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/push"
-	return s.doPush(ctx, cfg, target, relayURL, s.relayClient, item, false)
+	return item.controlled(ctx, s.relayClient, strings.TrimRight(cfg.ServerURL, "/")+"/api/v1/relay/control", cfg.Token, protocol.ModeStream, func(ctx context.Context) (PushResult, error) {
+		// Adaptive multipart: only files > 2 MiB with effective workers > 1 use multipart; smaller files & text use single-stream push.
+		effectiveWorkers := EffectiveMultipartWorkers(item.size, maxThreads, item.kind)
+		if effectiveWorkers > 1 && item.openRange != nil {
+			return s.pushMultipart(ctx, cfg, target, item, effectiveWorkers)
+		}
+		relayURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/push"
+		return s.doPush(ctx, cfg, target, relayURL, s.relayClient, item, false)
+	})
 }
 
 func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, workers int) (PushResult, error) {
@@ -837,6 +1262,9 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 
 	// Step 3: POST /api/v1/relay/multipart/{transfer_id}/complete
 	completeURL := fmt.Sprintf("%s/api/v1/relay/multipart/%s/complete", baseURL, escapedID)
+	if err := item.task.Wait(ctx); err != nil {
+		return PushResult{}, err
+	}
 	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, completeURL, nil)
 	if err != nil {
 		return PushResult{}, fmt.Errorf("build multipart complete request: %w", err)
@@ -879,6 +1307,13 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 }
 
 func (s *Sender) uploadMultipartChunk(ctx context.Context, token, chunkURL string, item uploadItem, offset, length int64) error {
+	return s.uploadMultipartChunkWithClient(ctx, s.relayClient, token, chunkURL, item, offset, length)
+}
+
+func (s *Sender) uploadMultipartChunkWithClient(ctx context.Context, client *http.Client, token, chunkURL string, item uploadItem, offset, length int64) error {
+	if err := item.task.Wait(ctx); err != nil {
+		return err
+	}
 	body, err := item.openRange(offset, length)
 	if err != nil {
 		return fmt.Errorf("open chunk range [%d:%d]: %w", offset, offset+length, err)
@@ -893,7 +1328,7 @@ func (s *Sender) uploadMultipartChunk(ctx context.Context, token, chunkURL strin
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/octet-stream")
 
-	resp, err := s.relayClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -902,6 +1337,7 @@ func (s *Sender) uploadMultipartChunk(ctx context.Context, token, chunkURL strin
 	if resp.StatusCode != http.StatusOK {
 		return parseAPIError(resp)
 	}
+	item.task.Add(length)
 	// Drain small JSON response body so HTTP/1.1 TCP connection is kept alive for reuse.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
@@ -930,7 +1366,7 @@ func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.
 	}
 	defer body.Close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, item.task.Reader(ctx, body))
 	if err != nil {
 		return PushResult{}, fmt.Errorf("build push request: %w", err)
 	}
@@ -985,6 +1421,9 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 	}
 
 	timeout := s.lanProbeTimeout
+	if target.LANOnly && timeout < time.Second {
+		timeout = time.Second // Allow for a cold Android TLS handshake.
+	}
 	if timeout <= 0 {
 		timeout = DefaultLANProbeTimeout
 	}
@@ -992,6 +1431,7 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 	defer cancel()
 
 	client := newPinnedLANClient(target.LANCertFP, timeout)
+	defer client.CloseIdleConnections()
 	winnerCh := make(chan string, 1)
 	var wg sync.WaitGroup
 
@@ -1063,15 +1503,35 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 
 func newPinnedLANClient(expectedFP string, timeout time.Duration) *http.Client {
 	want := strings.ToLower(strings.TrimSpace(expectedFP))
+	dialer := &net.Dialer{
+		Timeout:   2 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
 	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   2 * time.Second,
-			KeepAlive: 15 * time.Second,
-		}).DialContext,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+				_ = tc.SetWriteBuffer(LANTCPSocketBufferSize)
+				_ = tc.SetReadBuffer(LANTCPSocketBufferSize)
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(30 * time.Second)
+			}
+			return c, nil
+		},
 		TLSHandshakeTimeout:   2 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
-		WriteBufferSize:       StreamBufferSize,
-		ReadBufferSize:        StreamBufferSize,
+		IdleConnTimeout:       60 * time.Second,
+		WriteBufferSize:       LANStreamBufferSize,
+		ReadBufferSize:        LANStreamBufferSize,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   12,
+		MaxConnsPerHost:       16,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true, // Verified cryptographically via pinned leaf SHA-256 fingerprint below.
@@ -1088,8 +1548,9 @@ func newPinnedLANClient(expectedFP string, timeout time.Duration) *http.Client {
 		},
 	}
 	return &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 

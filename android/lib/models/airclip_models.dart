@@ -17,6 +17,8 @@ class AirClipConfig {
     this.receiverAutoSleepMinutes = 0,
     this.clipboardSyncEnabled = false,
     this.relayMaxThreads = 6,
+    this.allowLan = true,
+    this.allowVps = true,
   });
 
   final String deviceId;
@@ -34,30 +36,47 @@ class AirClipConfig {
   final int receiverAutoSleepMinutes;
   final bool clipboardSyncEnabled;
   final int relayMaxThreads;
+  final bool allowLan;
+  final bool allowVps;
 
   bool get isConfigured => token.trim().isNotEmpty;
 
-  bool get isPureLanMode => isConfigured && serverUrl.trim().isEmpty;
+  bool get hasServerUrl => serverUrl.trim().isNotEmpty;
+
+  bool get effectiveVpsEnabled => allowVps && hasServerUrl;
+
+  bool get isPureLanMode => isConfigured && (!hasServerUrl || !allowVps);
+
+  bool get isForceVpsMode => !allowLan && effectiveVpsEnabled;
+
+  String get routePolicyLabel {
+    if (!allowLan && effectiveVpsEnabled) return '强制公网 VPS';
+    if (allowLan && !effectiveVpsEnabled) return '强制局域网直连';
+    if (allowLan && effectiveVpsEnabled) return '优先局域网 · 候选 VPS';
+    return '强制局域网直连';
+  }
 
   Color get seedColor => Color(seedColorValue);
 
   factory AirClipConfig.empty() => const AirClipConfig(
-        deviceId: '',
-        deviceName: 'Android',
-        serverUrl: '',
-        token: '',
-        manualLanAddr: '',
-        defaultTargetId: '',
-        askWhenMultiple: true,
-        lanProbeTimeoutMs: 300,
-        excludeFromRecents: false,
-        themeMode: ThemeMode.system,
-        seedColorValue: 0xFF4F6BED,
-        autoSyncClipboardOnResume: true,
-        receiverAutoSleepMinutes: 0,
-        clipboardSyncEnabled: false,
-        relayMaxThreads: 6,
-      );
+    deviceId: '',
+    deviceName: 'Android',
+    serverUrl: '',
+    token: '',
+    manualLanAddr: '',
+    defaultTargetId: '',
+    askWhenMultiple: true,
+    lanProbeTimeoutMs: 300,
+    excludeFromRecents: false,
+    themeMode: ThemeMode.system,
+    seedColorValue: 0xFF4F6BED,
+    autoSyncClipboardOnResume: true,
+    receiverAutoSleepMinutes: 0,
+    clipboardSyncEnabled: false,
+    relayMaxThreads: 6,
+    allowLan: true,
+    allowVps: true,
+  );
 
   factory AirClipConfig.fromMap(Map<Object?, Object?> map) {
     final modeStr = (map['theme_mode'] as String?) ?? 'system';
@@ -66,8 +85,11 @@ class AirClipConfig {
       'dark' => ThemeMode.dark,
       _ => ThemeMode.system,
     };
-    final sleepRaw = ((map['receiver_auto_sleep_minutes'] as num?) ?? 0).toInt();
-    final sleepMins = (sleepRaw == 0 || sleepRaw == 15 || sleepRaw == 30) ? sleepRaw : 0;
+    final sleepRaw = ((map['receiver_auto_sleep_minutes'] as num?) ?? 0)
+        .toInt();
+    final sleepMins = (sleepRaw == 0 || sleepRaw == 15 || sleepRaw == 30)
+        ? sleepRaw
+        : 0;
     final threadsRaw = ((map['relay_max_threads'] as num?) ?? 6).toInt();
     final relayThreads = threadsRaw.clamp(1, 12);
     return AirClipConfig(
@@ -85,9 +107,10 @@ class AirClipConfig {
       autoSyncClipboardOnResume:
           (map['auto_sync_clipboard_on_resume'] as bool?) ?? true,
       receiverAutoSleepMinutes: sleepMins,
-      clipboardSyncEnabled:
-          (map['clipboard_sync_enabled'] as bool?) ?? false,
+      clipboardSyncEnabled: (map['clipboard_sync_enabled'] as bool?) ?? false,
       relayMaxThreads: relayThreads,
+      allowLan: (map['allow_lan'] as bool?) ?? true,
+      allowVps: (map['allow_vps'] as bool?) ?? true,
     );
   }
 
@@ -107,6 +130,8 @@ class AirClipConfig {
     int? receiverAutoSleepMinutes,
     bool? clipboardSyncEnabled,
     int? relayMaxThreads,
+    bool? allowLan,
+    bool? allowVps,
   }) {
     return AirClipConfig(
       deviceId: deviceId ?? this.deviceId,
@@ -124,17 +149,61 @@ class AirClipConfig {
           autoSyncClipboardOnResume ?? this.autoSyncClipboardOnResume,
       receiverAutoSleepMinutes:
           receiverAutoSleepMinutes ?? this.receiverAutoSleepMinutes,
-      clipboardSyncEnabled:
-          clipboardSyncEnabled ?? this.clipboardSyncEnabled,
+      clipboardSyncEnabled: clipboardSyncEnabled ?? this.clipboardSyncEnabled,
       relayMaxThreads: relayMaxThreads ?? this.relayMaxThreads,
+      allowLan: allowLan ?? this.allowLan,
+      allowVps: allowVps ?? this.allowVps,
     );
   }
 
   static String themeModeToWire(ThemeMode mode) => switch (mode) {
-        ThemeMode.light => 'light',
-        ThemeMode.dark => 'dark',
-        ThemeMode.system => 'system',
-      };
+    ThemeMode.light => 'light',
+    ThemeMode.dark => 'dark',
+    ThemeMode.system => 'system',
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AirClipConfig &&
+          deviceId == other.deviceId &&
+          deviceName == other.deviceName &&
+          serverUrl == other.serverUrl &&
+          token == other.token &&
+          manualLanAddr == other.manualLanAddr &&
+          defaultTargetId == other.defaultTargetId &&
+          askWhenMultiple == other.askWhenMultiple &&
+          lanProbeTimeoutMs == other.lanProbeTimeoutMs &&
+          excludeFromRecents == other.excludeFromRecents &&
+          themeMode == other.themeMode &&
+          seedColorValue == other.seedColorValue &&
+          autoSyncClipboardOnResume == other.autoSyncClipboardOnResume &&
+          receiverAutoSleepMinutes == other.receiverAutoSleepMinutes &&
+          clipboardSyncEnabled == other.clipboardSyncEnabled &&
+          relayMaxThreads == other.relayMaxThreads &&
+          allowLan == other.allowLan &&
+          allowVps == other.allowVps;
+
+  @override
+  int get hashCode => Object.hash(
+    deviceId,
+    deviceName,
+    serverUrl,
+    token,
+    manualLanAddr,
+    defaultTargetId,
+    askWhenMultiple,
+    lanProbeTimeoutMs,
+    excludeFromRecents,
+    themeMode,
+    seedColorValue,
+    autoSyncClipboardOnResume,
+    receiverAutoSleepMinutes,
+    clipboardSyncEnabled,
+    relayMaxThreads,
+    allowLan,
+    allowVps,
+  );
 }
 
 class DeviceInfo {
@@ -187,13 +256,13 @@ class DeviceInfo {
   }
 
   String get platformLabel => switch (platform.toLowerCase()) {
-        'windows' => 'Windows',
-        'macos' => 'macOS',
-        'linux' => 'Linux',
-        'android' => 'Android',
-        'ios' => 'iOS',
-        _ => platform,
-      };
+    'windows' => 'Windows',
+    'macos' => 'macOS',
+    'linux' => 'Linux',
+    'android' => 'Android',
+    'ios' => 'iOS',
+    _ => platform,
+  };
 }
 
 class TransferRecord {
@@ -236,12 +305,12 @@ class TransferRecord {
   bool get isP2P => route == 'p2p';
 
   String get routeDisplayLabel => switch (route) {
-        'lan' => '局域网直连',
-        'p2p' => 'P2P 国内直连',
-        'stream' => '公网流式',
-        'offline' => '离线暂存',
-        _ => '失败',
-      };
+    'lan' => '局域网直连',
+    'p2p' => 'P2P 国内直连',
+    'stream' => '公网流式',
+    'offline' => '离线暂存',
+    _ => '失败',
+  };
 
   DateTime get dateTime => DateTime.fromMillisecondsSinceEpoch(timestamp);
 
@@ -287,12 +356,12 @@ class ReceiverState {
   final String? lastError;
 
   factory ReceiverState.stopped() => const ReceiverState(
-        running: false,
-        wsConnected: false,
-        lanAddr: '',
-        lanPort: 0,
-        activeTransfers: 0,
-      );
+    running: false,
+    wsConnected: false,
+    lanAddr: '',
+    lanPort: 0,
+    activeTransfers: 0,
+  );
 
   factory ReceiverState.fromMap(Map<Object?, Object?> map) {
     final err = map['last_error'] as String?;
@@ -305,6 +374,27 @@ class ReceiverState {
       lastError: (err != null && err.isNotEmpty) ? err : null,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ReceiverState &&
+          running == other.running &&
+          wsConnected == other.wsConnected &&
+          lanAddr == other.lanAddr &&
+          lanPort == other.lanPort &&
+          activeTransfers == other.activeTransfers &&
+          lastError == other.lastError;
+
+  @override
+  int get hashCode => Object.hash(
+    running,
+    wsConnected,
+    lanAddr,
+    lanPort,
+    activeTransfers,
+    lastError,
+  );
 }
 
 class ClipboardActionResult {
@@ -353,6 +443,7 @@ class ServerBufferConfig {
     required this.ok,
     required this.maxOfflineMb,
     this.minOfflineMb = 50,
+    this.ttlSeconds = 86400,
     this.maxOfflineTotalMb = 200,
     this.error,
   });
@@ -360,6 +451,7 @@ class ServerBufferConfig {
   final bool ok;
   final int maxOfflineMb;
   final int minOfflineMb;
+  final int ttlSeconds;
   final int maxOfflineTotalMb;
   final String? error;
 
@@ -368,11 +460,55 @@ class ServerBufferConfig {
     return ServerBufferConfig(
       ok: (map['ok'] as bool?) ?? false,
       maxOfflineMb: ((map['max_offline_mb'] as num?) ?? 50).toInt(),
+      ttlSeconds: (map['offline_ttl_seconds'] as num?)?.toInt() ?? 86400,
       minOfflineMb: ((map['min_offline_mb'] as num?) ?? 50).toInt(),
       maxOfflineTotalMb: ((map['max_offline_total_mb'] as num?) ?? 200).toInt(),
       error: (err != null && err.isNotEmpty) ? err : null,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServerBufferConfig &&
+          ok == other.ok &&
+          ttlSeconds == other.ttlSeconds &&
+          maxOfflineMb == other.maxOfflineMb &&
+          minOfflineMb == other.minOfflineMb &&
+          maxOfflineTotalMb == other.maxOfflineTotalMb &&
+          error == other.error;
+
+  @override
+  int get hashCode => Object.hash(
+    ok,
+    ttlSeconds,
+    maxOfflineMb,
+    minOfflineMb,
+    maxOfflineTotalMb,
+    error,
+  );
+}
+
+class BootstrapState {
+  const BootstrapState({
+    required this.config,
+    required this.devices,
+    required this.history,
+    required this.hasNotificationPermission,
+    required this.receiverState,
+    this.activeTransferProgress,
+    this.pendingInstallPrompt,
+    this.pendingPairingUri,
+  });
+
+  final AirClipConfig config;
+  final List<DeviceInfo> devices;
+  final List<TransferRecord> history;
+  final bool hasNotificationPermission;
+  final ReceiverState receiverState;
+  final TransferProgress? activeTransferProgress;
+  final Map<Object?, Object?>? pendingInstallPrompt;
+  final String? pendingPairingUri;
 }
 
 class ProbeSummary {
@@ -421,6 +557,140 @@ class PairingApplyResult {
   final AirClipConfig? config;
   final List<DeviceInfo> devices;
   final String pairedTargetName;
+}
+
+class TransferProgress {
+  const TransferProgress({
+    required this.active,
+    required this.transferId,
+    required this.direction,
+    required this.filename,
+    required this.fileIndex,
+    required this.fileTotal,
+    required this.bytesDone,
+    required this.bytesTotal,
+    required this.speedBps,
+    required this.route,
+    required this.peerName,
+    this.completed = false,
+    this.error,
+  });
+
+  final bool active;
+  final String transferId;
+  final String direction; // "sending" | "receiving"
+  final String filename;
+  final int fileIndex; // 1-based
+  final int fileTotal;
+  final int bytesDone;
+  final int bytesTotal; // <= 0 if unknown
+  final int speedBps;
+  final String route; // "lan" | "p2p" | "stream" | "offline" | ""
+  final String peerName;
+  final bool completed;
+  final String? error;
+
+  bool get isSending => direction == 'sending';
+  bool get hasKnownTotal => bytesTotal > 0;
+  double? get fraction =>
+      hasKnownTotal ? (bytesDone / bytesTotal).clamp(0.0, 1.0) : null;
+
+  factory TransferProgress.fromMap(Map<Object?, Object?> map) {
+    final err = map['error'] as String?;
+    return TransferProgress(
+      active: (map['active'] as bool?) ?? false,
+      transferId: (map['transfer_id'] as String?) ?? '',
+      direction: (map['direction'] as String?) ?? 'sending',
+      filename: (map['filename'] as String?) ?? '',
+      fileIndex: ((map['file_index'] as num?) ?? 1).toInt(),
+      fileTotal: ((map['file_total'] as num?) ?? 1).toInt(),
+      bytesDone: ((map['bytes_done'] as num?) ?? 0).toInt(),
+      bytesTotal: ((map['bytes_total'] as num?) ?? -1).toInt(),
+      speedBps: ((map['speed_bps'] as num?) ?? 0).toInt(),
+      route: (map['route'] as String?) ?? '',
+      peerName: (map['peer_name'] as String?) ?? '',
+      completed: (map['completed'] as bool?) ?? false,
+      error: (err != null && err.isNotEmpty) ? err : null,
+    );
+  }
+}
+
+class MediaBucketInfo {
+  const MediaBucketInfo({
+    required this.id,
+    required this.name,
+    required this.count,
+    required this.coverId,
+    required this.coverKind,
+  });
+
+  final String id; // "__all__" or MediaStore bucket_id
+  final String name;
+  final int count;
+  final int coverId;
+  final String coverKind; // "image" | "video"
+
+  factory MediaBucketInfo.fromMap(Map<Object?, Object?> map) {
+    return MediaBucketInfo(
+      id: (map['id'] as String?) ?? '__all__',
+      name: (map['name'] as String?) ?? '全部',
+      count: ((map['count'] as num?) ?? 0).toInt(),
+      coverId: ((map['cover_id'] as num?) ?? 0).toInt(),
+      coverKind: (map['cover_kind'] as String?) ?? 'image',
+    );
+  }
+}
+
+class MediaItemInfo {
+  const MediaItemInfo({
+    required this.id,
+    required this.uri,
+    required this.kind,
+    required this.mimeType,
+    required this.displayName,
+    required this.size,
+    required this.durationMs,
+    required this.dateModified,
+    required this.bucketId,
+    required this.bucketName,
+  });
+
+  final int id;
+  final String uri;
+  final String kind; // "image" | "video"
+  final String mimeType;
+  final String displayName;
+  final int size;
+  final int durationMs;
+  final int dateModified;
+  final String bucketId;
+  final String bucketName;
+
+  bool get isVideo => kind == 'video';
+
+  factory MediaItemInfo.fromMap(Map<Object?, Object?> map) {
+    return MediaItemInfo(
+      id: ((map['id'] as num?) ?? 0).toInt(),
+      uri: (map['uri'] as String?) ?? '',
+      kind: (map['kind'] as String?) ?? 'image',
+      mimeType: (map['mime_type'] as String?) ?? '',
+      displayName: (map['display_name'] as String?) ?? '',
+      size: ((map['size'] as num?) ?? 0).toInt(),
+      durationMs: ((map['duration_ms'] as num?) ?? 0).toInt(),
+      dateModified: ((map['date_modified'] as num?) ?? 0).toInt(),
+      bucketId: (map['bucket_id'] as String?) ?? '',
+      bucketName: (map['bucket_name'] as String?) ?? '',
+    );
+  }
+}
+
+String formatSpeedBps(int bps) {
+  if (bps <= 0) return '';
+  if (bps < 1024) return '$bps B/s';
+  final kb = bps / 1024.0;
+  if (kb < 1024.0) return '${kb.toStringAsFixed(1)} KB/s';
+  final mb = kb / 1024.0;
+  return '${mb.toStringAsFixed(mb >= 100 ? 0 : 1)} MB/s';
 }
 
 String formatBytes(int bytes) {

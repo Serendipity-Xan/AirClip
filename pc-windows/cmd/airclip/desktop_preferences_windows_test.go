@@ -1,0 +1,212 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/qr"
+	"airclip/pc-windows/internal/sender"
+)
+
+func newDesktopTestHost(t *testing.T) (*config.Store, func(command) (any, error)) {
+	t.Helper()
+	root := t.TempDir()
+	store, err := config.NewStore(filepath.Join(root, "config.json"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pair := func() string { return qr.BuildPairURI(store.Network(), "192.168.0.10:18443", "fp") }
+	handler := desktopHandler(ctx, &desktop{}, store, root, filepath.Join(root, "staging", "run"), &journal{},
+		func() []protocol.DeviceInfo { return nil }, nil, nil, nil, pair, nil, func() bool { return true }, sender.New(store.Network), nil)
+	return store, handler
+}
+
+func TestDesktopPreferencesPersist(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	token := store.Get().Token
+	dir := filepath.Join(filepath.Dir(store.Path()), "staging-photos")
+	for _, q := range []command{
+		{Action: "settings", Value: "https://example.invalid/", Address: dir, Alias: "PC", Flag: true, Token: " "},
+		{Action: "keys", Value: "alt+ctrl+s", Alias: "f8", Address: "Alt+MouseRight", Flag: true},
+		{Action: "toggle", ID: "dragEnabled", Flag: false},
+		{Action: "toggle", ID: "atomic", Flag: false},
+		{Action: "toggle", ID: "bitmap", Flag: false},
+		{Action: "toggle", ID: "lanOnly", Flag: true},
+		{Action: "limits", Value: `{"lanPort":25565,"cacheDays":23,"cacheMB":100,"relayThreads":9}`},
+		{Action: "appearance", Value: "dark"},
+	} {
+		if _, err := handle(q); err != nil {
+			t.Fatalf("%s: %v", q.Action, err)
+		}
+	}
+	cfg, err := config.LoadFromPath(store.Path(), "")
+	if err != nil || cfg.Token != token || cfg.ReceiveDir != dir || !cfg.Disconnect || cfg.ServerURL != "https://example.invalid" || cfg.DeviceName != "PC" || cfg.Theme != "dark" {
+		t.Fatal("base settings did not round-trip", err)
+	}
+	if !cfg.SendLANOnly || cfg.HotkeyEnabled || cfg.FilesKey != "Ctrl+Alt+S" || cfg.ClipboardKey != "F8" || cfg.QuickSendHotkey != "Alt+MouseRight" || cfg.BatchMode != config.BatchModeImmediate || cfg.SingleImageMode != config.SingleImageFile {
+		t.Fatal("shortcuts or toggles changed unexpectedly")
+	}
+	if cfg.LANPort != 25565 || cfg.CacheRetentionDays != 23 || cfg.CacheMaxMB != 100 || cfg.RelayMaxThreads != 9 {
+		t.Fatal("limits did not round-trip")
+	}
+	v, err := handle(command{Action: "snapshot"})
+	b, _ := json.Marshal(v)
+	if err != nil || strings.Contains(string(b), token) || v.(objectMap)["online"] != false || v.(objectMap)["theme"] != "dark" {
+		t.Fatal("invalid snapshot or secret leaked", err)
+	}
+	uri, err := handle(command{Action: "pairURI"})
+	if err != nil || !strings.Contains(uri.(string), "token="+token) || strings.Contains(uri.(string), "example.invalid") {
+		t.Fatal("pairing URI ignored disconnected mode", err)
+	}
+	png, err := handle(command{Action: "pair"})
+	if err != nil || !strings.HasPrefix(png.(string), base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n"))) {
+		t.Fatal("invalid embedded QR image", err)
+	}
+}
+
+func TestDesktopIndependentPanels(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	initial := store.Get()
+	if _, err := handle(command{Action: "settings", State: "network", Value: "https://example.invalid", Address: "unavailable", Alias: "ignored", Flag: true}); err != nil {
+		t.Fatal(err)
+	}
+	if c := store.Get(); c.DeviceName != initial.DeviceName || c.ReceiveDir != initial.ReceiveDir {
+		t.Fatal("network settings modified local preferences")
+	}
+	if _, err := handle(command{Action: "settings", State: "local", Address: t.TempDir(), Value: "invalid", Token: "ignored"}); err != nil {
+		t.Fatal(err)
+	}
+	if c := store.Get(); c.ServerURL != "https://example.invalid" || c.Token != initial.Token || !c.Disconnect {
+		t.Fatal("local settings modified network preferences")
+	}
+}
+
+func TestDesktopRejectsInvalidPreferences(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	before := store.Get()
+	for _, q := range []command{
+		{Action: "keys", Value: "Ctrl+S", Alias: "CTRL+s"},
+		{Action: "keys", Address: "Ctrl+S", Flag: true},
+		{Action: "keys", Flag: true},
+		{Action: "limits", Value: `{"lanPort":0,"cacheDays":23,"cacheMB":100,"relayThreads":9}`},
+		{Action: "limits", Value: `{"lanPort":80,"cacheDays":-1,"cacheMB":100,"relayThreads":9}`},
+		{Action: "limits", Value: `{"lanPort":80,"cacheDays":1,"cacheMB":1,"relayThreads":9}`},
+		{Action: "limits", Value: `{"lanPort":80,"cacheDays":1,"cacheMB":100,"relayThreads":100}`},
+		{Action: "appearance", Value: "unknown"},
+		{Action: "hide", ID: before.DeviceID, Flag: true},
+		{Action: "settings", Address: filepath.Join(filepath.Dir(store.Path()), "STAGING", "files")},
+		{Action: "settings", Address: filepath.Dir(store.Path()), Value: "ftp://example.invalid"},
+	} {
+		if _, err := handle(q); err == nil || !reflect.DeepEqual(before, store.Get()) {
+			t.Fatalf("invalid %s accepted or partially applied", q.Action)
+		}
+	}
+}
+
+func TestDesktopHiddenOfflineAndRouteConflict(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	const id = "phone-1"
+	_, err := store.Update(func(c *config.Config) {
+		c.DefaultTargetID = id
+		c.Routes = map[string]config.Route{id: {Mask: 4, Source: id, Conflict: 3}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []bool{true, true, false} {
+		if _, err := handle(command{Action: "hide", ID: id, Flag: flag}); err != nil {
+			t.Fatal(err)
+		}
+		v, err := handle(command{Action: "snapshot"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := v.(objectMap)["devices"].([]objectMap)
+		if len(rows) != 1 || rows[0]["hidden"] != flag || rows[0]["source"] != id || rows[0]["conflict"] != 3 || rows[0]["mask"] != 4 || store.Get().DefaultTargetID != "" {
+			t.Fatal("offline route preference lost", rows)
+		}
+	}
+	if _, err = handle(command{Action: "device", ID: id, Mask: 2}); err == nil {
+		t.Fatal("new public-only route allowed without server")
+	}
+	if _, err = handle(command{Action: "device", ID: id, Mask: 3, Alias: " phone ", Flag: true, Address: "10.0.0.1:1234"}); err != nil {
+		t.Fatal(err)
+	}
+	c := store.Get()
+	r := c.Routes[id]
+	if r.Source != c.DeviceID || r.Conflict != 0 || r.Effective() != 3 || r.Address != "10.0.0.1:1234" || c.Aliases[id] != "phone" || !c.Pinned[id] {
+		t.Fatal("resolution was not persisted", r)
+	}
+}
+
+func TestDesktopRelaySettingsAndRevoke(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	var requests, revoked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/server/config":
+			fmt.Fprint(w, `{"max_offline_mb":100,"offline_ttl_seconds":86400}`)
+		case "PUT /api/v1/server/config":
+			var v protocol.ServerConfigUpdateRequest
+			if json.NewDecoder(r.Body).Decode(&v) != nil || v.MaxOfflineMB != 50 || v.OfflineTTLSeconds != 7200 {
+				t.Error("invalid server config payload")
+			}
+			fmt.Fprint(w, `{"max_offline_mb":50,"offline_ttl_seconds":7200}`)
+		case "GET /api/v1/relay/outgoing":
+			if revoked.Load() == 0 {
+				fmt.Fprint(w, `{"items":[{"transfer_id":"a1","filename":"a.txt","expires_at":1100}]}`)
+			} else {
+				fmt.Fprint(w, `{"items":[]}`)
+			}
+		case "DELETE /api/v1/relay/outgoing/a1":
+			revoked.Add(1)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if _, err := store.Update(func(c *config.Config) { c.ServerURL = srv.URL }); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []command{{Action: "vps", Value: "49", Address: "1"}, {Action: "vps", Value: "50", Address: "9999999999"}, {Action: "revoke"}} {
+		if _, err := handle(q); err == nil || requests.Load() != 0 {
+			t.Fatal("invalid server request sent")
+		}
+	}
+	for _, tc := range []struct {
+		q    command
+		want any
+	}{
+		{command{Action: "vps"}, objectMap{"mb": int64(100), "hours": float64(24)}},
+		{command{Action: "vps", Value: "50", Address: "2"}, objectMap{"mb": int64(50), "hours": float64(2)}},
+		{command{Action: "pending", Value: "a1"}, []objectMap{{"id": "a1", "name": "a.txt", "expires": int64(1100)}}},
+		{command{Action: "revoke", Value: "a1"}, []objectMap{}},
+	} {
+		if got, err := handle(tc.q); err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s got %v, %v", tc.q.Action, got, err)
+		}
+	}
+	if revoked.Load() != 1 || requests.Load() != 5 {
+		t.Fatal("expected exactly one revoke and one list refresh")
+	}
+	if _, err := store.Update(func(c *config.Config) { c.Disconnect = true }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle(command{Action: "pending"}); err == nil || requests.Load() != 5 {
+		t.Fatal("disconnected client sent a request")
+	}
+}

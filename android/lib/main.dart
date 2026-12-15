@@ -6,10 +6,13 @@ import 'package:flutter/services.dart';
 import 'models/airclip_models.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/history_page.dart';
+import 'pages/media_picker_page.dart';
 import 'pages/qr_scanner_page.dart';
 import 'pages/settings_page.dart';
 import 'services/native_bridge.dart';
 import 'theme/airclip_theme.dart';
+import 'widgets/fl_capsule_nav.dart';
+import 'widgets/route_panel.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -40,6 +43,47 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   bool _savingServerBuffer = false;
   bool _hasNotifPerm = true;
   int _tabIndex = 0;
+  String? _pendingInstallUri;
+  String? _pendingInstallFilename;
+  bool _installDialogOpen = false;
+  int _batches = 0;
+  Timer? _monitor, _hideNotice;
+  OverlayEntry? _notice;
+  bool _counting = false;
+  void _watch() {
+    _monitor?.cancel();
+    _monitor = Timer.periodic(const Duration(seconds: 1), (t) {
+      _countBatches();
+      if (t.tick % 6 == 0 && _config.isConfigured) RoutePanel.sync();
+    });
+    _countBatches();
+  }
+
+  Future<void> _countBatches() async {
+    if (_counting || !mounted) return;
+    _counting = true;
+    try {
+      final tasks =
+          await const MethodChannel(
+            'com.airclip/native',
+          ).invokeListMethod<Map>('transferTasks') ??
+          [];
+      final count = tasks
+          .where((r) => r['state'] != 'done')
+          .map((r) => r['batch'])
+          .toSet()
+          .length;
+      if (mounted && count != _batches) setState(() => _batches = count);
+    } on MissingPluginException {
+      // No native bridge during widget tests.
+    } on PlatformException {
+      // Retry on the next foreground tick.
+    } finally {
+      _counting = false;
+    }
+  }
+
+  DateTime? _lastBootstrapAt;
 
   StreamSubscription<Map<Object?, Object?>>? _eventSub;
 
@@ -48,11 +92,15 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _bootstrap();
+    _watch();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _monitor?.cancel();
+    _hideNotice?.cancel();
+    _notice?.remove();
     _eventSub?.cancel();
     super.dispose();
   }
@@ -60,17 +108,92 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _watch();
       unawaited(_onAppResumed());
+    } else {
+      _monitor?.cancel();
     }
   }
 
   Future<void> _onAppResumed() async {
-    await _reloadConfigAndReceiverState();
-    await _reloadHistoryAndDevices();
-    if (_config.isConfigured && !_config.isPureLanMode) {
+    final bootAt = _lastBootstrapAt;
+    if (bootAt != null &&
+        DateTime.now().difference(bootAt) < const Duration(milliseconds: 900)) {
+      return;
+    }
+    try {
+      final results = await Future.wait<Object?>([
+        NativeBridge.getConfig(),
+        NativeBridge.getReceiverState(),
+        NativeBridge.getHistory(),
+        NativeBridge.getCachedDevices(),
+        NativeBridge.getActiveTransferProgress(),
+      ]);
+      if (!mounted) return;
+      final cfg = results[0] as AirClipConfig;
+      final rxState = results[1] as ReceiverState;
+      final history = results[2] as List<TransferRecord>;
+      final devices = results[3] as List<DeviceInfo>;
+      final activeProgress = results[4] as TransferProgress?;
+
+      final changed =
+          cfg != _config ||
+          rxState != _receiverState ||
+          history.length != _history.length ||
+          (history.isNotEmpty &&
+              _history.isNotEmpty &&
+              history.first.id != _history.first.id) ||
+          devices.length != _devices.length ||
+          devices.asMap().entries.any(
+            (e) =>
+                e.value.deviceId != _devices[e.key].deviceId ||
+                e.value.name != _devices[e.key].name ||
+                e.value.online != _devices[e.key].online ||
+                e.value.lanReachable != _devices[e.key].lanReachable,
+          );
+
+      if (changed) {
+        setState(() {
+          _config = cfg;
+          _receiverState = rxState;
+          _history = history;
+          _devices = devices;
+        });
+      }
+      if (activeProgress != null) {
+        _applyTransferProgress(activeProgress);
+      }
+    } catch (_) {}
+
+    await _resumePendingApkInstallIfGranted();
+    if (_config.isConfigured && _config.effectiveVpsEnabled) {
       // Auto-drain any offline inbox items seamlessly when returning to app
       unawaited(_pullPendingQuietly());
     }
+  }
+
+  void _applyTransferProgress(TransferProgress progress) {
+    if (!progress.active || _batches == 0) _countBatches();
+  }
+
+  Future<void> _resumePendingApkInstallIfGranted() async {
+    final uri = _pendingInstallUri;
+    if (uri == null || uri.isEmpty) return;
+    final filename = _pendingInstallFilename ?? '';
+    try {
+      final granted = await NativeBridge.canRequestPackageInstalls();
+      if (!granted || !mounted) return;
+      _pendingInstallUri = null;
+      _pendingInstallFilename = null;
+      final res = await NativeBridge.openUri(
+        uri,
+        mimeType: 'application/vnd.android.package-archive',
+        filename: filename,
+      );
+      if ((res['ok'] as bool?) != true && mounted) {
+        _showSnack((res['error'] as String?) ?? '无法拉起系统安装器');
+      }
+    } catch (_) {}
   }
 
   Future<void> _pullPendingQuietly() async {
@@ -86,20 +209,23 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
 
   Future<void> _bootstrap() async {
     try {
-      final cfg = await NativeBridge.getConfig();
-      final cached = await NativeBridge.getCachedDevices();
-      final history = await NativeBridge.getHistory();
-      final hasNotif = await NativeBridge.hasNotificationPermission();
-      final rxState = await NativeBridge.getReceiverState();
+      _lastBootstrapAt = DateTime.now();
+      final boot = await NativeBridge.getBootstrapState();
+      if (!mounted || boot == null) return;
 
-      if (!mounted) return;
+      final cfg = boot.config;
       setState(() {
         _config = cfg;
-        _devices = cached;
-        _history = history;
-        _hasNotifPerm = hasNotif;
-        _receiverState = rxState;
+        _devices = boot.devices;
+        _history = boot.history;
+        _hasNotifPerm = boot.hasNotificationPermission;
+        _receiverState = boot.receiverState;
       });
+
+      if (cfg.isConfigured) RoutePanel.sync();
+      if (boot.activeTransferProgress != null) {
+        _applyTransferProgress(boot.activeTransferProgress!);
+      }
 
       _eventSub = NativeBridge.events.listen((event) {
         final type = event['type'] as String?;
@@ -108,25 +234,54 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         } else if (type == 'receiver_state_changed') {
           final rawState = event['state'];
           if (rawState is Map<Object?, Object?> && mounted) {
-            setState(() => _receiverState = ReceiverState.fromMap(rawState));
+            final nextState = ReceiverState.fromMap(rawState);
+            if (nextState != _receiverState) {
+              setState(() => _receiverState = nextState);
+            }
           }
         } else if (type == 'pairing_uri') {
           final uri = event['uri'] as String?;
           if (uri != null && uri.isNotEmpty) {
             _applyPairingUri(uri);
           }
+        } else if (type == 'open_apk_needs_permission') {
+          final uri = event['uri'] as String?;
+          final filename = (event['filename'] as String?) ?? '安装包.apk';
+          if (uri != null && uri.isNotEmpty) {
+            unawaited(_showInstallPermissionDialog(uri, filename));
+          }
+        } else if (type == 'transfer_progress') {
+          final raw = event['progress'];
+          if (raw is Map<Object?, Object?> && mounted) {
+            _applyTransferProgress(TransferProgress.fromMap(raw));
+          }
         }
       });
 
-      final pendingUri = await NativeBridge.consumePendingPairingUri();
+      final pendingInstall = boot.pendingInstallPrompt;
+      if (pendingInstall != null) {
+        final uri = pendingInstall['uri'] as String?;
+        final filename = (pendingInstall['filename'] as String?) ?? '安装包.apk';
+        if (uri != null && uri.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) unawaited(_showInstallPermissionDialog(uri, filename));
+          });
+        }
+      }
+
+      final pendingUri = boot.pendingPairingUri;
       if (pendingUri != null && pendingUri.isNotEmpty) {
         await _applyPairingUri(pendingUri);
       } else if (cfg.isConfigured) {
-        unawaited(_probeAndRefresh(silent: true));
-        if (!cfg.isPureLanMode) {
-          unawaited(_loadServerBufferConfig());
-          unawaited(_pullPendingQuietly());
-        }
+        // Defer background network probes until after first frame paints so startup stays silky smooth
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          unawaited(_probeAndRefresh(silent: true));
+          if (!cfg.isPureLanMode) {
+            unawaited(_loadServerBufferConfig());
+            unawaited(_pullPendingQuietly());
+          }
+        });
       }
     } catch (_) {
       // Safe fallback for widget tests or non-Android hosts
@@ -138,20 +293,24 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     try {
       final res = await NativeBridge.getServerConfig();
       if (!mounted) return;
-      if (res.ok) {
+      if (res.ok && res != _serverBufferConfig) {
         setState(() => _serverBufferConfig = res);
       }
     } catch (_) {}
   }
 
-  Future<void> _saveVpsBufferMb(int maxOfflineMb) async {
+  Future<void> _saveVpsBufferMb(int maxOfflineMb, int ttl) async {
     setState(() => _savingServerBuffer = true);
     try {
-      final res = await NativeBridge.updateServerConfig(maxOfflineMb);
+      final res = await NativeBridge.updateServerConfig(maxOfflineMb, ttl);
       if (!mounted) return;
       if (res.ok) {
         setState(() => _serverBufferConfig = res);
-        _showSnack('已将 VPS 离线缓冲上限更新为 ${res.maxOfflineMb} MB');
+        _showSnack(
+          ttl != 0 && res.ttlSeconds != ttl
+              ? '服务器尚未应用新期限，请检查版本'
+              : '已更新暂存上限和保留时间',
+        );
       } else {
         _showSnack(res.error ?? '更新 VPS 缓冲失败');
       }
@@ -160,18 +319,6 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _savingServerBuffer = false);
     }
-  }
-
-  Future<void> _reloadConfigAndReceiverState() async {
-    try {
-      final cfg = await NativeBridge.getConfig();
-      final state = await NativeBridge.getReceiverState();
-      if (!mounted) return;
-      setState(() {
-        _config = cfg;
-        _receiverState = state;
-      });
-    } catch (_) {}
   }
 
   Future<void> _handlePullClipboardFromPc() async {
@@ -192,13 +339,11 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         _showSnackWithAction(
           res.message.isNotEmpty ? res.message : '已保存电脑截图到相册',
           actionLabel: '查看',
-          onAction: () => _openHistoryUri(res.savedUri!, 'image'),
+          onAction: () => _openHistoryUri(res.savedUri!, 'image', ''),
         );
       } else {
         _showSnack(
-          res.message.isNotEmpty
-              ? res.message
-              : (res.error ?? '获取电脑剪贴板失败'),
+          res.message.isNotEmpty ? res.message : (res.error ?? '获取电脑剪贴板失败'),
         );
       }
     } catch (e) {
@@ -230,9 +375,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       if (!mounted) return;
       await _reloadHistoryAndDevices();
       _showSnack(
-        res.message.isNotEmpty
-            ? res.message
-            : (res.error ?? '发送手机剪贴板失败'),
+        res.message.isNotEmpty ? res.message : (res.error ?? '发送手机剪贴板失败'),
       );
     } catch (e) {
       _showSnack('发送手机剪贴板失败：$e');
@@ -319,26 +462,117 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     _showSnack('已复制到剪贴板');
   }
 
-  Future<void> _openHistoryUri(String uri, String kind) async {
+  Future<void> _openHistoryUri(String uri, String kind, String filename) async {
     final mimeHint = switch (kind) {
       'image' => 'image/*',
       'video' => 'video/*',
       _ => null,
     };
-    final res = await NativeBridge.openUri(uri, mimeType: mimeHint);
-    if ((res['ok'] as bool?) != true) {
-      _showSnack((res['error'] as String?) ?? '无法打开该文件');
+    final res = await NativeBridge.openUri(
+      uri,
+      mimeType: mimeHint,
+      filename: filename,
+    );
+    if ((res['ok'] as bool?) == true) return;
+    if (res['needs_install_permission'] == true) {
+      final name = (res['filename'] as String?)?.trim().isNotEmpty == true
+          ? (res['filename'] as String).trim()
+          : (filename.isNotEmpty ? filename : '安装包.apk');
+      await _showInstallPermissionDialog(uri, name);
+      return;
+    }
+    _showSnack((res['error'] as String?) ?? '无法打开该文件');
+  }
+
+  Future<void> _showInstallPermissionDialog(String uri, String filename) async {
+    final ctx = _navKey.currentContext;
+    if (ctx == null || !ctx.mounted || _installDialogOpen) return;
+    _installDialogOpen = true;
+    try {
+      final goSettings = await showDialog<bool>(
+        context: ctx,
+        builder: (dCtx) {
+          final scheme = Theme.of(dCtx).colorScheme;
+          return AlertDialog(
+            icon: Icon(
+              Icons.install_mobile_rounded,
+              color: scheme.primary,
+              size: 30,
+            ),
+            title: const Text('需要开启安装权限'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '安装「$filename」需要允许 AirClip 安装未知来源应用。',
+                  style: const TextStyle(height: 1.45),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest.withValues(
+                      alpha: 0.6,
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '操作指引：\n'
+                    '1. 点击下方「去开启权限」跳转系统设置\n'
+                    '2. 打开「允许来自此来源的应用」开关\n'
+                    '3. 返回 AirClip，将自动继续安装',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.55,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dCtx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(dCtx, true),
+                icon: const Icon(Icons.settings_rounded, size: 18),
+                label: const Text('去开启权限'),
+              ),
+            ],
+          );
+        },
+      );
+      if (goSettings == true) {
+        _pendingInstallUri = uri;
+        _pendingInstallFilename = filename;
+        final opened = await NativeBridge.openInstallPermissionSettings();
+        if (!opened && mounted) {
+          _showSnack('无法自动打开设置，请前往系统设置 → 应用管理 → AirClip 开启「安装未知应用」');
+        }
+      }
+    } finally {
+      _installDialogOpen = false;
     }
   }
 
   Future<void> _reloadHistoryAndDevices() async {
     try {
-      final history = await NativeBridge.getHistory();
-      final devices = await NativeBridge.getCachedDevices();
+      final results = await Future.wait<Object?>([
+        NativeBridge.getHistory(),
+        NativeBridge.getCachedDevices(),
+        NativeBridge.getConfig(),
+      ]);
       if (!mounted) return;
+      final history = results[0] as List<TransferRecord>;
+      final devices = results[1] as List<DeviceInfo>;
       setState(() {
         _history = history;
-        if (devices.isNotEmpty) _devices = devices;
+        _config = results[2] as AirClipConfig;
+        _devices = devices;
       });
     } catch (_) {}
   }
@@ -387,7 +621,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
     setState(() {
       if (res.config != null) _config = res.config!;
-      if (res.devices.isNotEmpty) _devices = res.devices;
+      _devices = res.devices;
     });
     final label = res.pairedTargetName.isNotEmpty
         ? '已配对 ${res.pairedTargetName}，正在探测连接...'
@@ -461,13 +695,49 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       setState(() => _tabIndex = 2);
       return;
     }
-    final res = await NativeBridge.pickMediaAndSend(
-      targetDeviceId: _effectiveTargetId(),
+    final nav = _navKey.currentState;
+    if (nav == null) return;
+
+    final targetId = _effectiveTargetId();
+    final selectedUris = await nav.push<List<String>>(
+      MaterialPageRoute(
+        builder: (_) => MediaPickerPage(
+          targetName: _effectiveTargetName(),
+          onFallbackSystemPicker: () {
+            unawaited(_fallbackSystemMediaPicker(targetId));
+          },
+        ),
+      ),
+    );
+    if (!mounted || selectedUris == null || selectedUris.isEmpty) return;
+
+    final res = await NativeBridge.sendMediaUris(
+      selectedUris,
+      targetDeviceId: targetId,
     );
     if ((res['ok'] as bool?) == true) {
+      final count = (res['count'] as num?)?.toInt() ?? selectedUris.length;
+      _showSnack('已提交 $count 个媒体文件发送');
+    } else {
+      _showSnack((res['error'] as String?) ?? '提交媒体发送失败');
+    }
+  }
+
+  Future<void> _fallbackSystemMediaPicker(String? targetId) async {
+    final res = await NativeBridge.pickMediaAndSend(targetDeviceId: targetId);
+    if ((res['ok'] as bool?) == true && mounted) {
       final count = (res['count'] as num?)?.toInt() ?? 1;
       _showSnack('已提交 $count 个媒体文件发送');
     }
+  }
+
+  String? _effectiveTargetName() {
+    final id = _effectiveTargetId();
+    if (id == null) return null;
+    for (final d in _devices) {
+      if (d.deviceId == id) return d.name;
+    }
+    return null;
   }
 
   Future<void> _handlePickFiles() async {
@@ -486,8 +756,18 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   }
 
   String? _effectiveTargetId() {
-    if (_config.defaultTargetId.isNotEmpty) return _config.defaultTargetId;
-    if (_devices.isNotEmpty) return _devices.first.deviceId;
+    if (_config.defaultTargetId.isNotEmpty &&
+        _config.defaultTargetId != _config.deviceId) {
+      return _config.defaultTargetId;
+    }
+    final peers = _devices.where((d) => d.deviceId != _config.deviceId);
+    for (final d in peers) {
+      if (d.lanReachable) return d.deviceId;
+    }
+    for (final d in peers) {
+      if (d.online) return d.deviceId;
+    }
+    if (peers.length == 1) return peers.single.deviceId;
     return null;
   }
 
@@ -501,9 +781,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   }
 
   Future<void> _toggleAskWhenMultiple(bool value) async {
-    final updated = await NativeBridge.saveConfig({
-      'ask_when_multiple': value,
-    });
+    final updated = await NativeBridge.saveConfig({'ask_when_multiple': value});
     if (!mounted) return;
     setState(() => _config = updated);
   }
@@ -585,15 +863,80 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     _showSnack('传输记录已清空');
   }
 
-  void _showSnack(String message) {
-    final messenger = _messengerKey.currentState;
-    if (messenger == null) return;
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        duration: const Duration(milliseconds: 2400),
-      ),
+  void _showSnack(String message) => _notify(message);
+  void _notify(String message, {String? label, VoidCallback? action}) {
+    final overlay = _navKey.currentState?.overlay;
+    if (!mounted || overlay == null) return;
+    _hideNotice?.cancel();
+    _notice?.remove();
+    void close() {
+      _notice?.remove();
+      _notice = null;
+    }
+
+    _notice = OverlayEntry(
+      builder: (context) {
+        final s = Theme.of(context).colorScheme;
+        return Positioned(
+          top: 0,
+          left: 12,
+          right: 12,
+          child: SafeArea(
+            bottom: false,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: IgnorePointer(
+                  ignoring: action == null,
+                  child: Material(
+                    color: s.primaryContainer,
+                    elevation: 3,
+                    shadowColor: s.shadow.withValues(alpha: .22),
+                    borderRadius: BorderRadius.circular(22),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                message,
+                                style: TextStyle(
+                                  color: s.onPrimaryContainer,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (action != null)
+                            TextButton(
+                              onPressed: () {
+                                close();
+                                action();
+                              },
+                              child: Text(label!),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    overlay.insert(_notice!);
+    _hideNotice = Timer(
+      Duration(milliseconds: action == null ? 1500 : 5000),
+      close,
     );
   }
 
@@ -602,16 +945,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     required String actionLabel,
     required VoidCallback onAction,
   }) {
-    final messenger = _messengerKey.currentState;
-    if (messenger == null) return;
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        duration: const Duration(milliseconds: 3500),
-        action: SnackBarAction(label: actionLabel, onPressed: onAction),
-      ),
-    );
+    _notify(message, label: actionLabel, action: onAction);
   }
 
   @override
@@ -632,88 +966,119 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
           return AnnotatedRegion<SystemUiOverlayStyle>(
             value: SystemUiOverlayStyle(
               statusBarColor: Colors.transparent,
-              statusBarIconBrightness:
-                  isDark ? Brightness.light : Brightness.dark,
+              statusBarIconBrightness: isDark
+                  ? Brightness.light
+                  : Brightness.dark,
               systemNavigationBarColor: scheme.surfaceContainerLow,
-              systemNavigationBarIconBrightness:
-                  isDark ? Brightness.light : Brightness.dark,
+              systemNavigationBarIconBrightness: isDark
+                  ? Brightness.light
+                  : Brightness.dark,
             ),
             child: Scaffold(
-              body: SafeArea(
-                bottom: false,
-                child: IndexedStack(
-                  index: _tabIndex,
-                  children: [
-                    DashboardPage(
-                      config: _config,
-                      devices: _devices,
-                      lastProbe: _lastProbe,
-                      probing: _probing,
-                      receiverState: _receiverState,
-                      pullingClipboard: _pullingClipboard,
-                      pushingClipboard: _pushingClipboard,
-                      onProbe: () => _probeAndRefresh(silent: false),
-                      onPullClipboardFromPc: _handlePullClipboardFromPc,
-                      onPushClipboardToPc: _handlePushClipboardToPc,
-                      onPinShortcutMenu: _showPinShortcutSheet,
-                      onSelectDefaultTarget: _selectDefaultTarget,
-                      onPickMedia: _handlePickMedia,
-                      onPickFiles: _handlePickFiles,
-                      onOpenPairing: _openQrScanner,
+              extendBody: true,
+              body: Stack(
+                children: [
+                  SafeArea(
+                    bottom: false,
+                    child: IndexedStack(
+                      index: _tabIndex,
+                      children: [
+                        RepaintBoundary(
+                          child: DashboardPage(
+                            config: _config,
+                            devices: _devices
+                                .where(
+                                  (d) =>
+                                      d.deviceId.isNotEmpty &&
+                                      d.deviceId != _config.deviceId,
+                                )
+                                .toList(),
+                            lastProbe: _lastProbe,
+                            probing: _probing,
+                            receiverState: _receiverState,
+                            pullingClipboard: _pullingClipboard,
+                            pushingClipboard: _pushingClipboard,
+                            onProbe: () => _probeAndRefresh(silent: false),
+                            onPullClipboardFromPc: _handlePullClipboardFromPc,
+                            onPushClipboardToPc: _handlePushClipboardToPc,
+                            onPinShortcutMenu: _showPinShortcutSheet,
+                            onSelectDefaultTarget: _selectDefaultTarget,
+                            onPickMedia: _handlePickMedia,
+                            onPickFiles: _handlePickFiles,
+                            onOpenPairing: _openQrScanner,
+                          ),
+                        ),
+                        RepaintBoundary(
+                          child: HistoryPage(
+                            visible: _tabIndex == 1,
+                            activeBatches: _batches,
+                            records: _history,
+                            onRefresh: _reloadHistoryAndDevices,
+                            onClear: _clearHistory,
+                            onCopyText: _copyHistoryText,
+                            onOpenUri: _openHistoryUri,
+                          ),
+                        ),
+                        RepaintBoundary(
+                          child: SettingsPage(
+                            config: _config,
+                            hasNotificationPermission: _hasNotifPerm,
+                            serverBufferConfig: _serverBufferConfig,
+                            savingServerBuffer: _savingServerBuffer,
+                            onSaveServerSettings: _saveServerSettings,
+                            onSaveVpsBufferMb: _saveVpsBufferMb,
+                            onScanQr: _openQrScanner,
+                            onPastePairingUri: _openPastePairingDialog,
+                            onPinShortcut: _handlePinShortcut,
+                            onChangeThemeMode: _changeThemeMode,
+                            onChangeSeedColor: _changeSeedColor,
+                            onToggleAskWhenMultiple: _toggleAskWhenMultiple,
+                            onToggleExcludeFromRecents:
+                                _toggleExcludeFromRecents,
+                            onChangeLanTimeout: _changeLanTimeout,
+                            onChangeRelayMaxThreads: _changeRelayMaxThreads,
+                            onRequestNotificationPermission:
+                                _requestNotificationPermission,
+                          ),
+                        ),
+                      ],
                     ),
-                    HistoryPage(
-                      records: _history,
-                      onRefresh: _reloadHistoryAndDevices,
-                      onClear: _clearHistory,
-                      onCopyText: _copyHistoryText,
-                      onOpenUri: _openHistoryUri,
-                    ),
-                    SettingsPage(
-                      config: _config,
-                      hasNotificationPermission: _hasNotifPerm,
-                      serverBufferConfig: _serverBufferConfig,
-                      savingServerBuffer: _savingServerBuffer,
-                      onSaveServerSettings: _saveServerSettings,
-                      onSaveVpsBufferMb: _saveVpsBufferMb,
-                      onScanQr: _openQrScanner,
-                      onPastePairingUri: _openPastePairingDialog,
-                      onPinShortcut: _handlePinShortcut,
-                      onChangeThemeMode: _changeThemeMode,
-                      onChangeSeedColor: _changeSeedColor,
-                      onToggleAskWhenMultiple: _toggleAskWhenMultiple,
-                      onToggleExcludeFromRecents: _toggleExcludeFromRecents,
-                      onChangeLanTimeout: _changeLanTimeout,
-                      onChangeRelayMaxThreads: _changeRelayMaxThreads,
-                      onRequestNotificationPermission:
-                          _requestNotificationPermission,
-                    ),
-                  ],
-                ),
-              ),
-              bottomNavigationBar: NavigationBar(
-                selectedIndex: _tabIndex,
-                onDestinationSelected: (idx) {
-                  setState(() => _tabIndex = idx);
-                  if (idx == 1) _reloadHistoryAndDevices();
-                  if (idx == 2 && !_config.isPureLanMode) {
-                    _loadServerBufferConfig();
-                  }
-                },
-                destinations: const [
-                  NavigationDestination(
-                    icon: Icon(Icons.home_outlined),
-                    selectedIcon: Icon(Icons.home_rounded),
-                    label: '首页',
                   ),
-                  NavigationDestination(
-                    icon: Icon(Icons.history_outlined),
-                    selectedIcon: Icon(Icons.history_rounded),
-                    label: '记录',
-                  ),
-                  NavigationDestination(
-                    icon: Icon(Icons.tune_outlined),
-                    selectedIcon: Icon(Icons.tune_rounded),
-                    label: '设置',
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        FlCapsuleNavBar(
+                          selectedIndex: _tabIndex,
+                          onSelected: (idx) {
+                            setState(() => _tabIndex = idx);
+                            if (idx == 1) _reloadHistoryAndDevices();
+                            if (idx == 2 && _config.effectiveVpsEnabled) {
+                              _loadServerBufferConfig();
+                            }
+                          },
+                          items: [
+                            const FlCapsuleNavItem(
+                              label: '首页',
+                              icon: Icons.home_outlined,
+                              selectedIcon: Icons.home_rounded,
+                            ),
+                            FlCapsuleNavItem(
+                              label: '传输',
+                              badgeCount: _batches,
+                              icon: Icons.history_outlined,
+                              selectedIcon: Icons.history_rounded,
+                            ),
+                            const FlCapsuleNavItem(
+                              label: '设置',
+                              icon: Icons.tune_outlined,
+                              selectedIcon: Icons.tune_rounded,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),

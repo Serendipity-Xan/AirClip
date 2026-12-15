@@ -161,8 +161,8 @@ func TestHealthAndAuthRejection(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode health: %v", err)
 	}
-	if protocol.Version != "1.3.0" {
-		t.Fatalf("protocol.Version = %q, want 1.3.0", protocol.Version)
+	if protocol.Version != "1.4.0" {
+		t.Fatalf("protocol.Version = %q, want 1.4.0", protocol.Version)
 	}
 	if !health.OK || health.Version != protocol.Version {
 		t.Fatalf("unexpected health response: %+v", health)
@@ -2048,4 +2048,138 @@ func TestClipboardPullLiveTextAndImage(t *testing.T) {
 
 	runPullRound("text", "text/plain; charset=utf-8", "clipboard.txt", []byte("hello from Windows 剪贴板"))
 	runPullRound("image", "image/png", "screenshot.png", []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4})
+}
+
+func TestOfflinePullLeaseAndUploadIdempotency(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	// Register offline target phone.
+	regBody := `{"device_id":"and-lease-1","name":"Phone","platform":"android","lan_addrs":[],"lan_cert_fp":""}`
+	regReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/devices/register", strings.NewReader(regBody))
+	regReq.Header.Set("Authorization", "Bearer "+testToken)
+	regResp, err := env.client.Do(regReq)
+	if err != nil {
+		t.Fatalf("register device: %v", err)
+	}
+	_ = regResp.Body.Close()
+	if regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register status = %d, want 200", regResp.StatusCode)
+	}
+
+	// 1. Push same (to_device_id, batch_id, batch_index) twice while offline -> idempotent dedup.
+	payload := bytes.Repeat([]byte("A"), 512*1024)
+	pushOnce := func() protocol.RelayPushResponse {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/relay/push", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set(protocol.HeaderFromID, "win-1")
+		req.Header.Set(protocol.HeaderFromName, "PC")
+		req.Header.Set(protocol.HeaderToID, "and-lease-1")
+		req.Header.Set(protocol.HeaderBatchID, "b_idem_001")
+		req.Header.Set(protocol.HeaderBatchIndex, "0")
+		req.Header.Set(protocol.HeaderBatchTotal, "1")
+		req.Header.Set(protocol.HeaderKind, protocol.KindFile)
+		req.Header.Set(protocol.HeaderFilename, "AirClip.apk")
+		resp, err := env.client.Do(req)
+		if err != nil {
+			t.Fatalf("offline push: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("offline push status = %d, want 202: %s", resp.StatusCode, string(raw))
+		}
+		var out protocol.RelayPushResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode push response: %v", err)
+		}
+		return out
+	}
+
+	first := pushOnce()
+	second := pushOnce()
+	if first.TransferID == "" || first.TransferID != second.TransferID {
+		t.Fatalf("expected idempotent transfer_id, got first=%q second=%q", first.TransferID, second.TransferID)
+	}
+	if cnt, _ := env.srv.OfflineStore().Stats(); cnt != 1 {
+		t.Fatalf("offline store item count = %d, want 1", cnt)
+	}
+
+	// 2. Claim pull lease directly via OfflineStore.ClaimOpen to hold an active in-flight download deterministically.
+	_, f, release, err := env.srv.OfflineStore().ClaimOpen(first.TransferID)
+	if err != nil {
+		t.Fatalf("ClaimOpen first: %v", err)
+	}
+	_ = f.Close()
+
+	// Concurrent GET /api/v1/relay/pull/{transfer_id} must return 409 TRANSFER_IN_PROGRESS.
+	dupPullReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/relay/pull/"+first.TransferID, nil)
+	dupPullReq.Header.Set("Authorization", "Bearer "+testToken)
+	dupPullResp, err := env.client.Do(dupPullReq)
+	if err != nil {
+		t.Fatalf("duplicate pull request: %v", err)
+	}
+	var errOut protocol.ErrorResponse
+	_ = json.NewDecoder(dupPullResp.Body).Decode(&errOut)
+	_ = dupPullResp.Body.Close()
+	if dupPullResp.StatusCode != http.StatusConflict || errOut.Code != protocol.ErrCodeTransferInProgress {
+		t.Fatalf("concurrent pull got status=%d code=%q, want 409 %q", dupPullResp.StatusCode, errOut.Code, protocol.ErrCodeTransferInProgress)
+	}
+
+	// GET /api/v1/relay/pending must hide the currently in-flight item.
+	pendReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/relay/pending?device_id=and-lease-1", nil)
+	pendReq.Header.Set("Authorization", "Bearer "+testToken)
+	pendResp, err := env.client.Do(pendReq)
+	if err != nil {
+		t.Fatalf("pending while in-flight: %v", err)
+	}
+	var pendOut protocol.RelayPendingResponse
+	_ = json.NewDecoder(pendResp.Body).Decode(&pendOut)
+	_ = pendResp.Body.Close()
+	if len(pendOut.Items) != 0 {
+		t.Fatalf("pending while in-flight returned %d items, want 0", len(pendOut.Items))
+	}
+
+	// 3. Releasing lease without ACK makes item visible and pullable again.
+	release()
+
+	pendReq2, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/relay/pending?device_id=and-lease-1", nil)
+	pendReq2.Header.Set("Authorization", "Bearer "+testToken)
+	pendResp2, err := env.client.Do(pendReq2)
+	if err != nil {
+		t.Fatalf("pending after release: %v", err)
+	}
+	var pendOut2 protocol.RelayPendingResponse
+	_ = json.NewDecoder(pendResp2.Body).Decode(&pendOut2)
+	_ = pendResp2.Body.Close()
+	if len(pendOut2.Items) != 1 || pendOut2.Items[0].TransferID != first.TransferID {
+		t.Fatalf("pending after release = %+v, want [%s]", pendOut2.Items, first.TransferID)
+	}
+
+	pullReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/relay/pull/"+first.TransferID, nil)
+	pullReq.Header.Set("Authorization", "Bearer "+testToken)
+	pullResp, err := env.client.Do(pullReq)
+	if err != nil {
+		t.Fatalf("pull after release: %v", err)
+	}
+	gotBody, _ := io.ReadAll(pullResp.Body)
+	_ = pullResp.Body.Close()
+	if pullResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("pull after release failed: status=%d len=%d", pullResp.StatusCode, len(gotBody))
+	}
+
+	// 4. ACK removes item cleanly.
+	ackReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/relay/ack/"+first.TransferID, nil)
+	ackReq.Header.Set("Authorization", "Bearer "+testToken)
+	ackResp, err := env.client.Do(ackReq)
+	if err != nil {
+		t.Fatalf("ack offline item: %v", err)
+	}
+	_ = ackResp.Body.Close()
+	if ackResp.StatusCode != http.StatusOK {
+		t.Fatalf("ack status = %d, want 200", ackResp.StatusCode)
+	}
+	if cnt, _ := env.srv.OfflineStore().Stats(); cnt != 0 {
+		t.Fatalf("offline store item count after ack = %d, want 0", cnt)
+	}
 }

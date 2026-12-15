@@ -123,9 +123,15 @@ func (a *Aggregator) cleanupLoop() {
 			return
 		case <-a.cleanupCh:
 			cfg := a.getConfig()
+			if cfg.ReceiveDir != "" {
+				continue
+			}
 			_, _ = a.cache.Cleanup(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 		case <-ticker.C:
 			cfg := a.getConfig()
+			if cfg.ReceiveDir != "" {
+				continue
+			}
 			_, _ = a.cache.Cleanup(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 		}
 	}
@@ -196,6 +202,9 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 		item.bytes = n
 	}
 
+	if err := a.publish(&item); err != nil {
+		return item.bytes, err
+	}
 	return a.enqueueItem(meta, item), nil
 }
 
@@ -217,6 +226,9 @@ func (a *Aggregator) IngestCachedFile(meta protocol.TransferMeta, absPath string
 		meta:  meta,
 		path:  absPath,
 		bytes: size,
+	}
+	if err := a.publish(&item); err != nil {
+		return err
 	}
 	a.enqueueItem(meta, item)
 	return nil

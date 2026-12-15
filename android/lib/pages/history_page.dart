@@ -3,39 +3,57 @@ import 'package:flutter/material.dart';
 import '../models/airclip_models.dart';
 import '../theme/airclip_theme.dart';
 import '../widgets/fl_card.dart';
+import '../widgets/transfer_tasks.dart';
 
-enum _HistoryFilter { all, sent, received }
+enum _HistoryFilter { live, sent, received }
 
 class HistoryPage extends StatefulWidget {
   const HistoryPage({
     super.key,
     required this.records,
+    this.visible = true,
+    this.activeBatches = 0,
     required this.onRefresh,
     required this.onClear,
     required this.onCopyText,
     required this.onOpenUri,
   });
 
+  final bool visible;
+  final int activeBatches;
   final List<TransferRecord> records;
   final Future<void> Function() onRefresh;
   final VoidCallback onClear;
   final ValueChanged<String> onCopyText;
-  final void Function(String uri, String kind) onOpenUri;
+  final void Function(String uri, String kind, String filename) onOpenUri;
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
 }
 
 class _HistoryPageState extends State<HistoryPage> {
-  _HistoryFilter _filter = _HistoryFilter.all;
+  _HistoryFilter _last = _HistoryFilter.sent;
+  late _HistoryFilter _filter;
+  @override
+  void initState() {
+    super.initState();
+    _filter = widget.activeBatches > 0 ? _HistoryFilter.live : _last;
+  }
+
+  @override
+  void didUpdateWidget(HistoryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.visible && !oldWidget.visible) {
+      _filter = widget.activeBatches > 0 ? _HistoryFilter.live : _last;
+    }
+  }
 
   List<TransferRecord> get _filteredRecords => switch (_filter) {
-        _HistoryFilter.all => widget.records,
-        _HistoryFilter.sent =>
-          widget.records.where((r) => !r.isReceived).toList(),
-        _HistoryFilter.received =>
-          widget.records.where((r) => r.isReceived).toList(),
-      };
+    _HistoryFilter.live => const [],
+    _HistoryFilter.sent => widget.records.where((r) => !r.isReceived).toList(),
+    _HistoryFilter.received =>
+      widget.records.where((r) => r.isReceived).toList(),
+  };
 
   String _dateGroupLabel(DateTime dt) {
     final now = DateTime.now();
@@ -87,25 +105,25 @@ class _HistoryPageState extends State<HistoryPage> {
                     showSelectedIcon: false,
                     segments: const [
                       ButtonSegment<_HistoryFilter>(
-                        value: _HistoryFilter.all,
-                        label: Text('全部'),
-                        icon: Icon(Icons.all_inbox_rounded, size: 16),
+                        value: _HistoryFilter.live,
+                        label: FittedBox(child: Text('正在传输')),
                       ),
                       ButtonSegment<_HistoryFilter>(
                         value: _HistoryFilter.sent,
                         label: Text('已发送'),
-                        icon: Icon(Icons.north_east_rounded, size: 16),
                       ),
                       ButtonSegment<_HistoryFilter>(
                         value: _HistoryFilter.received,
                         label: Text('已接收'),
-                        icon: Icon(Icons.south_west_rounded, size: 16),
                       ),
                     ],
                     selected: {_filter},
                     onSelectionChanged: (set) {
                       if (set.isNotEmpty) {
-                        setState(() => _filter = set.first);
+                        setState(() {
+                          _filter = set.first;
+                          if (_filter != _HistoryFilter.live) _last = _filter;
+                        });
                       }
                     },
                   ),
@@ -120,9 +138,15 @@ class _HistoryPageState extends State<HistoryPage> {
           Expanded(
             child: RefreshIndicator(
               onRefresh: widget.onRefresh,
-              child: filtered.isEmpty
+              child: _filter == _HistoryFilter.live
                   ? ListView(
-                      padding: const EdgeInsets.all(24),
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 116),
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: [if (widget.visible) const TransferTasks()],
+                    )
+                  : filtered.isEmpty
+                  ? ListView(
+                      padding: const EdgeInsets.fromLTRB(24, 24, 24, 116),
                       children: [
                         const SizedBox(height: 64),
                         Center(
@@ -181,52 +205,59 @@ class _HistoryPageState extends State<HistoryPage> {
 
     final pills = <Widget>[];
     if (lanCount > 0) {
-      pills.add(StatusPill(
-        label: '局域网 $lanCount',
-        color: AirClipTheme.lanGreen,
-        icon: Icons.wifi_rounded,
-        compact: true,
-      ));
+      pills.add(
+        StatusPill(
+          label: '局域网 $lanCount',
+          color: AirClipTheme.lanGreen,
+          icon: Icons.wifi_rounded,
+          compact: true,
+        ),
+      );
     }
     if (p2pCount > 0) {
-      pills.add(StatusPill(
-        label: 'P2P 国内直连 $p2pCount',
-        color: AirClipTheme.p2pTeal,
-        icon: Icons.bolt_rounded,
-        compact: true,
-      ));
+      pills.add(
+        StatusPill(
+          label: 'P2P 国内直连 $p2pCount',
+          color: AirClipTheme.p2pTeal,
+          icon: Icons.bolt_rounded,
+          compact: true,
+        ),
+      );
     }
     if (streamCount > 0) {
-      pills.add(StatusPill(
-        label: '公网流式 $streamCount',
-        color: AirClipTheme.relayBlue,
-        icon: Icons.cloud_done_rounded,
-        compact: true,
-      ));
+      pills.add(
+        StatusPill(
+          label: '公网流式 $streamCount',
+          color: AirClipTheme.relayBlue,
+          icon: Icons.cloud_done_rounded,
+          compact: true,
+        ),
+      );
     }
     if (offlineCount > 0) {
-      pills.add(StatusPill(
-        label: '离线暂存 $offlineCount',
-        color: AirClipTheme.offlineAmber,
-        icon: Icons.inventory_2_rounded,
-        compact: true,
-      ));
+      pills.add(
+        StatusPill(
+          label: '离线暂存 $offlineCount',
+          color: AirClipTheme.offlineAmber,
+          icon: Icons.inventory_2_rounded,
+          compact: true,
+        ),
+      );
     }
     if (pills.isEmpty) return const SizedBox.shrink();
     return Wrap(spacing: 6, runSpacing: 6, children: pills);
   }
 
   String _emptyHeadline() => switch (_filter) {
-        _HistoryFilter.all => '暂无传输记录',
-        _HistoryFilter.sent => '暂无已发送记录',
-        _HistoryFilter.received => '暂无已接收记录',
-      };
+    _HistoryFilter.live => '暂无正在传输的任务',
+    _HistoryFilter.sent => '暂无已发送记录',
+    _HistoryFilter.received => '暂无已接收记录',
+  };
 
   String _emptyDetail() => switch (_filter) {
-        _HistoryFilter.received =>
-          '从电脑端同步剪贴板、图片或文件后\n接收到的内容会按类型自动归档并显示在这里',
-        _ => '从相册、截图或文件管理器点击「分享 → AirClip」\n发送与接收记录会实时同步到这里',
-      };
+    _HistoryFilter.received => '从电脑端同步剪贴板、图片或文件后\n接收到的内容会按类型自动归档并显示在这里',
+    _ => '从相册、截图或文件管理器点击「分享 → AirClip」\n发送与接收记录会实时同步到这里',
+  };
 
   Widget _buildGroupedList(BuildContext context, List<TransferRecord> items) {
     final grouped = <String, List<TransferRecord>>{};
@@ -235,15 +266,32 @@ class _HistoryPageState extends State<HistoryPage> {
       grouped.putIfAbsent(key, () => []).add(r);
     }
 
-    final children = <Widget>[];
+    // Flatten into lightweight rows so ListView.builder only builds visible cards.
+    final rows = <_HistoryRow>[];
     grouped.forEach((groupTitle, groupItems) {
-      children.add(SectionHeader(
-        title: '$groupTitle · ${groupItems.length} 条',
-      ));
-      for (final item in groupItems) {
-        children.add(
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
+      rows.add(_HistoryRow.header('$groupTitle · ${groupItems.length} 条'));
+      for (var i = 0; i < groupItems.length; i++) {
+        rows.add(
+          _HistoryRow.item(
+            groupItems[i],
+            bottomGap: i == groupItems.length - 1 ? 18 : 10,
+          ),
+        );
+      }
+    });
+
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 116),
+      itemCount: rows.length,
+      itemBuilder: (context, index) {
+        final row = rows[index];
+        if (row.headerTitle != null) {
+          return SectionHeader(title: row.headerTitle!);
+        }
+        final item = row.record!;
+        return RepaintBoundary(
+          child: Padding(
+            padding: EdgeInsets.only(bottom: row.bottomGap),
             child: _HistoryItemCard(
               record: item,
               timeLabel: _formatClock(item.dateTime),
@@ -252,13 +300,7 @@ class _HistoryPageState extends State<HistoryPage> {
             ),
           ),
         );
-      }
-      children.add(const SizedBox(height: 8));
-    });
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 2, 16, 28),
-      children: children,
+      },
     );
   }
 
@@ -284,6 +326,17 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 }
 
+class _HistoryRow {
+  const _HistoryRow.header(this.headerTitle) : record = null, bottomGap = 0;
+
+  const _HistoryRow.item(this.record, {required this.bottomGap})
+    : headerTitle = null;
+
+  final String? headerTitle;
+  final TransferRecord? record;
+  final double bottomGap;
+}
+
 class _HistoryItemCard extends StatelessWidget {
   const _HistoryItemCard({
     required this.record,
@@ -295,26 +348,22 @@ class _HistoryItemCard extends StatelessWidget {
   final TransferRecord record;
   final String timeLabel;
   final ValueChanged<String> onCopyText;
-  final void Function(String uri, String kind) onOpenUri;
+  final void Function(String uri, String kind, String filename) onOpenUri;
 
   (String, Color, IconData) _routeMeta() => switch (record.route) {
-        'lan' => ('局域网直连', AirClipTheme.lanGreen, Icons.wifi_rounded),
-        'p2p' => ('P2P 国内直连', AirClipTheme.p2pTeal, Icons.bolt_rounded),
-        'stream' => ('公网流式', AirClipTheme.relayBlue, Icons.cloud_done_rounded),
-        'offline' => (
-            '离线暂存',
-            AirClipTheme.offlineAmber,
-            Icons.inventory_2_rounded
-          ),
-        _ => ('失败', AirClipTheme.errorRed, Icons.error_outline_rounded),
-      };
+    'lan' => ('局域网直连', AirClipTheme.lanGreen, Icons.wifi_rounded),
+    'p2p' => ('P2P 国内直连', AirClipTheme.p2pTeal, Icons.bolt_rounded),
+    'stream' => ('公网流式', AirClipTheme.relayBlue, Icons.cloud_done_rounded),
+    'offline' => ('离线暂存', AirClipTheme.offlineAmber, Icons.inventory_2_rounded),
+    _ => ('失败', AirClipTheme.errorRed, Icons.error_outline_rounded),
+  };
 
   IconData _kindIcon() => switch (record.primaryKind) {
-        'image' => Icons.image_rounded,
-        'video' => Icons.movie_rounded,
-        'text' => Icons.notes_rounded,
-        _ => Icons.insert_drive_file_rounded,
-      };
+    'image' => Icons.image_rounded,
+    'video' => Icons.movie_rounded,
+    'text' => Icons.notes_rounded,
+    _ => Icons.insert_drive_file_rounded,
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -331,12 +380,10 @@ class _HistoryItemCard extends StatelessWidget {
     if (isText && copyableText.isNotEmpty) {
       cardTap = () => onCopyText(copyableText);
     } else if (canOpenUri) {
-      cardTap = () => onOpenUri(record.savedUri!, record.primaryKind);
+      cardTap = () =>
+          onOpenUri(record.savedUri!, record.primaryKind, record.summary);
     }
 
-    final directionArrow = record.isReceived ? '↓' : '↑';
-    final directionColor =
-        record.isReceived ? AirClipTheme.lanGreen : scheme.primary;
     final peerPrefix = record.isReceived ? '来自' : '发往';
 
     return FlCard(
@@ -349,45 +396,10 @@ class _HistoryItemCard extends StatelessWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      color: routeColor.withValues(alpha: isDark ? 0.18 : 0.11),
-                      borderRadius: BorderRadius.circular(13),
-                    ),
-                    child: Icon(_kindIcon(), color: routeColor, size: 20),
-                  ),
-                  Positioned(
-                    right: -4,
-                    bottom: -4,
-                    child: Container(
-                      width: 18,
-                      height: 18,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: directionColor,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: scheme.surfaceContainerLow,
-                          width: 1.8,
-                        ),
-                      ),
-                      child: Text(
-                        directionArrow,
-                        style: const TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.white,
-                          height: 1.0,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+              TransferFileIcon(
+                sending: !record.isReceived,
+                icon: _kindIcon(),
+                color: routeColor,
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -471,8 +483,9 @@ class _HistoryItemCard extends StatelessWidget {
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
               decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest
-                    .withValues(alpha: isDark ? 0.42 : 0.55),
+                color: scheme.surfaceContainerHighest.withValues(
+                  alpha: isDark ? 0.42 : 0.55,
+                ),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(
@@ -493,8 +506,9 @@ class _HistoryItemCard extends StatelessWidget {
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
-                color: AirClipTheme.errorRed
-                    .withValues(alpha: isDark ? 0.16 : 0.08),
+                color: AirClipTheme.errorRed.withValues(
+                  alpha: isDark ? 0.16 : 0.08,
+                ),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(

@@ -1,0 +1,55 @@
+# AirClip CI/CD 说明
+
+本项目使用 GitHub Actions 实现三端（Go Server、Windows 托盘端、Android Flutter/Kotlin 端）自动化测试与签名发布。
+
+## Workflows 概览
+
+| 文件 | 触发条件 | 核心职责 |
+| :--- | :--- | :--- |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `push` / `pull_request` 到 `main`，或手动 `workflow_dispatch` | 三端并行静态检查、单测与发布态编译验证（`server-test`、`windows-test`、`android-test`），PR 新提交自动取消过时任务 |
+| [`.github/workflows/release.yml`](../.github/workflows/release.yml) | 推送 `v*` 标签（如 `v1.3.0`），或手动 `workflow_dispatch` 输入 `tag` | 三端正式构建、Android 正式签名与防 debug 签名校验、生成 `SHA256SUMS.txt` 并自动发布 GitHub Release |
+
+## 发布产物清单
+
+每次 Release 会自动构建并上传以下 6 个文件（严禁包含 `config.json`、`docs/HANDOFF.md`、`*.jks`、`key.properties` 等本地或敏感文件）：
+
+- `airclip-server-linux-amd64`：Linux amd64 静态二进制（`CGO_ENABLED=0` + `-trimpath -ldflags="-s -w"`）
+- `airclip-server-linux-arm64`：Linux arm64 静态二进制（`CGO_ENABLED=0` + `-trimpath -ldflags="-s -w"`）
+- `AirClip.exe`：Windows amd64 无黑框托盘客户端（`CGO_ENABLED=0` + `-trimpath -ldflags="-s -w -H=windowsgui"`，自动嵌入 `pc-windows/cmd/airclip/rsrc_windows_amd64.syso` 图标）
+- `AirClip-arm64-v8a.apk`：Android 64 位 ARM 正式签名安装包
+- `AirClip-armeabi-v7a.apk`：Android 32 位 ARM 正式签名安装包
+- `SHA256SUMS.txt`：全部发布产物的 SHA-256 校验和清单
+
+## Android 正式签名 GitHub Secrets 配置
+
+`release.yml` 强制要求配置以下 4 个 Repository Secrets（位于仓库 **Settings → Secrets and variables → Actions**），缺少任意一项将直接中止构建，避免静默发布 debug 签名 APK：
+
+| Secret 名称 | 说明 |
+| :--- | :--- |
+| `AIRCLIP_KEYSTORE_BASE64` | 正式签名 `.jks` 文件的 Base64 编码字符串 |
+| `AIRCLIP_KEYSTORE_PASSWORD` | Keystore 密码（`storePassword`） |
+| `AIRCLIP_KEY_ALIAS` | 签名密钥别名（`keyAlias`） |
+| `AIRCLIP_KEY_PASSWORD` | 签名密钥密码（`keyPassword`） |
+
+### 生成 `AIRCLIP_KEYSTORE_BASE64`
+
+PowerShell (Windows):
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("airclip-release.jks")) | Set-Clipboard
+```
+
+Bash (Linux / macOS):
+
+```bash
+base64 -w 0 airclip-release.jks
+```
+
+## 触发一次正式发布
+
+```bash
+git tag v1.3.0
+git push origin v1.3.0
+```
+
+也可在 GitHub Actions 页面的 **Release** workflow 中点击 **Run workflow** 并输入以 `v` 开头的标签名（例如 `v1.3.0`；包含 `-` 的标签如 `v1.3.0-rc.1` 会自动标记为 Prerelease）。

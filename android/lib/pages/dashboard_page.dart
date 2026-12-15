@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/route_panel.dart';
 
 import '../models/airclip_models.dart';
 import '../theme/airclip_theme.dart';
@@ -64,7 +65,7 @@ class DashboardPage extends StatelessWidget {
     return RefreshIndicator(
       onRefresh: () async => onProbe(),
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 116),
         children: [
           // 1. Minimal Branding Header
           Padding(
@@ -125,8 +126,12 @@ class DashboardPage extends StatelessWidget {
             ),
           ),
 
-          // 2. Compact Connection & Target Status Card (fixed probe button alignment)
-          _buildConnectionCard(context, target),
+          // 2. Compact Connection, Target Status & Route Control Card
+          ValueListenableBuilder(
+            valueListenable: RoutePanel.state,
+            builder: (context, _, child) =>
+                _buildConnectionCard(context, target),
+          ),
           const SizedBox(height: 18),
 
           // 3. Primary Section: File Transfer (2 big clear cards)
@@ -209,14 +214,25 @@ class DashboardPage extends StatelessWidget {
     final String latencyText;
     final String headline;
     final String detail;
-
+    final bool showingLanLatency;
+    final mask = RoutePanel.mask(config, target?.deviceId);
+    final offline = RoutePanel.state.value['disconnect'] == true;
     if (!config.isConfigured) {
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '未配对';
       latencyText = '';
       headline = '扫码直连电脑';
       detail = '在电脑端托盘右键「显示配对二维码」，扫码即可完成配置';
-    } else if (target != null && target.lanReachable) {
+      showingLanLatency = false;
+    } else if ((offline || !config.hasServerUrl) && mask & 1 == 0) {
+      showingLanLatency = false;
+      statusColor = AirClipTheme.offlineAmber;
+      statusLabel = offline ? '已断开服务器' : '未配置服务器';
+      latencyText = '';
+      headline = target?.name ?? '等待设备';
+      detail = '当前通道需要服务器。请启用局域网直连或连接服务器。';
+    } else if (mask & 1 != 0 && target != null && target.lanReachable) {
+      showingLanLatency = true;
       statusColor = AirClipTheme.lanGreen;
       statusLabel = '局域网直连';
       latencyText = target.lanLatencyMs >= 0 ? '${target.lanLatencyMs}ms' : '';
@@ -224,23 +240,27 @@ class DashboardPage extends StatelessWidget {
       detail = receiverState.lanAddr.isNotEmpty
           ? '本机前台监听已就绪 (${receiverState.lanAddr}) · 打开首页即可互传'
           : '同 Wi-Fi 加密直连已就绪 · 退出 App 自动零耗电';
-    } else if (!config.isPureLanMode &&
-        (lastProbe?.vpsReachable == true || (target != null && target.online))) {
+    } else if (!offline &&
+        mask & 6 != 0 &&
+        (lastProbe?.vpsReachable == true ||
+            (target != null && target.online))) {
+      showingLanLatency = false;
       statusColor = AirClipTheme.p2pTeal;
       statusLabel = '公网就绪';
-      latencyText =
-          (lastProbe != null && lastProbe!.vpsLatencyMs >= 0)
-              ? '${lastProbe!.vpsLatencyMs}ms'
-              : '';
+      latencyText = (lastProbe != null && lastProbe!.vpsLatencyMs >= 0)
+          ? '${lastProbe!.vpsLatencyMs}ms'
+          : '';
       headline = target?.name ?? '公网通道已连接';
       detail = '打开首页自动接收电脑发来的文件，退出后零后台驻留';
-    } else if (config.isPureLanMode) {
+    } else if (offline || mask == 1) {
+      showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
-      statusLabel = '纯局域网';
+      statusLabel = '仅局域网';
       latencyText = '';
       headline = target?.name ?? '等待同一 Wi-Fi 连接';
       detail = '请确保手机与电脑在同一 Wi-Fi，电脑发送时保持此页打开即可自动接收';
     } else {
+      showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '待探测';
       latencyText = '';
@@ -251,6 +271,7 @@ class DashboardPage extends StatelessWidget {
     return FlCard(
       padding: const EdgeInsets.all(18),
       borderRadius: 22,
+      animate: true,
       color: isDark
           ? scheme.surfaceContainer
           : Color.alphaBlend(
@@ -261,7 +282,7 @@ class DashboardPage extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Top row: flexible status pills on left + fixed right-aligned Probe button (no overflow/shift!)
+          // Top row: flexible status pills on left + fixed right-aligned Probe button
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
@@ -279,7 +300,7 @@ class DashboardPage extends StatelessWidget {
                     if (latencyText.isNotEmpty)
                       StatusPill(
                         label: latencyText,
-                        color: target?.lanReachable == true
+                        color: showingLanLatency
                             ? AirClipTheme.lanGreen
                             : AirClipTheme.relayBlue,
                         showDot: false,
@@ -292,8 +313,10 @@ class DashboardPage extends StatelessWidget {
               FilledButton.tonalIcon(
                 onPressed: probing ? null : onProbe,
                 style: FilledButton.styleFrom(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
                   minimumSize: const Size(0, 34),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   shape: RoundedRectangleBorder(
@@ -348,32 +371,33 @@ class DashboardPage extends StatelessWidget {
                 label: const Text('扫码配对电脑'),
               ),
             ),
-          ] else if (devices.length > 1) ...[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: devices.map((dev) {
-                final isSelected = dev.deviceId == target?.deviceId;
-                return ChoiceChip(
-                  label: Text(
-                    dev.name,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  avatar: Icon(
-                    dev.lanReachable
-                        ? Icons.wifi_rounded
-                        : (dev.online
-                            ? Icons.cloud_done_rounded
-                            : Icons.desktop_windows_rounded),
-                    size: 15,
-                  ),
-                  selected: isSelected,
-                  onSelected: (_) => onSelectDefaultTarget(dev),
-                  visualDensity: VisualDensity.compact,
-                );
-              }).toList(),
-            ),
+          ] else ...[
+            if (devices.length > 1) ...[
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: devices.map((dev) {
+                  final isSelected = dev.deviceId == target?.deviceId;
+                  return ChoiceChip(
+                    label: Text(dev.name, style: const TextStyle(fontSize: 12)),
+                    avatar: Icon(
+                      dev.lanReachable
+                          ? Icons.wifi_rounded
+                          : (dev.online
+                                ? Icons.cloud_done_rounded
+                                : Icons.desktop_windows_rounded),
+                      size: 15,
+                    ),
+                    selected: isSelected,
+                    onSelected: (_) => onSelectDefaultTarget(dev),
+                    visualDensity: VisualDensity.compact,
+                  );
+                }).toList(),
+              ),
+            ],
+            const Divider(height: 24),
+            RoutePanel(config: config, peer: target),
           ],
         ],
       ),
@@ -442,10 +466,7 @@ class _BigActionCard extends StatelessWidget {
             subtitle,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 11.5,
-              color: scheme.onSurfaceVariant,
-            ),
+            style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
           ),
         ],
       ),

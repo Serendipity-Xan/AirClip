@@ -21,6 +21,7 @@ import (
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/p2p"
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/transfer"
 )
 
 const (
@@ -30,6 +31,8 @@ const (
 	wsReadDeadline    = 90 * time.Second
 	wsWriteTimeout    = 15 * time.Second
 	ackRequestTimeout = 15 * time.Second
+	completedPullTTL  = 10 * time.Minute
+	completedPullCap  = 256
 )
 
 // TransferIngestor consumes a pulled transfer body.
@@ -48,11 +51,12 @@ type Status struct {
 
 // Options configures the VPS WebSocket & Relay client.
 type Options struct {
+	Store              *config.Store
 	GetConfig          func() config.Config
 	GetLANAddrs        func() []string
 	CertFP             string
 	Ingestor           TransferIngestor
-	GetClipboard       func() protocol.ClipboardSnapshot
+	GetClipboard       func(string, bool) protocol.ClipboardSnapshot
 	OnStatusChange     func(Status)
 	Logf               func(format string, args ...any)
 	P2PSTUNServers     []string      // nil uses p2p.DefaultSTUNServers; empty non-nil skips STUN (tests)
@@ -66,9 +70,10 @@ type Client struct {
 	opts       Options
 	httpClient *http.Client
 
-	mu           sync.RWMutex
-	status       Status
-	inFlightPull map[string]struct{}
+	mu            sync.RWMutex
+	status        Status
+	inFlightPull  map[string]struct{}
+	completedPull map[string]time.Time
 
 	reconfigCh chan struct{}
 	cancelRun  context.CancelFunc
@@ -90,9 +95,10 @@ func NewClient(opts Options) *Client {
 	return &Client{
 		opts: opts,
 		// No overall client Timeout so large streamed files don't abort mid-download.
-		httpClient:   &http.Client{Transport: transport},
-		inFlightPull: make(map[string]struct{}),
-		reconfigCh:   make(chan struct{}, 1),
+		httpClient:    &http.Client{Transport: transport},
+		inFlightPull:  make(map[string]struct{}),
+		completedPull: make(map[string]time.Time),
+		reconfigCh:    make(chan struct{}, 1),
 	}
 }
 
@@ -392,11 +398,18 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			if msg.SessionID != "" {
 				sessionID := msg.SessionID
 				fromID := msg.FromDeviceID
+				// Check file permissions after the encrypted FILE_START can carry
+				// a more recent policy. This offer alone admits no file data.
+				if fromID == "" || fromID == cfg.DeviceID || c.opts.GetConfig().Disconnect {
+					continue
+				}
 				remoteCandidates := append([]string(nil), msg.Candidates...)
 				c.wg.Add(1)
 				go func() {
 					defer c.wg.Done()
 					err := p2p.HandleOffer(clientCtx, p2p.OfferOptions{
+						Store:            c.opts.Store,
+						GetConfig:        c.opts.GetConfig,
 						SessionID:        sessionID,
 						Token:            cfg.Token,
 						FromDeviceID:     fromID,
@@ -411,6 +424,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 								Candidates: candidates,
 							})
 						},
+						ControlURL:      strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/control",
 						Ingestor:        c.opts.Ingestor,
 						STUNServers:     c.opts.P2PSTUNServers,
 						IncludeLoopback: c.opts.P2PIncludeLoopback,
@@ -426,7 +440,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		case "clipboard_pull_request":
 			if msg.RequestID != "" {
 				reqID := msg.RequestID
-				go c.handleClipboardPullRequest(clientCtx, cfg, reqID)
+				go c.handleClipboardPullRequest(clientCtx, cfg, reqID, msg.FromDeviceID)
 			}
 		}
 	}
@@ -452,6 +466,16 @@ func (c *Client) drainPendingItems(ctx context.Context, cfg config.Config, items
 }
 
 func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta protocol.TransferMeta) {
+	if !c.opts.GetConfig().Accept(meta.FromDeviceID, meta.BatchID, meta.BatchTotal, config.Relay) {
+		if c.opts.Store == nil {
+			return
+		}
+		_ = c.opts.Store.SyncRoutes(ctx)
+		now := c.opts.GetConfig()
+		if now.Token != cfg.Token || now.ServerURL != cfg.ServerURL || !now.Accept(meta.FromDeviceID, meta.BatchID, meta.BatchTotal, config.Relay) {
+			return
+		}
+	}
 	if meta.TransferID == "" {
 		return
 	}
@@ -460,6 +484,16 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 	if _, dup := c.inFlightPull[meta.TransferID]; dup {
 		c.mu.Unlock()
 		return
+	}
+	if ts, done := c.completedPull[meta.TransferID]; done {
+		if time.Since(ts) < completedPullTTL {
+			c.mu.Unlock()
+			if meta.Mode == protocol.ModeOffline {
+				c.ackOfflineTransfer(cfg, meta.TransferID)
+			}
+			return
+		}
+		delete(c.completedPull, meta.TransferID)
 	}
 	c.inFlightPull[meta.TransferID] = struct{}{}
 	c.mu.Unlock()
@@ -485,6 +519,10 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		c.logf("pull transfer %s status %d: %s", meta.TransferID, resp.StatusCode, strings.TrimSpace(string(body)))
@@ -516,13 +554,46 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 		meta.Mode = protocol.ModeStream
 	}
 
-	if _, err := c.opts.Ingestor.Ingest(meta, resp.Body); err != nil {
+	task := transfer.Incoming(meta)
+	ctx, cancel := task.Bind(ctx)
+	defer cancel()
+	stop := task.Sync(ctx, c.httpClient, strings.TrimRight(cfg.ServerURL, "/")+"/api/v1/relay/control", cfg.Token)
+	defer stop()
+	_, err = c.opts.Ingestor.Ingest(meta, task.Reader(ctx, resp.Body))
+	task.Finish(err == nil)
+	if err != nil {
+		if task.State() == transfer.Cancelled && meta.Mode == protocol.ModeOffline {
+			c.ackOfflineTransfer(cfg, meta.TransferID)
+		}
 		c.logf("ingest relay transfer %s failed: %v", meta.TransferID, err)
 		return
 	}
 
+	c.recordCompletedPull(meta.TransferID)
 	if meta.Mode == protocol.ModeOffline {
 		c.ackOfflineTransfer(cfg, meta.TransferID)
+	}
+}
+
+func (c *Client) recordCompletedPull(transferID string) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.completedPull[transferID] = now
+	if len(c.completedPull) > completedPullCap {
+		for id, ts := range c.completedPull {
+			if now.Sub(ts) >= completedPullTTL {
+				delete(c.completedPull, id)
+			}
+		}
+		if len(c.completedPull) > completedPullCap {
+			for id := range c.completedPull {
+				delete(c.completedPull, id)
+				if len(c.completedPull) <= completedPullCap/2 {
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -550,10 +621,10 @@ func (c *Client) ackOfflineTransfer(cfg config.Config, transferID string) {
 	}
 }
 
-func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Config, requestID string) {
+func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Config, requestID, peer string) {
 	snap := protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
 	if c.opts.GetClipboard != nil {
-		snap = c.opts.GetClipboard()
+		snap = c.opts.GetClipboard(peer, false)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

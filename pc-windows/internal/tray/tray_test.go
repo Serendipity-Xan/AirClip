@@ -73,6 +73,12 @@ func TestParseOpenFileNames(t *testing.T) {
 }
 
 func TestBuildIconDIBResource(t *testing.T) {
+	appDib := BuildAppIconDIBResource()
+	if len(appDib) != 4264 {
+		t.Fatalf("app icon DIB size = %d, want 4264", len(appDib))
+	}
+
+	var connDib, discDib []byte
 	for _, connected := range []bool{true, false} {
 		dib := BuildIconDIBResource(connected)
 		// 40-byte header + 32*32*4 XOR + 32*4 AND = 40 + 4096 + 128 = 4264 bytes
@@ -91,5 +97,19 @@ func TestBuildIconDIBResource(t *testing.T) {
 		if bpp := binary.LittleEndian.Uint16(dib[14:16]); bpp != 32 {
 			t.Fatalf("biBitCount = %d, want 32", bpp)
 		}
+		if connected {
+			connDib = dib
+		} else {
+			discDib = dib
+		}
+	}
+	diffCount := 0
+	for i := 40; i < len(connDib); i++ {
+		if connDib[i] != discDib[i] {
+			diffCount++
+		}
+	}
+	if diffCount == 0 {
+		t.Fatal("expected connected and disconnected tray icons to differ visually")
 	}
 }

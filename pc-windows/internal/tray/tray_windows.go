@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"airclip/pc-windows/internal/config"
+	"strings"
 )
 
 const (
@@ -37,6 +38,7 @@ const (
 	modNoRepeat = 0x4000
 
 	hotkeyIDPushClipboard = 1
+	hotkeyIDFiles         = 2
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -61,19 +63,14 @@ const (
 
 	swShowNormal = 1
 
-	cmdStatus        = 1001
-	cmdPushClipboard = 1002
 	cmdPickFiles     = 1003
-	cmdShowDropZone  = 1004
 	cmdShowQR        = 1005
 	cmdOpenConfig    = 1006
-	cmdToggleBatch   = 1007
-	cmdToggleImage   = 1008
 	cmdToggleAuto    = 1009
-	cmdToggleSendTo  = 1010
 	cmdOpenCache     = 1011
 	cmdClearCache    = 1012
 	cmdQuit          = 1013
+	cmdAutomatic     = 1014
 
 	cmdTargetBase = 2000
 	cmdTargetMax  = 2199
@@ -84,32 +81,32 @@ var (
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW              = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW               = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow                 = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW                = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW                   = modUser32.NewProc("GetMessageW")
-	procTranslateMessage              = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW              = modUser32.NewProc("DispatchMessageW")
-	procPostMessageW                  = modUser32.NewProc("PostMessageW")
-	procPostQuitMessage               = modUser32.NewProc("PostQuitMessage")
-	procCreatePopupMenu               = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW                   = modUser32.NewProc("AppendMenuW")
-	procTrackPopupMenu                = modUser32.NewProc("TrackPopupMenu")
-	procDestroyMenu                   = modUser32.NewProc("DestroyMenu")
-	procGetCursorPos                  = modUser32.NewProc("GetCursorPos")
-	procSetForegroundWindow           = modUser32.NewProc("SetForegroundWindow")
-	procCreateIconFromResourceEx      = modUser32.NewProc("CreateIconFromResourceEx")
-	procDestroyIcon                   = modUser32.NewProc("DestroyIcon")
-	procRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
-	procSetTimer               = modUser32.NewProc("SetTimer")
-	procKillTimer              = modUser32.NewProc("KillTimer")
-	procRegisterHotKey         = modUser32.NewProc("RegisterHotKey")
-	procUnregisterHotKey       = modUser32.NewProc("UnregisterHotKey")
-	procShellNotifyIconW              = modShell32.NewProc("Shell_NotifyIconW")
-	procShellExecuteW                 = modShell32.NewProc("ShellExecuteW")
-	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
-	procCreateMutexW                  = modKernel32.NewProc("CreateMutexW")
+	procRegisterClassExW         = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW          = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow            = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW           = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
+	procCreatePopupMenu          = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = modUser32.NewProc("AppendMenuW")
+	procTrackPopupMenu           = modUser32.NewProc("TrackPopupMenu")
+	procDestroyMenu              = modUser32.NewProc("DestroyMenu")
+	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon              = modUser32.NewProc("DestroyIcon")
+	procRegisterWindowMessageW   = modUser32.NewProc("RegisterWindowMessageW")
+	procSetTimer                 = modUser32.NewProc("SetTimer")
+	procKillTimer                = modUser32.NewProc("KillTimer")
+	procRegisterHotKey           = modUser32.NewProc("RegisterHotKey")
+	procUnregisterHotKey         = modUser32.NewProc("UnregisterHotKey")
+	procShellNotifyIconW         = modShell32.NewProc("Shell_NotifyIconW")
+	procShellExecuteW            = modShell32.NewProc("ShellExecuteW")
+	procGetModuleHandleW         = modKernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW             = modKernel32.NewProc("CreateMutexW")
 )
 
 type point struct {
@@ -165,50 +162,53 @@ type TargetOption struct {
 	Name     string
 	Platform string
 	Online   bool
+	LANFound bool
+	Presence string
 	Active   bool
+	Allowed  int // Effective transport mask, including device overrides.
 }
 
 // MenuState holds the live status & checkmark state shown in the right-click menu.
 type MenuState struct {
 	Connected       bool
-	StatusText      string
 	Tooltip         string
-	ActiveTarget    string
+	DefaultID       string
+	DefaultAllowed  int
 	Targets         []TargetOption
 	HotkeyEnabled   bool
 	QuickSendHotkey string
-	BatchAtomic     bool
-	SingleImgBitmap bool
 	AutoStart       bool
-	SendToEnabled   bool
 }
 
 // Callbacks connects tray menu actions, floating drop-zone, and custom global hotkeys to application handlers.
 type Callbacks struct {
-	GetMenuState    func() MenuState
-	OnPushClipboard func()
-	OnPickFiles     func()
-	OnDropFiles     func(targetDeviceID string, paths []string)
-	OnSelectTarget  func(deviceID string)
-	OnShowQR        func()
-	OnOpenConfig    func()
-	OnToggleBatch   func()
-	OnToggleImage   func()
-	OnToggleAuto    func()
-	OnToggleSendTo  func()
-	OnOpenCacheDir  func()
-	OnClearCache    func()
-	OnQuit          func()
+	Outgoing            func(string) ([]PendingFile, error)
+	DiscoverLAN         func()
+	GetMenuState        func() MenuState
+	OnPushClipboard     func()
+	GetKeys             func() config.Config
+	OnPickFiles         func()
+	OnDropFiles         func(targetDeviceID string, paths []string)
+	OnSelectTarget      func(deviceID string)
+	OnShowQR            func()
+	OnHome, OnTransfers func()
+	OnOpenConfig        func()
+	OnToggleAuto        func()
+	OnOpenCacheDir      func()
+	OnClearCache        func()
+	OnQuit              func()
 }
 
 // App manages the native Windows system tray icon, popup menu, balloon notifications,
 // floating drag drop-zone overlay, and customizable keyboard/mouse global hotkey.
 type App struct {
-	cb Callbacks
+	panel progressPanel
+	cb    Callbacks
 
 	mu                sync.Mutex
 	hWnd              uintptr
 	hInst             uintptr
+	iconApp           uintptr
 	iconConnected     uintptr
 	iconDisconnected  uintptr
 	currentConnected  bool
@@ -227,6 +227,8 @@ var (
 	activeAppMu sync.RWMutex
 	activeApp   *App
 )
+
+func (a *App) Ready() <-chan struct{} { return a.ready }
 
 // NewApp creates a pure-Go Win32 system tray controller.
 func NewApp(cb Callbacks) *App {
@@ -280,6 +282,7 @@ func OpenShell(target string) error {
 
 // Run starts the Win32 message loop on the calling goroutine (locked to an OS thread) and blocks until Quit.
 func (a *App) Run() error {
+	enableMonitorDPI()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -302,10 +305,27 @@ func (a *App) Run() error {
 	tbMsg, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbMsgName)))
 	a.taskbarCreatedMsg = uint32(tbMsg)
 
+	a.iconApp = createIconFromDIB(BuildAppIconDIBResource())
+	a.iconConnected = createIconFromDIB(BuildIconDIBResource(true))
+	a.iconDisconnected = createIconFromDIB(BuildIconDIBResource(false))
+	defer func() {
+		if a.iconApp != 0 {
+			procDestroyIcon.Call(a.iconApp)
+		}
+		if a.iconConnected != 0 {
+			procDestroyIcon.Call(a.iconConnected)
+		}
+		if a.iconDisconnected != 0 {
+			procDestroyIcon.Call(a.iconDisconnected)
+		}
+	}()
+
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		lpfnWndProc:   syscall.NewCallback(wndProc),
 		hInstance:     hInst,
+		hIcon:         a.iconApp,
+		hIconSm:       a.iconApp,
 		lpszClassName: className,
 	}
 	if atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
@@ -323,17 +343,6 @@ func (a *App) Run() error {
 		return fmt.Errorf("CreateWindowExW: %w", err)
 	}
 
-	a.iconConnected = createIconFromDIB(BuildIconDIBResource(true))
-	a.iconDisconnected = createIconFromDIB(BuildIconDIBResource(false))
-	defer func() {
-		if a.iconConnected != 0 {
-			procDestroyIcon.Call(a.iconConnected)
-		}
-		if a.iconDisconnected != 0 {
-			procDestroyIcon.Call(a.iconDisconnected)
-		}
-	}()
-
 	a.mu.Lock()
 	a.hWnd = hWnd
 	a.hInst = hInst
@@ -343,6 +352,8 @@ func (a *App) Run() error {
 		a.dropZone = dz
 	}
 
+	cleanupProbe := initDragProbe(a)
+	defer cleanupProbe()
 	hotkeyEnabled := false
 	hotkeySpec := config.DefaultQuickSendHotkey
 	if a.cb.GetMenuState != nil {
@@ -359,6 +370,8 @@ func (a *App) Run() error {
 
 	a.applyHotkeyOnUIThread(hotkeyEnabled, hotkeySpec)
 
+	a.panel.init(a)
+	defer a.panel.destroy()
 	a.addNotifyIcon()
 	a.readyOnce.Do(func() { close(a.ready) })
 
@@ -410,6 +423,18 @@ func (a *App) applyHotkeyOnUIThread(enabled bool, specStr string) {
 		a.dropZone.hide()
 	}
 
+	if a.cb.GetKeys != nil {
+		cfg := a.cb.GetKeys()
+		for id, key := range map[uintptr]string{hotkeyIDFiles: cfg.FilesKey, hotkeyIDPushClipboard: cfg.ClipboardKey} {
+			procUnregisterHotKey.Call(a.hWnd, id)
+			if key == "" {
+				continue
+			}
+			if !registerKey(a.hWnd, id, key) {
+				a.ShowNotification("快捷键未生效", key+" 不可用或已被占用，请重新设置")
+			}
+		}
+	}
 	if !enabled {
 		return
 	}
@@ -464,6 +489,8 @@ func (a *App) cleanupWindowHooksOnUIThread() {
 		procUnhookWindowsHookEx.Call(a.mouseHook.hookHandle)
 		a.mouseHook = mouseHookState{}
 	}
+	procUnregisterHotKey.Call(a.hWnd, hotkeyIDFiles)
+	procUnregisterHotKey.Call(a.hWnd, hotkeyIDPushClipboard)
 	if a.dropZone != nil {
 		a.dropZone.destroy()
 		a.dropZone = nil
@@ -588,32 +615,21 @@ func (a *App) showContextMenu() {
 	if a.cb.GetMenuState != nil {
 		st = a.cb.GetMenuState()
 	}
-	if st.StatusText == "" {
-		st.StatusText = "AirClip"
-	}
-
-	appendMenuItem(hMenu, mfString|mfGrayed, cmdStatus, st.StatusText)
-
-	targetLabel := st.ActiveTarget
-	if targetLabel != "" {
-		appendMenuItem(hMenu, mfString, cmdPushClipboard, fmt.Sprintf("发送当前剪贴板到 %s", targetLabel))
-		appendMenuItem(hMenu, mfString, cmdPickFiles, fmt.Sprintf("选择文件发送到 %s...", targetLabel))
-	} else {
-		appendMenuItem(hMenu, mfString, cmdPushClipboard, "发送当前剪贴板")
-		appendMenuItem(hMenu, mfString, cmdPickFiles, "选择文件发送...")
-	}
-	dropLabel := "打开拖拽投递浮窗"
-	if st.HotkeyEnabled && st.QuickSendHotkey != "" {
-		if sp, err := config.ParseHotkey(st.QuickSendHotkey); err == nil {
-			dropLabel = fmt.Sprintf("打开拖拽投递浮窗 (%s)", sp.DisplayLabel())
-		}
-	}
-	appendMenuItem(hMenu, mfString, cmdShowDropZone, dropLabel)
+	appendMenuItem(hMenu, mfString, cmdProgress, "正在传输…")
+	appendMenuItem(hMenu, mfString, cmdPickFiles, "选择文件发送…")
 
 	// Submenu: 默认发送目标
 	a.menuTargetIDs = nil
 	hSubMenu, _, _ := procCreatePopupMenu.Call()
 	if hSubMenu != 0 {
+		flags := uintptr(mfString)
+		if st.DefaultID == "" {
+			flags |= mfChecked
+		}
+		if len(st.Targets) > 1 {
+			appendMenuItem(hSubMenu, flags, cmdAutomatic, "自动选择（优先局域网）")
+			appendMenuSeparator(hSubMenu)
+		}
 		if len(st.Targets) == 0 {
 			appendMenuItem(hSubMenu, mfString|mfGrayed, 0, "（暂无其他设备）")
 		} else {
@@ -626,17 +642,7 @@ func (a *App) showContextMenu() {
 				if t.Active {
 					flags |= mfChecked
 				}
-				dot := "○"
-				statusSuffix := " · 离线"
-				if t.Online {
-					dot = "●"
-					statusSuffix = ""
-				}
-				plat := t.Platform
-				if plat == "" {
-					plat = "device"
-				}
-				label := fmt.Sprintf("%s %s (%s%s)", dot, t.Name, plat, statusSuffix)
+				label := strings.ReplaceAll(t.Name, "&", "&&")
 				appendMenuItem(hSubMenu, flags, uintptr(cmdTargetBase+i), label)
 			}
 		}
@@ -645,35 +651,17 @@ func (a *App) showContextMenu() {
 
 	appendMenuSeparator(hMenu)
 
-	batchFlags := uintptr(mfString)
-	if st.BatchAtomic {
-		batchFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, batchFlags, cmdToggleBatch, "批量模式：收齐后一次性写入")
-
-	imgFlags := uintptr(mfString)
-	if st.SingleImgBitmap {
-		imgFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, imgFlags, cmdToggleImage, "单图优先写入位图")
-
 	autoFlags := uintptr(mfString)
 	if st.AutoStart {
 		autoFlags |= mfChecked
 	}
 	appendMenuItem(hMenu, autoFlags, cmdToggleAuto, "开机自动启动")
 
-	sendToFlags := uintptr(mfString)
-	if st.SendToEnabled {
-		sendToFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, sendToFlags, cmdToggleSendTo, "资源管理器「发送到 → AirClip」")
-
-	appendMenuSeparator(hMenu)
 	appendMenuItem(hMenu, mfString, cmdShowQR, "显示配对二维码")
-	appendMenuItem(hMenu, mfString, cmdOpenConfig, "配置服务器与密钥...")
-	appendMenuItem(hMenu, mfString, cmdOpenCache, "打开接收缓存文件夹")
+	appendMenuItem(hMenu, mfString, cmdOpenConfig, "配置服务器与密钥…")
+	appendMenuItem(hMenu, mfString, cmdOpenCache, "打开接收文件夹")
 	appendMenuItem(hMenu, mfString, cmdClearCache, "清理缓存")
+	appendMenuSeparator(hMenu)
 	appendMenuItem(hMenu, mfString, cmdQuit, "退出 AirClip")
 
 	var pt point
@@ -706,26 +694,26 @@ func (a *App) handleCommand(id uint16) {
 		return
 	}
 	switch id {
-	case cmdPushClipboard:
-		runAsync(a.cb.OnPushClipboard)
+	case cmdAutomatic:
+		if a.cb.OnSelectTarget != nil {
+			go a.cb.OnSelectTarget("")
+		}
 	case cmdPickFiles:
 		runAsync(a.cb.OnPickFiles)
-	case cmdShowDropZone:
-		if a.dropZone != nil {
-			a.dropZone.show(false)
-		}
 	case cmdShowQR:
 		runAsync(a.cb.OnShowQR)
+	case cmdProgress:
+		if a.cb.OnTransfers != nil {
+			runAsync(a.cb.OnTransfers)
+		} else {
+			a.panel.open(false)
+		}
+	case cmdPending:
+		a.panel.open(true)
 	case cmdOpenConfig:
 		runAsync(a.cb.OnOpenConfig)
-	case cmdToggleBatch:
-		runAsync(a.cb.OnToggleBatch)
-	case cmdToggleImage:
-		runAsync(a.cb.OnToggleImage)
 	case cmdToggleAuto:
 		runAsync(a.cb.OnToggleAuto)
-	case cmdToggleSendTo:
-		runAsync(a.cb.OnToggleSendTo)
 	case cmdOpenCache:
 		runAsync(a.cb.OnOpenCacheDir)
 	case cmdClearCache:
@@ -760,19 +748,49 @@ func wndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			case wmRButtonUp, wmContextM:
 				app.showContextMenu()
 			case wmLButtonUp:
-				app.showContextMenu()
+				if app.cb.OnHome != nil {
+					go app.cb.OnHome()
+				} else {
+					app.showContextMenu()
+				}
 			}
 			return 0
 		case wmCommand:
 			cmdID := uint16(wParam & 0xFFFF)
 			app.handleCommand(cmdID)
 			return 0
+		case wmTimer:
+			if wParam == progressTimer {
+				app.panel.tick()
+				return 0
+			}
+			if wParam == probeTimer {
+				moveDragProbe(app)
+				return 0
+			}
+		case wmFileDrag:
+			valid := dragProbe.left > 0 && app.mouseHook.btnDown && wParam == 0
+			stopDragProbe()
+			if valid && app.dropZone != nil {
+				app.dropZone.show(true)
+			}
+			return 0
 		case wmShowDropZone:
+			if wParam != 0 && !app.mouseHook.btnDown {
+				return 0
+			}
+			if wParam != 0 && dragProbe.hwnd != 0 {
+				dragProbe.left = 12
+				moveDragProbe(app)
+				procSetTimer.Call(app.hWnd, probeTimer, 30, 0)
+				return 0
+			}
 			if app.dropZone != nil {
 				app.dropZone.show(wParam != 0)
 			}
 			return 0
 		case wmHideDropZoneDelayed:
+			stopDragProbe()
 			if app.dropZone != nil && app.dropZone.visible && app.dropZone.dragDriven {
 				app.dropZone.scheduleAutoHide(220)
 			}
@@ -783,6 +801,17 @@ func wndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		case wmHotKey:
+			if wParam == hotkeyIDFiles && app.cb.OnDropFiles != nil {
+				fg, _, _ := foregroundWindow.Call()
+				go func() {
+					paths := selectedFiles(fg)
+					if len(paths) == 0 {
+						app.ShowNotification("未选中文件", "请在桌面或资源管理器中选中文件，不会读取剪贴板")
+						return
+					}
+					app.cb.OnDropFiles("", paths)
+				}()
+			}
 			if wParam == hotkeyIDPushClipboard && app.cb.OnPushClipboard != nil {
 				go app.cb.OnPushClipboard()
 			}

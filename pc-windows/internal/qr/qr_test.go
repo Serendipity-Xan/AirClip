@@ -3,6 +3,7 @@ package qr
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -119,5 +120,30 @@ func TestWebUISecretProtection(t *testing.T) {
 	saved := store.Get()
 	if saved.DefaultTargetID != "and-11223344" || !saved.HotkeyEnabled || saved.QuickSendHotkey != "Ctrl+Alt+MouseRight" {
 		t.Fatalf("unexpected saved v1.3 fields: %+v", saved)
+	}
+
+	// Favicon endpoints should serve embedded ICO & PNG icons cleanly.
+	baseURL, _ := url.Parse(pairURL)
+	baseURL.Path = "/favicon.ico"
+	baseURL.RawQuery = ""
+	favResp, err := http.Get(baseURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	favBody, _ := io.ReadAll(favResp.Body)
+	favResp.Body.Close()
+	if favResp.StatusCode != http.StatusOK || !bytes.HasPrefix(favBody, []byte{0x00, 0x00, 0x01, 0x00}) {
+		t.Fatalf("unexpected /favicon.ico response: status=%d len=%d", favResp.StatusCode, len(favBody))
+	}
+
+	baseURL.Path = "/favicon.png"
+	pngResp, err := http.Get(baseURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngBody, _ := io.ReadAll(pngResp.Body)
+	pngResp.Body.Close()
+	if pngResp.StatusCode != http.StatusOK || !bytes.HasPrefix(pngBody, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("unexpected /favicon.png response: status=%d len=%d", pngResp.StatusCode, len(pngBody))
 	}
 }

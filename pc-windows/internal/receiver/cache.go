@@ -1,6 +1,7 @@
 package receiver
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -13,7 +14,7 @@ import (
 )
 
 const (
-	streamCopyBufSize = 64 * 1024
+	streamCopyBufSize = 512 * 1024
 	maxFilenameRunes  = 180
 )
 
@@ -152,7 +153,8 @@ func (c *CacheManager) CreateFile(batchID, filename string) (*os.File, string, e
 	return f, absPath, nil
 }
 
-// SaveStream streams r directly to disk under <root>/<batch_id>/<filename> using a 64KB buffer.
+// SaveStream streams r directly to disk under <root>/<batch_id>/<filename> using a 512 KiB buffer
+// and a 512 KiB bufio.Writer to coalesce small network reads into large disk writes.
 // Duplicate filenames within the same batch folder get a " (N)" suffix safely.
 func (c *CacheManager) SaveStream(batchID, filename string, r io.Reader) (string, int64, error) {
 	batchDir := filepath.Join(c.root, SanitizeBatchID(batchID))
@@ -166,12 +168,21 @@ func (c *CacheManager) SaveStream(batchID, filename string, r io.Reader) (string
 		return "", 0, err
 	}
 
+	bw := bufio.NewWriterSize(f, streamCopyBufSize)
 	buf := make([]byte, streamCopyBufSize)
-	written, copyErr := io.CopyBuffer(f, r, buf)
+	written, copyErr := io.CopyBuffer(bw, r, buf)
+	var flushErr error
+	if copyErr == nil {
+		flushErr = bw.Flush()
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(targetPath)
 		return "", written, fmt.Errorf("stream write %s: %w", safeName, copyErr)
+	}
+	if flushErr != nil {
+		_ = os.Remove(targetPath)
+		return "", written, fmt.Errorf("flush %s: %w", safeName, flushErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(targetPath)

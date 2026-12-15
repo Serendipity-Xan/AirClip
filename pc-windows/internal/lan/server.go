@@ -2,19 +2,36 @@ package lan
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/transfer"
+)
+
+const (
+	lanTCPSocketBufBytes         = 2 * 1024 * 1024 // 2 MiB SO_RCVBUF / SO_SNDBUF
+	defaultLANMultipartChunkSize = 4 * 1024 * 1024 // 4 MiB default chunk
+	minLANMultipartChunkSize     = 256 * 1024      // 256 KiB min
+	maxLANMultipartChunkSize     = 16 * 1024 * 1024
+	maxLANMultipartChunks        = 65536
+	maxLANMultipartSessions      = 16
+	defaultMultipartIdleTimeout  = 2 * time.Minute
+	defaultMultipartJanitorTick  = 30 * time.Second
 )
 
 // TransferIngestor receives an incoming transfer stream.
@@ -22,20 +39,99 @@ type TransferIngestor interface {
 	Ingest(meta protocol.TransferMeta, r io.Reader) (int64, error)
 }
 
-// Server is the embedded LAN HTTPS receiver (GET /api/v1/lan/ping, POST /api/v1/lan/push, GET /api/v1/lan/clipboard).
+// CachedFileIngestor is optionally implemented by TransferIngestor (e.g., receiver.Aggregator)
+// to enable zero-copy preallocated random-offset writes for LAN multipart uploads.
+type CachedFileIngestor interface {
+	CreateCacheFile(batchID, filename string) (*os.File, string, error)
+	IngestCachedFile(meta protocol.TransferMeta, absPath string, size int64) error
+}
+
+type tunedTCPListener struct {
+	net.Listener
+}
+
+func (l *tunedTCPListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(lanTCPSocketBufBytes)
+		_ = tc.SetWriteBuffer(lanTCPSocketBufBytes)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+	return c, nil
+}
+
+type lanMultipartSession struct {
+	task           *transfer.Task
+	id             string
+	meta           protocol.TransferMeta
+	file           *os.File
+	filePath       string
+	isTempFallback bool
+	totalSize      int64
+	chunkSize      int64
+	chunkCount     int
+
+	mu            sync.Mutex
+	received      []bool
+	receivedCount int
+	lastActivity  time.Time
+
+	fileMu sync.RWMutex
+	closed bool
+}
+
+func (sess *lanMultipartSession) touch() {
+	sess.mu.Lock()
+	sess.lastActivity = time.Now()
+	sess.mu.Unlock()
+}
+
+func (sess *lanMultipartSession) abortAndRemove() {
+	sess.task.Finish(false)
+	sess.fileMu.Lock()
+	if !sess.closed {
+		sess.closed = true
+		if sess.file != nil {
+			_ = sess.file.Close()
+		}
+		if sess.filePath != "" {
+			_ = os.Remove(sess.filePath)
+		}
+	}
+	sess.fileMu.Unlock()
+}
+
+// Server is the embedded LAN HTTPS receiver (GET /api/v1/lan/ping, POST /api/v1/lan/push,
+// POST/PUT /api/v1/lan/multipart/*, GET /api/v1/lan/clipboard).
 type Server struct {
 	httpServer   *http.Server
 	listener     net.Listener
 	port         int
 	cert         *CertBundle
 	getConfig    func() config.Config
+	store        *config.Store
 	ingestor     TransferIngestor
 	clipMu       sync.RWMutex
-	getClipboard func() protocol.ClipboardSnapshot
+	getClipboard func(string, bool) protocol.ClipboardSnapshot
+
+	mpMu             sync.Mutex
+	mpSessions       map[string]*lanMultipartSession
+	mpIdleTimeout    time.Duration
+	mpJanitorTick    time.Duration
+	chunkBufPool     sync.Pool
+	stopJanitorCh    chan struct{}
+	janitorWakeCh    chan struct{}
+	janitorWG        sync.WaitGroup
+	closeJanitorOnce sync.Once
 }
 
 // StartServer starts the embedded HTTPS receiver on preferredPort (falling back to any free port if busy).
-func StartServer(preferredPort int, cert *CertBundle, getConfig func() config.Config, ingestor TransferIngestor) (*Server, error) {
+func StartServer(preferredPort int, cert *CertBundle, getConfig func() config.Config, ingestor TransferIngestor, stores ...*config.Store) (*Server, error) {
 	if cert == nil {
 		return nil, errors.New("TLS certificate bundle is required")
 	}
@@ -57,26 +153,56 @@ func StartServer(preferredPort int, cert *CertBundle, getConfig func() config.Co
 		Certificates: []tls.Certificate{cert.TLSCert},
 		MinVersion:   tls.VersionTLS12,
 	}
-	tlsLn := tls.NewListener(ln, tlsCfg)
+	tlsLn := tls.NewListener(&tunedTCPListener{Listener: ln}, tlsCfg)
 
 	s := &Server{
-		listener:  tlsLn,
-		port:      tcpAddr.Port,
-		cert:      cert,
-		getConfig: getConfig,
-		ingestor:  ingestor,
+		listener:      tlsLn,
+		port:          tcpAddr.Port,
+		cert:          cert,
+		getConfig:     getConfig,
+		ingestor:      ingestor,
+		mpSessions:    make(map[string]*lanMultipartSession),
+		mpIdleTimeout: defaultMultipartIdleTimeout,
+		mpJanitorTick: defaultMultipartJanitorTick,
+		stopJanitorCh: make(chan struct{}),
+		janitorWakeCh: make(chan struct{}, 1),
+		chunkBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, defaultLANMultipartChunkSize)
+				return &b
+			},
+		},
 	}
 
 	mux := http.NewServeMux()
+	if len(stores) > 0 && stores[0] != nil {
+		s.store = stores[0]
+		mux.HandleFunc("POST "+PeerRoutePath, s.handlePeerRoute)
+	}
 	mux.HandleFunc("/api/v1/lan/ping", s.handlePing)
+	mux.HandleFunc("POST /api/v1/lan/control", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.authenticate(r); !ok {
+			w.WriteHeader(401)
+			return
+		}
+		transfer.LANControl(w, r)
+		s.sweepExpiredMultipartSessions()
+	})
 	mux.HandleFunc("/api/v1/lan/push", s.handlePush)
 	mux.HandleFunc("/api/v1/lan/clipboard", s.handleClipboardPull)
+	mux.HandleFunc("/api/v1/lan/multipart/init", s.handleMultipartInit)
+	mux.HandleFunc("/api/v1/lan/multipart/", s.handleMultipartSubroute)
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		// Keep LAN HTTPS on HTTP/1.1 so parallel multipart workers always get independent TCP sockets.
+		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 	}
+
+	s.janitorWG.Add(1)
+	go s.multipartJanitor()
 
 	go func() {
 		_ = s.httpServer.Serve(tlsLn)
@@ -96,15 +222,95 @@ func (s *Server) CertFingerprint() string {
 }
 
 // SetClipboardProvider sets the on-demand local clipboard reader used by GET /api/v1/lan/clipboard.
-func (s *Server) SetClipboardProvider(fn func() protocol.ClipboardSnapshot) {
+func (s *Server) SetClipboardProvider(fn func(string, bool) protocol.ClipboardSnapshot) {
 	s.clipMu.Lock()
 	defer s.clipMu.Unlock()
 	s.getClipboard = fn
 }
 
-// Close gracefully shuts down the LAN HTTPS server.
+// Close gracefully shuts down the LAN HTTPS server and cleans up any unfinished multipart sessions.
 func (s *Server) Close(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	s.closeJanitorOnce.Do(func() {
+		close(s.stopJanitorCh)
+		s.janitorWG.Wait()
+		s.mpMu.Lock()
+		sessions := make([]*lanMultipartSession, 0, len(s.mpSessions))
+		for id, sess := range s.mpSessions {
+			sessions = append(sessions, sess)
+			delete(s.mpSessions, id)
+		}
+		s.mpMu.Unlock()
+		for _, sess := range sessions {
+			sess.abortAndRemove()
+		}
+	})
+	return err
+}
+
+// ActiveMultipartSessions returns the number of currently active incomplete LAN multipart sessions.
+func (s *Server) ActiveMultipartSessions() int {
+	s.mpMu.Lock()
+	defer s.mpMu.Unlock()
+	return len(s.mpSessions)
+}
+
+func (s *Server) setMultipartIdleConfigForTest(idleTimeout, tickInterval time.Duration) {
+	s.mpMu.Lock()
+	if idleTimeout > 0 {
+		s.mpIdleTimeout = idleTimeout
+	}
+	if tickInterval > 0 {
+		s.mpJanitorTick = tickInterval
+	}
+	s.mpMu.Unlock()
+	select {
+	case s.janitorWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) multipartJanitor() {
+	defer s.janitorWG.Done()
+	for {
+		s.mpMu.Lock()
+		tick := s.mpJanitorTick
+		s.mpMu.Unlock()
+		if tick <= 0 {
+			tick = defaultMultipartJanitorTick
+		}
+		timer := time.NewTimer(tick)
+		select {
+		case <-s.stopJanitorCh:
+			timer.Stop()
+			return
+		case <-s.janitorWakeCh:
+			timer.Stop()
+			s.sweepExpiredMultipartSessions()
+		case <-timer.C:
+			s.sweepExpiredMultipartSessions()
+		}
+	}
+}
+
+func (s *Server) sweepExpiredMultipartSessions() {
+	now := time.Now()
+	s.mpMu.Lock()
+	timeout := s.mpIdleTimeout
+	var expired []*lanMultipartSession
+	for id, sess := range s.mpSessions {
+		sess.mu.Lock()
+		idle := now.Sub(sess.lastActivity)
+		sess.mu.Unlock()
+		if sess.task.State() == transfer.Cancelled || (idle > timeout && !sess.task.Held()) {
+			expired = append(expired, sess)
+			delete(s.mpSessions, id)
+		}
+	}
+	s.mpMu.Unlock()
+	for _, sess := range expired {
+		sess.abortAndRemove()
+	}
 }
 
 func (s *Server) authenticate(r *http.Request) (config.Config, bool) {
@@ -114,6 +320,35 @@ func (s *Server) authenticate(r *http.Request) (config.Config, bool) {
 	}
 	got := protocol.BearerToken(r.Header.Get("Authorization"))
 	return cfg, protocol.ConstantTimeTokenEqual(got, cfg.Token)
+}
+
+// PeerRoute is a control-plane exchange, independent of LAN file permissions.
+const PeerRoutePath = "/api/v1/routes/peer"
+
+type PeerRoute struct {
+	Device string        `json:"device"`
+	Target string        `json:"target"`
+	Policy config.Policy `json:"policy"`
+}
+
+func (s *Server) handlePeerRoute(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{Code: "UNAUTHORIZED"})
+		return
+	}
+	var msg PeerRoute
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
+	if err != nil || json.Unmarshal(body, &msg) != nil || msg.Target != cfg.DeviceID ||
+		strings.TrimSpace(msg.Device) == "" || msg.Device == cfg.DeviceID || len(msg.Device) > 160 || strings.ContainsRune(msg.Device, 0) {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{Code: "INVALID_PEER"})
+		return
+	}
+	if err := s.store.MergePolicy(msg.Device, msg.Policy); err != nil {
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{Code: "ROUTE_SYNC_FAILED"})
+		return
+	}
+	writeJSON(w, http.StatusOK, PeerRoute{Device: cfg.DeviceID, Target: msg.Device, Policy: s.store.PeerPolicy(msg.Device)})
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -146,12 +381,18 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta, err := protocol.ParseTransferMetaFromHeaders(r.Header, protocol.ModeLAN)
+	if err == nil && !s.getConfig().Accept(meta.FromDeviceID, meta.BatchID, meta.BatchTotal, config.Local) {
+		writeJSON(w, 409, protocol.ErrorResponse{Code: "ROUTE_DISABLED", Error: "局域网已关闭或通道待同步"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_HEADERS", Error: err.Error()})
 		return
 	}
 
-	written, err := s.ingestor.Ingest(meta, r.Body)
+	task := transfer.Incoming(meta)
+	written, err := s.ingestor.Ingest(meta, task.Reader(r.Context(), r.Body))
+	task.Finish(err == nil)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: err.Error()})
 		return
@@ -180,7 +421,7 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 
 	snap := protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
 	if provider != nil {
-		snap = provider()
+		snap = provider(r.Header.Get(protocol.HeaderFromID), true)
 	}
 	mimeType := snap.MimeType
 	if mimeType == "" {
@@ -206,6 +447,329 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(snap.Body)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(snap.Body)
+}
+
+func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "POST required"})
+		return
+	}
+	_, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{OK: false, Code: "UNAUTHORIZED", Error: "invalid or missing bearer token"})
+		return
+	}
+
+	meta, err := protocol.ParseTransferMetaFromHeaders(r.Header, protocol.ModeLAN)
+	if err == nil && !s.getConfig().Accept(meta.FromDeviceID, meta.BatchID, meta.BatchTotal, config.Local) {
+		writeJSON(w, 409, protocol.ErrorResponse{Code: "ROUTE_DISABLED", Error: "局域网已关闭或通道待同步"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_HEADERS", Error: err.Error()})
+		return
+	}
+	if meta.Kind == protocol.KindText {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_KIND", Error: "multipart is not supported for text transfers"})
+		return
+	}
+	if meta.Size <= 0 {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_SIZE", Error: "positive X-AirClip-Size is required"})
+		return
+	}
+
+	chunkSize := defaultLANMultipartChunkSize
+	if raw := strings.TrimSpace(r.Header.Get(protocol.HeaderChunkSize)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			chunkSize = parsed
+		}
+	}
+	if chunkSize < minLANMultipartChunkSize {
+		chunkSize = minLANMultipartChunkSize
+	}
+	if chunkSize > maxLANMultipartChunkSize {
+		chunkSize = maxLANMultipartChunkSize
+	}
+
+	chunkCount64 := (meta.Size + int64(chunkSize) - 1) / int64(chunkSize)
+	if chunkCount64 < 1 || chunkCount64 > maxLANMultipartChunks {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_CHUNK_COUNT", Error: "chunk count out of bounds"})
+		return
+	}
+	chunkCount := int(chunkCount64)
+
+	s.mpMu.Lock()
+	activeCount := len(s.mpSessions)
+	s.mpMu.Unlock()
+	if activeCount >= maxLANMultipartSessions {
+		writeJSON(w, http.StatusTooManyRequests, protocol.ErrorResponse{OK: false, Code: "TOO_MANY_SESSIONS", Error: "too many active LAN multipart sessions"})
+		return
+	}
+
+	var f *os.File
+	var absPath string
+	var isTempFallback bool
+	if cached, ok := s.ingestor.(CachedFileIngestor); ok {
+		f, absPath, err = cached.CreateCacheFile(meta.BatchID, meta.Filename)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "CREATE_CACHE_FAILED", Error: err.Error()})
+			return
+		}
+	} else {
+		f, err = os.CreateTemp("", "airclip-lan-mp-*")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "CREATE_TEMP_FAILED", Error: err.Error()})
+			return
+		}
+		absPath = f.Name()
+		isTempFallback = true
+	}
+
+	if err := f.Truncate(meta.Size); err != nil {
+		_ = f.Close()
+		_ = os.Remove(absPath)
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "PREALLOC_FAILED", Error: err.Error()})
+		return
+	}
+
+	transferID := "lanmp_" + randomHex(8)
+	meta.TransferID = transferID
+	sess := &lanMultipartSession{
+		id:             transferID,
+		meta:           meta,
+		file:           f,
+		filePath:       absPath,
+		isTempFallback: isTempFallback,
+		totalSize:      meta.Size,
+		chunkSize:      int64(chunkSize),
+		chunkCount:     chunkCount,
+		received:       make([]bool, chunkCount),
+		lastActivity:   time.Now(),
+	}
+
+	s.mpMu.Lock()
+	if len(s.mpSessions) >= maxLANMultipartSessions {
+		s.mpMu.Unlock()
+		sess.abortAndRemove()
+		writeJSON(w, http.StatusTooManyRequests, protocol.ErrorResponse{OK: false, Code: "TOO_MANY_SESSIONS", Error: "too many active LAN multipart sessions"})
+		return
+	}
+	sess.task = transfer.Incoming(meta)
+	s.mpSessions[transferID] = sess
+	s.mpMu.Unlock()
+
+	writeJSON(w, http.StatusOK, protocol.MultipartInitResponse{
+		OK:         true,
+		TransferID: transferID,
+		Mode:       protocol.ModeLAN,
+		ChunkSize:  chunkSize,
+		ChunkCount: chunkCount,
+	})
+}
+
+func (s *Server) handleMultipartSubroute(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/lan/multipart/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		writeJSON(w, http.StatusNotFound, protocol.ErrorResponse{OK: false, Code: "NOT_FOUND", Error: "invalid multipart path"})
+		return
+	}
+	transferID, err := url.PathUnescape(parts[0])
+	if err != nil || strings.TrimSpace(transferID) == "" {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_TRANSFER_ID", Error: "invalid transfer id"})
+		return
+	}
+	if parts[1] == "complete" {
+		s.handleMultipartComplete(w, r, transferID)
+		return
+	}
+	chunkIdx, err := strconv.Atoi(parts[1])
+	if err != nil || chunkIdx < 0 {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_CHUNK_INDEX", Error: "invalid chunk index"})
+		return
+	}
+	s.handleMultipartChunk(w, r, transferID, chunkIdx)
+}
+
+func (s *Server) handleMultipartChunk(w http.ResponseWriter, r *http.Request, transferID string, chunkIdx int) {
+	if r.Method != http.MethodPut {
+		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "PUT required"})
+		return
+	}
+	_, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{OK: false, Code: "UNAUTHORIZED", Error: "invalid or missing bearer token"})
+		return
+	}
+
+	s.mpMu.Lock()
+	sess, exists := s.mpSessions[transferID]
+	s.mpMu.Unlock()
+	if !exists {
+		writeJSON(w, http.StatusNotFound, protocol.ErrorResponse{OK: false, Code: "SESSION_NOT_FOUND", Error: "multipart session not found or expired"})
+		return
+	}
+	if chunkIdx < 0 || chunkIdx >= sess.chunkCount {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{OK: false, Code: "INVALID_CHUNK_INDEX", Error: "chunk index out of range"})
+		return
+	}
+
+	offset := int64(chunkIdx) * sess.chunkSize
+	expectedLen := sess.chunkSize
+	if offset+expectedLen > sess.totalSize {
+		expectedLen = sess.totalSize - offset
+	}
+	sess.touch()
+
+	// Read and TLS-decrypt the entire chunk lock-free so multiple connections scale across CPU cores.
+	var pooled *[]byte
+	var buf []byte
+	if expectedLen == defaultLANMultipartChunkSize {
+		pooled = s.chunkBufPool.Get().(*[]byte)
+		buf = *pooled
+	} else {
+		buf = make([]byte, expectedLen)
+	}
+	defer func() {
+		if pooled != nil {
+			s.chunkBufPool.Put(pooled)
+		}
+	}()
+
+	n, readErr := io.ReadFull(r.Body, buf)
+	if readErr != nil || int64(n) != expectedLen {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{
+			OK:    false,
+			Code:  "CHUNK_SIZE_MISMATCH",
+			Error: fmt.Sprintf("chunk %d expected %d bytes, got %d", chunkIdx, expectedLen, n),
+		})
+		return
+	}
+	var extra [1]byte
+	if en, _ := r.Body.Read(extra[:]); en > 0 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{
+			OK:    false,
+			Code:  "CHUNK_SIZE_MISMATCH",
+			Error: fmt.Sprintf("chunk %d exceeded expected %d bytes", chunkIdx, expectedLen),
+		})
+		return
+	}
+
+	// Single direct WriteAt per chunk; RLock protects against concurrent Close() during complete/janitor.
+	sess.fileMu.RLock()
+	if sess.closed {
+		sess.fileMu.RUnlock()
+		writeJSON(w, http.StatusNotFound, protocol.ErrorResponse{OK: false, Code: "SESSION_NOT_FOUND", Error: "multipart session already closed"})
+		return
+	}
+	nw, werr := sess.file.WriteAt(buf[:n], offset)
+	sess.fileMu.RUnlock()
+	if werr != nil || int64(nw) != expectedLen {
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "WRITE_FAILED", Error: fmt.Sprintf("write chunk %d failed: %v", chunkIdx, werr)})
+		return
+	}
+
+	sess.mu.Lock()
+	if !sess.received[chunkIdx] {
+		sess.task.Add(expectedLen)
+		sess.received[chunkIdx] = true
+		sess.receivedCount++
+	}
+	sess.lastActivity = time.Now()
+	sess.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, protocol.MultipartChunkResponse{
+		OK:         true,
+		ChunkIndex: chunkIdx,
+		Bytes:      expectedLen,
+	})
+}
+
+func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request, transferID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "POST required"})
+		return
+	}
+	_, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{OK: false, Code: "UNAUTHORIZED", Error: "invalid or missing bearer token"})
+		return
+	}
+
+	s.mpMu.Lock()
+	sess, exists := s.mpSessions[transferID]
+	if !exists {
+		s.mpMu.Unlock()
+		writeJSON(w, http.StatusNotFound, protocol.ErrorResponse{OK: false, Code: "SESSION_NOT_FOUND", Error: "multipart session not found or expired"})
+		return
+	}
+	sess.mu.Lock()
+	receivedCount := sess.receivedCount
+	sess.mu.Unlock()
+	if receivedCount < sess.chunkCount {
+		s.mpMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{
+			OK:    false,
+			Code:  "INCOMPLETE_CHUNKS",
+			Error: fmt.Sprintf("received %d of %d chunks", receivedCount, sess.chunkCount),
+		})
+		return
+	}
+	delete(s.mpSessions, transferID)
+	s.mpMu.Unlock()
+
+	committed := false
+	defer func() { sess.task.Finish(committed) }()
+	if err := sess.task.Wait(r.Context()); err != nil {
+		sess.abortAndRemove()
+		w.WriteHeader(409)
+		return
+	}
+	sess.fileMu.Lock()
+	sess.closed = true
+	closeErr := sess.file.Close()
+	sess.fileMu.Unlock()
+	if closeErr != nil {
+		_ = os.Remove(sess.filePath)
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "COMPLETE_FAILED", Error: closeErr.Error()})
+		return
+	}
+
+	var deliverErr error
+	if !sess.isTempFallback {
+		cached := s.ingestor.(CachedFileIngestor)
+		deliverErr = cached.IngestCachedFile(sess.meta, sess.filePath, sess.totalSize)
+	} else {
+		f, err := os.Open(sess.filePath)
+		if err != nil {
+			deliverErr = err
+		} else {
+			_, deliverErr = s.ingestor.Ingest(sess.meta, f)
+			_ = f.Close()
+		}
+		_ = os.Remove(sess.filePath)
+	}
+	if deliverErr != nil {
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: deliverErr.Error()})
+		return
+	}
+
+	committed = true
+	writeJSON(w, http.StatusOK, protocol.RelayPushResponse{
+		OK:         true,
+		TransferID: transferID,
+		Mode:       protocol.ModeLAN,
+		Bytes:      sess.totalSize,
+	})
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

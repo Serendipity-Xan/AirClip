@@ -38,22 +38,24 @@ var errReceiverTimeout = errors.New("receiver did not claim stream in time")
 
 // Server implements the AirClip HTTP REST and WebSocket signaling/relay API.
 type Server struct {
-	cfg              *config.Config
-	devices          *store.DeviceStore
-	offline          *store.OfflineStore
-	hub              *relay.Hub
-	logger           *slog.Logger
-	handler          http.Handler
-	upgrader         websocket.Upgrader
+	configMu             sync.Mutex
+	controls             controlStore
+	cfg                  *config.Config
+	devices              *store.DeviceStore
+	offline              *store.OfflineStore
+	hub                  *relay.Hub
+	logger               *slog.Logger
+	handler              http.Handler
+	upgrader             websocket.Upgrader
 	receiverTimeout      time.Duration
 	p2pOfferTimeout      time.Duration
 	clipboardPullTimeout time.Duration
 	cleanInterval        time.Duration
-	multipartMu      sync.Mutex
-	multipart        map[string]*multipartSession
-	multipartIdleTTL time.Duration
-	shutdownCh       chan struct{}
-	shutdownOnce     sync.Once
+	multipartMu          sync.Mutex
+	multipart            map[string]*multipartSession
+	multipartIdleTTL     time.Duration
+	shutdownCh           chan struct{}
+	shutdownOnce         sync.Once
 }
 
 // NewServer constructs a fully wired AirClip server with persistent stores.
@@ -67,29 +69,35 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("init device store: %w", err)
 	}
 
+	// Read a persisted TTL before opening the store, which sweeps files on startup.
+	ttl := cfg.OfflineTTL
+	var runtimeCfg persistedRuntimeConfig
+	if raw, e := os.ReadFile(filepath.Join(cfg.DataDir, "server_config.json")); e == nil && json.Unmarshal(raw, &runtimeCfg) == nil && validTTL(runtimeCfg.OfflineTTLSeconds) {
+		ttl = time.Duration(runtimeCfg.OfflineTTLSeconds) * time.Second
+	}
 	offlineStore, err := store.NewOfflineStore(
 		cfg.DataDir,
 		cfg.MaxOfflineFileBytes,
 		cfg.MaxOfflineTotalBytes,
-		cfg.OfflineTTL,
+		ttl,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("init offline store: %w", err)
 	}
 
 	s := &Server{
-		cfg:              cfg,
-		devices:          deviceStore,
-		offline:          offlineStore,
-		hub:              relay.NewHub(),
-		logger:           logger,
+		cfg:                  cfg,
+		devices:              deviceStore,
+		offline:              offlineStore,
+		hub:                  relay.NewHub(),
+		logger:               logger,
 		receiverTimeout:      DefaultReceiverTimeout,
 		p2pOfferTimeout:      DefaultP2POfferTimeout,
 		clipboardPullTimeout: DefaultClipboardPullTimeout,
 		cleanInterval:        DefaultCleanInterval,
-		multipart:        make(map[string]*multipartSession),
-		multipartIdleTTL: DefaultMultipartIdleTTL,
-		shutdownCh:       make(chan struct{}),
+		multipart:            make(map[string]*multipartSession),
+		multipartIdleTTL:     DefaultMultipartIdleTTL,
+		shutdownCh:           make(chan struct{}),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -101,6 +109,7 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("POST /api/v1/routes", s.requireAuth(s.syncRoutes))
 	mux.HandleFunc("GET /api/v1/server/config", s.requireAuth(s.handleGetServerConfig))
 	mux.HandleFunc("PUT /api/v1/server/config", s.requireAuth(s.handleUpdateServerConfig))
 	mux.HandleFunc("POST /api/v1/devices/register", s.requireAuth(s.handleRegisterDevice))
@@ -109,10 +118,13 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("POST /api/v1/p2p/offer", s.requireAuth(s.handleP2POffer))
 	mux.HandleFunc("POST /api/v1/clipboard/pull", s.requireAuth(s.handleClipboardPull))
 	mux.HandleFunc("POST /api/v1/clipboard/pull/{request_id}", s.requireAuth(s.handleClipboardPullRespond))
+	mux.HandleFunc("POST /api/v1/relay/control", s.requireAuth(s.handleControl))
 	mux.HandleFunc("POST /api/v1/relay/push", s.requireAuth(s.handleRelayPush))
 	mux.HandleFunc("POST /api/v1/relay/multipart/init", s.requireAuth(s.handleMultipartInit))
 	mux.HandleFunc("PUT /api/v1/relay/multipart/{transfer_id}/{chunk_index}", s.requireAuth(s.handleMultipartChunk))
 	mux.HandleFunc("POST /api/v1/relay/multipart/{transfer_id}/complete", s.requireAuth(s.handleMultipartComplete))
+	mux.HandleFunc("GET /api/v1/relay/outgoing", s.requireAuth(s.handleOutgoing))
+	mux.HandleFunc("DELETE /api/v1/relay/outgoing/{transfer_id}", s.requireAuth(s.handleRevoke))
 	mux.HandleFunc("GET /api/v1/relay/pending", s.requireAuth(s.handleRelayPending))
 	mux.HandleFunc("GET /api/v1/relay/pull/{transfer_id}", s.requireAuth(s.handleRelayPull))
 	mux.HandleFunc("DELETE /api/v1/relay/ack/{transfer_id}", s.requireAuth(s.handleRelayAck))
@@ -275,7 +287,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func validTTL(sec int64) bool { return sec > 0 && sec <= int64((1<<63-1)/time.Second) }
+
 type persistedRuntimeConfig struct {
+	OfflineTTLSeconds    int64 `json:"offline_ttl_seconds,omitempty"`
 	MaxOfflineFileBytes  int64 `json:"max_offline_file_bytes"`
 	MaxOfflineTotalBytes int64 `json:"max_offline_total_bytes"`
 }
@@ -303,8 +318,9 @@ func (s *Server) loadPersistedRuntimeConfig() {
 	s.offline.SetLimits(pc.MaxOfflineFileBytes, total)
 }
 
-func (s *Server) savePersistedRuntimeConfig(maxFileBytes, maxTotalBytes int64) error {
+func (s *Server) savePersistedRuntimeConfig(maxFileBytes, maxTotalBytes, ttl int64) error {
 	data, err := json.MarshalIndent(persistedRuntimeConfig{
+		OfflineTTLSeconds:    ttl,
 		MaxOfflineFileBytes:  maxFileBytes,
 		MaxOfflineTotalBytes: maxTotalBytes,
 	}, "", "  ")
@@ -331,7 +347,7 @@ func (s *Server) currentServerConfigResponse() protocol.ServerConfigResponse {
 		MinOfflineMB:         config.MinOfflineMB,
 		MaxOfflineFileBytes:  maxFile,
 		MaxOfflineTotalBytes: maxTotal,
-		OfflineTTLSeconds:    int64(s.cfg.OfflineTTL / time.Second),
+		OfflineTTLSeconds:    int64(s.offline.TTL() / time.Second),
 	}
 }
 
@@ -371,12 +387,22 @@ func (s *Server) handleUpdateServerConfig(w http.ResponseWriter, r *http.Request
 		maxTotalBytes = config.ComputeDefaultTotalBytes(maxFileBytes)
 	}
 
-	s.offline.SetLimits(maxFileBytes, maxTotalBytes)
-	if err := s.savePersistedRuntimeConfig(maxFileBytes, maxTotalBytes); err != nil {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	ttl := req.OfflineTTLSeconds
+	if ttl == 0 {
+		ttl = int64(s.offline.TTL() / time.Second)
+	} else if !validTTL(ttl) {
+		writeError(w, 400, protocol.ErrCodeBadRequest, "invalid retention")
+		return
+	}
+	if err := s.savePersistedRuntimeConfig(maxFileBytes, maxTotalBytes, ttl); err != nil {
 		s.logger.Error("failed to persist server_config.json", "err", err)
 		writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to save server config")
 		return
 	}
+	s.offline.SetLimits(maxFileBytes, maxTotalBytes)
+	s.offline.SetTTL(time.Duration(ttl) * time.Second)
 	s.logger.Info("updated offline buffer config", "max_offline_mb", req.MaxOfflineMB, "max_total_mb", maxTotalBytes/(1024*1024))
 	writeJSON(w, http.StatusOK, s.currentServerConfigResponse())
 }
@@ -909,17 +935,23 @@ func (s *Server) handleRelayPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Fallback to offline spool files.
-	meta, f, err := s.offline.Open(transferID)
+	// 2. Fallback to offline spool files with exclusive pull lease so concurrent
+	// pull/pending requests never deliver duplicate copies of the same transfer.
+	meta, f, release, err := s.offline.ClaimOpen(transferID)
 	if err != nil {
 		if errors.Is(err, store.ErrOfflineNotFound) {
 			writeError(w, http.StatusNotFound, protocol.ErrCodeTransferNotFound, "transfer not found")
+			return
+		}
+		if errors.Is(err, store.ErrOfflineInProgress) {
+			writeError(w, http.StatusConflict, protocol.ErrCodeTransferInProgress, "transfer is already being pulled")
 			return
 		}
 		s.logger.Error("failed to open offline transfer", "transfer_id", transferID, "err", err)
 		writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to read offline transfer")
 		return
 	}
+	defer release()
 	defer func() { _ = f.Close() }()
 
 	protocol.WriteTransferHeaders(w.Header(), meta)
@@ -946,6 +978,9 @@ func parsePushHeaders(r *http.Request) (protocol.TransferMeta, error) {
 	}
 
 	fromID := strings.TrimSpace(h.Get(protocol.HeaderFromID))
+	if fromID == toID {
+		return protocol.TransferMeta{}, errors.New("cannot send to self")
+	}
 	fromName := protocol.DecodeHeaderValue(strings.TrimSpace(h.Get(protocol.HeaderFromName)))
 	if fromName == "" {
 		fromName = fromID

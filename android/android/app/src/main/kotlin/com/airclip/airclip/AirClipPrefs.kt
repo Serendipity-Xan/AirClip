@@ -8,17 +8,22 @@ import org.json.JSONArray
 import java.security.SecureRandom
 
 class AirClipPrefs(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun loadConfig(): AirClipConfig {
-        var deviceId = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty()
-        if (deviceId.isEmpty()) {
-            deviceId = generateAndroidDeviceId()
-            prefs.edit().putString(KEY_DEVICE_ID, deviceId).apply()
+        val deviceId = synchronized(AirClipPrefs::class.java) {
+            prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty().ifEmpty {
+                generateAndroidDeviceId().also { prefs.edit().putString(KEY_DEVICE_ID, it).apply() }
+            }
         }
         val defaultName = buildDefaultDeviceName()
         val deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName)?.ifBlank { defaultName } ?: defaultName
+
+        val rawAllowLan = prefs.getBoolean(KEY_ALLOW_LAN, true)
+        val rawAllowVps = prefs.getBoolean(KEY_ALLOW_VPS, true)
+        val safeAllowLan = if (!rawAllowLan && !rawAllowVps) true else rawAllowLan
 
         return AirClipConfig(
             deviceId = deviceId,
@@ -26,7 +31,7 @@ class AirClipPrefs(context: Context) {
             serverUrl = prefs.getString(KEY_SERVER_URL, "")?.trim()?.trimEnd('/').orEmpty(),
             token = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty(),
             manualLanAddr = prefs.getString(KEY_MANUAL_LAN_ADDR, "")?.trim().orEmpty(),
-            defaultTargetId = prefs.getString(KEY_DEFAULT_TARGET_ID, "")?.trim().orEmpty(),
+            defaultTargetId = prefs.getString(KEY_DEFAULT_TARGET_ID, "")?.trim().orEmpty().takeUnless { it == deviceId }.orEmpty(),
             askWhenMultiple = prefs.getBoolean(KEY_ASK_WHEN_MULTIPLE, true),
             lanProbeTimeoutMs = prefs.getInt(KEY_LAN_PROBE_TIMEOUT_MS, 300).coerceIn(100, 3000),
             excludeFromRecents = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false),
@@ -37,11 +42,21 @@ class AirClipPrefs(context: Context) {
                 .let { if (it in setOf(0, 15, 30)) it else 0 },
             clipboardSyncEnabled = prefs.getBoolean(KEY_CLIPBOARD_SYNC_ENABLED, false),
             relayMaxThreads = prefs.getInt(KEY_RELAY_MAX_THREADS, AirClipNet.MULTIPART_DEFAULT_WORKERS)
-                .coerceIn(AirClipNet.MULTIPART_MIN_WORKERS, AirClipNet.MULTIPART_MAX_WORKERS)
+                .coerceIn(AirClipNet.MULTIPART_MIN_WORKERS, AirClipNet.MULTIPART_MAX_WORKERS),
+            allowLan = safeAllowLan,
+            allowVps = rawAllowVps,
+            routes = Routes.decode(prefs.getString("pair_routes", null), deviceId),
+            disconnected = prefs.getBoolean("disconnected",false)
         )
     }
 
+    fun saveRoutes(routes:Map<String,PairRoute>) {
+        val data=org.json.JSONObject()
+        routes.forEach { (id,row)->data.put(id,row.json()) }
+        check(prefs.edit().putString("pair_routes",data.toString()).commit())
+    }
     fun saveConfig(updates: Map<String, Any?>): AirClipConfig {
+        (updates["disconnected"] as? Boolean)?.let {prefs.edit().putBoolean("disconnected",it).apply()}
         val current = loadConfig()
         val editor = prefs.edit()
         if (updates.containsKey("device_name")) {
@@ -136,6 +151,15 @@ class AirClipPrefs(context: Context) {
                 )
             }
         }
+        if (updates.containsKey("allow_lan") || updates.containsKey("allow_vps")) {
+            var nextAllowLan = (updates["allow_lan"] as? Boolean) ?: current.allowLan
+            val nextAllowVps = (updates["allow_vps"] as? Boolean) ?: current.allowVps
+            if (!nextAllowLan && !nextAllowVps) {
+                nextAllowLan = true
+            }
+            editor.putBoolean(KEY_ALLOW_LAN, nextAllowLan)
+            editor.putBoolean(KEY_ALLOW_VPS, nextAllowVps)
+        }
         editor.apply()
         return loadConfig()
     }
@@ -171,9 +195,16 @@ class AirClipPrefs(context: Context) {
     fun isExcludeFromRecents(): Boolean = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
 
     fun applyPairing(payload: PairingPayload): AirClipConfig {
+        val selfId=loadConfig().deviceId
+        require(payload.targetId.trim()!=selfId) {"不能与本机配对"}
         val editor = prefs.edit()
         // Always write serverUrl (including empty string) so scanning a pure-LAN QR cleanly clears old serverUrl.
-        editor.putString(KEY_SERVER_URL, payload.serverUrl.trim().trimEnd('/'))
+        val normalizedUrl = payload.serverUrl.trim().trimEnd('/')
+        editor.putString(KEY_SERVER_URL, normalizedUrl)
+        if (normalizedUrl.isEmpty()) {
+            // Pure-LAN QR pairing must guarantee LAN channel is enabled.
+            editor.putBoolean(KEY_ALLOW_LAN, true)
+        }
         if (payload.token.isNotBlank()) {
             editor.putString(KEY_TOKEN, payload.token.trim())
         }
@@ -231,16 +262,38 @@ class AirClipPrefs(context: Context) {
     }
 
     fun getRemoteDevices(): List<DeviceInfo> {
-        val selfId = loadConfig().deviceId
-        return getCachedDevices().filter { it.deviceId.isNotBlank() && it.deviceId != selfId }
+        val cfg = loadConfig()
+        val recent = System.currentTimeMillis()-prefs.getLong("peers_updated",0L) in 0..60000L
+        val devices = getCachedDevices().map { if(recent) it else it.copy(online=false,lanReachable=false) }
+        return candidates(devices,cfg)
+    }
+
+    fun candidates(devices:List<DeviceInfo>, cfg: AirClipConfig):List<DeviceInfo> = devices.distinctBy { it.deviceId }.filter {
+        it.deviceId.isNotBlank() && it.deviceId != cfg.deviceId && (it.online || it.lanReachable || cfg.routes[it.deviceId]?.address?.isNotBlank()==true || it.deviceId == cfg.defaultTargetId || prefs.getBoolean("keep_"+it.deviceId,false))
+    }.map { d -> d.copy(name=prefs.getString("alias_"+d.deviceId,null)?.takeIf {it.isNotBlank()} ?: d.name) }
+
+    fun managedDevices():List<Map<String,Any?>> {
+        val cfg=loadConfig()
+        return getCachedDevices().filter {it.deviceId != cfg.deviceId}.distinctBy{it.deviceId}.map {d -> d.toMap()+mapOf("alias" to prefs.getString("alias_"+d.deviceId,""), "keep" to (prefs.getBoolean("keep_"+d.deviceId,false) || cfg.defaultTargetId==d.deviceId))}
+    }
+
+    fun editDevice(id:String, alias:String, keep:Boolean) {
+        val cfg=loadConfig()
+        if(id.isBlank() || id==cfg.deviceId) return
+        val edit=prefs.edit().putString("alias_"+id,alias.trim().take(48)).putBoolean("keep_"+id,keep)
+        if(!keep && cfg.defaultTargetId==id) edit.remove(KEY_DEFAULT_TARGET_ID)
+        edit.apply()
     }
 
     fun saveCachedDevices(devices: List<DeviceInfo>) {
         val arr = JSONArray()
+        val self = loadConfig().deviceId
+        val seen = mutableSetOf(self)
         for (d in devices) {
-            if (d.deviceId.isNotBlank()) arr.put(d.toJson())
+            if (d.deviceId.isNotBlank() && seen.add(d.deviceId)) arr.put(d.toJson())
         }
-        prefs.edit().putString(KEY_CACHED_DEVICES, arr.toString()).apply()
+        for(d in getCachedDevices()) if(seen.add(d.deviceId)) arr.put(d.copy(online=false,lanReachable=false).toJson())
+        prefs.edit().putLong("peers_updated",System.currentTimeMillis()).putString(KEY_CACHED_DEVICES, arr.toString()).apply()
     }
 
     fun getHistory(): List<TransferHistoryEntry> {
@@ -290,6 +343,8 @@ class AirClipPrefs(context: Context) {
         private const val KEY_RECEIVER_AUTO_SLEEP_MINUTES = "receiver_auto_sleep_minutes"
         private const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
         private const val KEY_RELAY_MAX_THREADS = "relay_max_threads"
+        private const val KEY_ALLOW_LAN = "allow_lan"
+        private const val KEY_ALLOW_VPS = "allow_vps"
         private const val KEY_LAST_SYNCED_CLIP_HASH = "last_synced_clip_hash"
         private const val KEY_LAST_REMOTE_CLIP_HASH = "last_remote_clip_hash"
         private const val KEY_LAST_REMOTE_CLIP_TS = "last_remote_clip_ts"

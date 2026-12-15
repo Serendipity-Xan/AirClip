@@ -45,7 +45,7 @@ object AirClipClipboardSync {
         preferredTargetId: String?,
         postNotification: Boolean = false
     ): ClipboardActionOutcome {
-        val config = prefs.loadConfig()
+        var config = prefs.loadConfig()
         if (!config.isConfigured) {
             return ClipboardActionOutcome(
                 ok = false,
@@ -56,11 +56,25 @@ object AirClipClipboardSync {
             )
         }
 
+        val isForceVpsMissingServer = config.routes.isEmpty() && !config.allowLan && config.allowVps && config.serverUrl.isBlank()
+        if (isForceVpsMissingServer) {
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "pull",
+                kind = "error",
+                message = "强制 VPS 模式需要先配置服务器地址",
+                error = "强制 VPS 模式需要先配置服务器地址"
+            )
+        }
+
+        val useLan = config.effectiveLanEnabled
+
         val resolved = resolveTargetAndRoute(config, prefs, preferredTargetId)
+        config = prefs.loadConfig()
         val serverBase = config.normalizedServerUrl()
 
         if (resolved == null) {
-            if (serverBase.isNotEmpty()) {
+            if (config.effectiveVpsEnabled && (preferredTargetId.isNullOrBlank() || config.allowed(preferredTargetId) and RELAY != 0)) {
                 val pending = AirClipNet.pullPendingItems(context, prefs, postNotification = postNotification)
                 if (pending.pulledCount > 0) {
                     return ClipboardActionOutcome(
@@ -73,39 +87,50 @@ object AirClipClipboardSync {
                     )
                 }
             }
+            val errMsg = if (!config.allowVps) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                "未发现可用电脑，请确认电脑端 AirClip 已启动"
+            }
             return ClipboardActionOutcome(
                 ok = false,
                 direction = "pull",
                 kind = "error",
-                message = "未发现可用电脑，请确认电脑端 AirClip 已启动",
-                error = "未发现可用电脑"
+                message = errMsg,
+                error = errMsg
             )
         }
 
         val (target, lanAddr) = resolved
+        val allowed=config.allowed(target.deviceId)
+        if(allowed==0) return ClipboardActionOutcome(false,"pull",message="当前通道需要连接服务器，请启用局域网或重新连接服务器")
+        val useVps = allowed and (DIRECT or RELAY) != 0
         var pullRes: AirClipNet.ClipboardPullHttpResult? = null
 
         // 1. Tier 1: LAN direct live clipboard read (zero server hop, ~20ms)
-        if (lanAddr != null && target.lanCertFp.length == 64) {
-            val lanTry = AirClipNet.pullClipboardLan(lanAddr, target.lanCertFp, config.token)
+        if (useLan && lanAddr != null && target.lanCertFp.length == 64) {
+            val lanTry = AirClipNet.pullClipboardLan(lanAddr, target.lanCertFp, config.token,fromId=config.deviceId)
             if (lanTry.ok) {
+                pullRes = lanTry
+            } else if (!useVps) {
                 pullRes = lanTry
             }
         }
 
         // 2. Tier 2: WAN live clipboard pull via VPS WebSocket -> HTTP memory handoff
-        if (pullRes == null && serverBase.isNotEmpty()) {
+        if (pullRes == null && useVps) {
             pullRes = AirClipNet.pullClipboardRelay(
                 serverUrl = serverBase,
                 token = config.token,
                 fromDeviceId = config.deviceId,
-                toDeviceId = target.deviceId
+                toDeviceId = target.deviceId,
+                allowContent = allowed and RELAY != 0
             )
         }
 
         if (pullRes == null || !pullRes.ok) {
             // 3. Fallback when PC is offline: check VPS offline inbox for any manually sent clipboard/file
-            if (serverBase.isNotEmpty()) {
+            if (allowed and RELAY != 0) {
                 val pending = AirClipNet.pullPendingItems(context, prefs, postNotification = postNotification)
                 if (pending.pulledCount > 0) {
                     return ClipboardActionOutcome(
@@ -124,6 +149,7 @@ object AirClipClipboardSync {
                 }
             }
             val errMsg = when {
+                !config.allowVps -> "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
                 pullRes?.targetOffline == true -> "${target.name} 当前不在线，请确认电脑端 AirClip 正在运行"
                 !pullRes?.error.isNullOrBlank() -> pullRes!!.error!!
                 else -> "无法连接 ${target.name}，请确认同一 Wi-Fi 或已配置公网服务器"
@@ -142,6 +168,7 @@ object AirClipClipboardSync {
         val fromName = pullRes.fromDeviceName.ifBlank { target.name }
 
         when (pullRes.kind) {
+            "queued" -> return ClipboardActionOutcome(true,"pull",kind="files",message=pullRes.message ?: "已提交到正在传输")
             "text" -> {
                 if (pullRes.body.isEmpty()) {
                     return ClipboardActionOutcome(
@@ -270,7 +297,7 @@ object AirClipClipboardSync {
         localClipboardUri: Uri? = null,
         preferredTargetId: String? = null
     ): ClipboardActionOutcome {
-        val config = prefs.loadConfig()
+        var config = prefs.loadConfig()
         if (!config.isConfigured) {
             return ClipboardActionOutcome(
                 ok = false,
@@ -293,23 +320,60 @@ object AirClipClipboardSync {
             )
         }
 
-        val resolved = resolveTargetAndRoute(config, prefs, preferredTargetId)
-        if (resolved == null) {
+        val isForceVpsMissingServer = config.routes.isEmpty() && !config.allowLan && config.allowVps && config.serverUrl.isBlank()
+        if (isForceVpsMissingServer) {
             return ClipboardActionOutcome(
                 ok = false,
                 direction = "push",
                 kind = "error",
-                message = "未发现可用电脑，请确认电脑端 AirClip 已启动",
-                error = "未发现可用电脑"
+                message = "强制 VPS 模式需要先配置服务器地址",
+                error = "强制 VPS 模式需要先配置服务器地址"
+            )
+        }
+
+        val useLan = config.effectiveLanEnabled
+
+        val resolved = resolveTargetAndRoute(config, prefs, preferredTargetId)
+        config = prefs.loadConfig()
+        if (resolved == null) {
+            val errMsg = if (!config.allowVps) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                "未发现可用电脑，请确认电脑端 AirClip 已启动"
+            }
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "error",
+                message = errMsg,
+                error = errMsg
             )
         }
 
         val (target, lanAddr) = resolved
+        val useVps=config.allowed(target.deviceId) and (DIRECT or RELAY)!=0
+        if(config.allowed(target.deviceId)==0) return ClipboardActionOutcome(false,"push",message="当前通道需要连接服务器，请启用局域网或重新连接服务器")
         val startMs = System.currentTimeMillis()
         val batchId = "b_${AirClipNet.randomHex(8)}"
 
-        if (hasImageUri && localClipboardUri != null) {
+        if (hasImageUri) {
             return pushClipboardImageUri(context, prefs, config, target, lanAddr, localClipboardUri, batchId, startMs)
+        }
+
+        if (!useVps && (!useLan || lanAddr == null)) {
+            val errMsg = if (!config.allowVps) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                "纯局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi 且电脑端 AirClip 正在运行"
+            }
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "error",
+                targetName = target.name,
+                message = errMsg,
+                error = errMsg
+            )
         }
 
         val (bytes, streamProvider) = AirClipNet.streamTextBytes(text)
@@ -327,15 +391,7 @@ object AirClipClipboardSync {
             syncSource = "clipboard"
         )
 
-        var res = if (lanAddr != null) {
-            AirClipNet.streamPushLan(lanAddr, target.lanCertFp, config.token, req, streamProvider) {}
-        } else {
-            AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
-        }
-
-        if (!res.ok && lanAddr != null && res.networkFailure && config.normalizedServerUrl().isNotEmpty()) {
-            res = AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
-        }
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
 
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         val preview = if (text.length > 4000) text.substring(0, 4000) else text
@@ -376,7 +432,11 @@ object AirClipClipboardSync {
                 message = "已发送手机剪贴板到 ${target.name}（$label）"
             )
         } else {
-            val errMsg = res.errorMessage ?: "发送剪贴板失败"
+            val errMsg = if (!config.allowVps && res.networkFailure) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                res.errorMessage ?: "发送剪贴板失败"
+            }
             return ClipboardActionOutcome(
                 ok = false,
                 direction = "push",
@@ -428,14 +488,25 @@ object AirClipClipboardSync {
             size = size,
             syncSource = "clipboard"
         )
-        var res = if (lanAddr != null) {
-            AirClipNet.streamPushLan(lanAddr, target.lanCertFp, config.token, req, streamProvider) {}
-        } else {
-            AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
+        val useVps=config.allowed(target.deviceId) and (DIRECT or RELAY)!=0
+        val useLan = config.effectiveLanEnabled
+        if (!useVps && (!useLan || lanAddr == null)) {
+            val errMsg = if (!config.allowVps) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                "纯局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi 且电脑端 AirClip 正在运行"
+            }
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "error",
+                targetName = target.name,
+                message = errMsg,
+                error = errMsg
+            )
         }
-        if (!res.ok && lanAddr != null && res.networkFailure && config.normalizedServerUrl().isNotEmpty()) {
-            res = AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
-        }
+
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         return if (res.ok) {
             prefs.appendHistory(
@@ -467,7 +538,11 @@ object AirClipClipboardSync {
                 message = "已发送剪贴板图片到 ${target.name}（${routeLabel(res.mode)}）"
             )
         } else {
-            val errMsg = res.errorMessage ?: "发送剪贴板图片失败"
+            val errMsg = if (!config.allowVps && res.networkFailure) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                res.errorMessage ?: "发送剪贴板图片失败"
+            }
             ClipboardActionOutcome(
                 ok = false,
                 direction = "push",
@@ -496,11 +571,17 @@ object AirClipClipboardSync {
         config: AirClipConfig,
         prefs: AirClipPrefs,
         preferredTargetId: String?
-    ): Pair<DeviceInfo, String?>? {
+    ): Triple<DeviceInfo, String?, Boolean>? {
+        var vpsFresh = false
+        val isForceVpsMissingServer = config.routes.isEmpty() && !config.allowLan && config.allowVps && config.serverUrl.isBlank()
+        val useVps = config.effectiveVpsEnabled
+        val useLan = !isForceVpsMissingServer && config.effectiveLanEnabled
+
         var remoteDevices = prefs.getRemoteDevices()
-        if (config.normalizedServerUrl().isNotEmpty() && config.token.isNotBlank()) {
+        if (useVps && config.token.isNotBlank()) {
             val reg = AirClipNet.registerAndFetchDevices(config, timeoutMs = 2500)
             if (reg.isSuccess) {
+                vpsFresh = true
                 val prevById = remoteDevices.associateBy { it.deviceId }
                 val fresh = reg.getOrThrow().first
                     .filter { it.deviceId != config.deviceId }
@@ -512,15 +593,16 @@ object AirClipClipboardSync {
                         )
                     }
                 if (fresh.isNotEmpty()) {
-                    remoteDevices = fresh
                     prefs.saveCachedDevices(fresh)
+                    remoteDevices = prefs.getRemoteDevices()
                 }
             }
         }
 
-        var target = pickTarget(remoteDevices, preferredTargetId, config.defaultTargetId)
+        Routes.syncServer(prefs)
+        var target = pickTarget(prefs.candidates(remoteDevices,config), preferredTargetId, config.defaultTargetId)
 
-        if (target == null || target.lanAddrs.isEmpty() || target.lanCertFp.length != 64) {
+        if (useLan && (target == null || target.lanAddrs.isEmpty() || target.lanCertFp.length != 64)) {
             val udpDevices = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 550)
                 .filter { it.deviceId != config.deviceId }
             if (udpDevices.isNotEmpty()) {
@@ -538,31 +620,71 @@ object AirClipClipboardSync {
                 }
                 remoteDevices = mergedMap.values.toList()
                 prefs.saveCachedDevices(remoteDevices)
-                target = pickTarget(remoteDevices, preferredTargetId, config.defaultTargetId)
+                target = pickTarget(prefs.candidates(remoteDevices,config), preferredTargetId, config.defaultTargetId)
             }
         }
 
         val chosen = target ?: return null
 
+
         val candidateAddrs = buildList {
             if (chosen.bestLanAddr.isNotBlank()) add(chosen.bestLanAddr)
             addAll(chosen.lanAddrs)
-            if (config.manualLanAddr.isNotBlank()) add(config.manualLanAddr)
+            remove(config.manual(chosen.deviceId))
         }.distinct()
 
-        val lanProbe = if (candidateAddrs.isNotEmpty() && chosen.lanCertFp.length == 64) {
+        var activeChosen = chosen
+        var lanProbe = if (candidateAddrs.isNotEmpty() && activeChosen.lanCertFp.length == 64) {
             AirClipNet.probeLanAddresses(
                 lanAddrs = candidateAddrs,
-                certFp = chosen.lanCertFp,
+                certFp = activeChosen.lanCertFp,
                 token = config.token,
-                expectedDeviceId = chosen.deviceId,
+                expectedDeviceId = activeChosen.deviceId,
                 timeoutMs = config.lanProbeTimeoutMs
             )
         } else {
             null
         }
 
-        return Pair(chosen, lanProbe?.addr)
+        if (lanProbe == null && !useVps && config.token.isNotBlank()) {
+            val freshUdp = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 600)
+                .filter { it.deviceId != config.deviceId }
+            if (freshUdp.isNotEmpty()) {
+                val mergedMap = LinkedHashMap<String, DeviceInfo>()
+                remoteDevices.forEach { mergedMap[it.deviceId] = it }
+                freshUdp.forEach { u ->
+                    val existing = mergedMap[u.deviceId]
+                    mergedMap[u.deviceId] = if (existing != null) {
+                        existing.copy(
+                            online = true,
+                            lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
+                            lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp },
+                            lastSeen = u.lastSeen
+                        )
+                    } else u
+                }
+                val updatedList = mergedMap.values.toList()
+                prefs.saveCachedDevices(updatedList)
+                val refreshed = pickTarget(prefs.candidates(updatedList,config), preferredTargetId, config.defaultTargetId)
+                if (refreshed != null && refreshed.lanCertFp.length == 64 && refreshed.lanAddrs.isNotEmpty()) {
+                    activeChosen = refreshed
+                    lanProbe = AirClipNet.probeLanAddresses(
+                        lanAddrs = refreshed.lanAddrs,
+                        certFp = refreshed.lanCertFp,
+                        token = config.token,
+                        expectedDeviceId = refreshed.deviceId,
+                        timeoutMs = config.lanProbeTimeoutMs
+                    )
+                }
+            }
+        }
+
+        if(lanProbe==null) lanProbe=AirClipNet.probeLanAddresses(listOf(config.manual(chosen.deviceId)),activeChosen.lanCertFp,config.token,chosen.deviceId,config.lanProbeTimeoutMs)
+        val addr = lanProbe?.addr
+        if (addr != null) Routes.syncLan(prefs, activeChosen, addr)
+        val fresh = prefs.loadConfig()
+        if (fresh.token != config.token) return null
+        return Triple(activeChosen, addr?.takeIf { fresh.allowed(activeChosen.deviceId) and LAN != 0 }, vpsFresh)
     }
 
     private fun pickTarget(
@@ -572,11 +694,11 @@ object AirClipClipboardSync {
     ): DeviceInfo? {
         if (devices.isEmpty()) return null
         if (!preferredId.isNullOrBlank()) {
-            devices.firstOrNull { it.deviceId == preferredId }?.let { return it }
+            return devices.firstOrNull { it.deviceId == preferredId }
         }
         if (defaultId.isNotBlank()) {
-            devices.firstOrNull { it.deviceId == defaultId }?.let { return it }
+            return devices.firstOrNull { it.deviceId == defaultId }
         }
-        return devices.firstOrNull { it.online } ?: devices.first()
+        return devices.firstOrNull {it.lanReachable} ?: devices.firstOrNull { it.online } ?: devices.singleOrNull()
     }
 }

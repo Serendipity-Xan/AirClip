@@ -1,5 +1,64 @@
 import 'package:flutter/material.dart';
 
+class TransferFileIcon extends StatelessWidget {
+  const TransferFileIcon({
+    super.key,
+    required this.sending,
+    required this.icon,
+    required this.color,
+  });
+  final bool sending;
+  final IconData icon;
+  final Color color;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Semantics(
+      label: sending ? '本机发送' : '本机接收',
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Container(
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              color: color.withValues(
+                alpha: theme.brightness == Brightness.dark ? 0.18 : 0.11,
+              ),
+              borderRadius: BorderRadius.circular(13),
+            ),
+            child: Icon(icon, color: color, size: 21),
+          ),
+          Positioned(
+            right: -4,
+            bottom: -4,
+            child: Container(
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                color: sending ? scheme.primary : scheme.tertiary,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  width: 1.6,
+                  color: scheme.surfaceContainerLow,
+                ),
+              ),
+              child: Icon(
+                sending
+                    ? Icons.arrow_upward_rounded
+                    : Icons.arrow_downward_rounded,
+                size: 14,
+                color: sending ? scheme.onPrimary : scheme.onTertiary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// FlClash-inspired soft tonal surface card with 22px radius and 1px outlineVariant border.
 class FlCard extends StatelessWidget {
   const FlCard({
@@ -11,6 +70,7 @@ class FlCard extends StatelessWidget {
     this.borderColor,
     this.borderWidth = 1,
     this.onTap,
+    this.animate = false,
   });
 
   final Widget child;
@@ -20,35 +80,42 @@ class FlCard extends StatelessWidget {
   final Color? borderColor;
   final double borderWidth;
   final VoidCallback? onTap;
+  final bool animate;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bg = color ?? scheme.surfaceContainerLow;
-    final stroke = borderColor ??
+    final stroke =
+        borderColor ??
         scheme.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.65);
 
     final radius = BorderRadius.circular(borderRadius);
     final content = Padding(padding: padding, child: child);
-
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: radius,
-        border: Border.all(color: stroke, width: borderWidth),
-      ),
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: radius,
-        clipBehavior: Clip.antiAlias,
-        child: onTap != null
-            ? InkWell(onTap: onTap, borderRadius: radius, child: content)
-            : content,
-      ),
+    final decoration = BoxDecoration(
+      color: bg,
+      borderRadius: radius,
+      border: Border.all(color: stroke, width: borderWidth),
     );
+    final inner = Material(
+      color: Colors.transparent,
+      borderRadius: radius,
+      clipBehavior: Clip.antiAlias,
+      child: onTap != null
+          ? InkWell(onTap: onTap, borderRadius: radius, child: content)
+          : content,
+    );
+
+    if (animate) {
+      return AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+        decoration: decoration,
+        child: inner,
+      );
+    }
+    return DecoratedBox(decoration: decoration, child: inner);
   }
 }
 
@@ -71,8 +138,7 @@ class StatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
+    return Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 8 : 11,
         vertical: compact ? 4 : 6,
@@ -95,10 +161,7 @@ class StatusPill extends StatelessWidget {
             Container(
               width: compact ? 6 : 7,
               height: compact ? 6 : 7,
-              decoration: BoxDecoration(
-                color: color,
-                shape: BoxShape.circle,
-              ),
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
             ),
             const SizedBox(width: 6),
           ],
@@ -118,11 +181,7 @@ class StatusPill extends StatelessWidget {
 }
 
 class SectionHeader extends StatelessWidget {
-  const SectionHeader({
-    super.key,
-    required this.title,
-    this.trailing,
-  });
+  const SectionHeader({super.key, required this.title, this.trailing});
 
   final String title;
   final Widget? trailing;
@@ -147,10 +206,7 @@ class SectionHeader extends StatelessWidget {
               ),
             ),
           ),
-          if (trailing != null) ...[
-            const SizedBox(width: 8),
-            trailing!,
-          ],
+          if (trailing != null) ...[const SizedBox(width: 8), trailing!],
         ],
       ),
     );

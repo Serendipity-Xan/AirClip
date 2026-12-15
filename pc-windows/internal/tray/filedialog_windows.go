@@ -62,7 +62,7 @@ type openFileNameW struct {
 
 // PickFiles opens the native Windows multi-file picker dialog (GetOpenFileNameW) and returns selected file paths.
 // Returns (nil, nil) if the user cancelled the dialog.
-func PickFiles(title string) ([]string, error) {
+func PickFiles(owner uintptr, title string) ([]string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -85,6 +85,7 @@ func PickFiles(title string) ([]string, error) {
 
 	ofn := openFileNameW{
 		lStructSize: uint32(unsafe.Sizeof(openFileNameW{})),
+		hwndOwner: owner,
 		lpstrFilter: &filterUTF16[0],
 		nFilterIndex: 1,
 		lpstrFile:   &fileBuf[0],

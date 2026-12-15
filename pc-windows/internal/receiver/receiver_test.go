@@ -184,6 +184,7 @@ func TestAggregatorImmediateAndSingleImageRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	clip := &mockClipboard{}
+	var cfgMu sync.RWMutex
 	cfg := config.DefaultConfig()
 	cfg.BatchMode = config.BatchModeImmediate
 	cfg.SingleImageMode = config.SingleImageBitmap
@@ -191,7 +192,11 @@ func TestAggregatorImmediateAndSingleImageRouting(t *testing.T) {
 	agg := NewAggregator(AggregatorOptions{
 		Cache:     cache,
 		Clipboard: clip,
-		GetConfig: func() config.Config { return cfg },
+		GetConfig: func() config.Config {
+			cfgMu.RLock()
+			defer cfgMu.RUnlock()
+			return cfg
+		},
 	})
 	defer agg.Close()
 
@@ -252,7 +257,9 @@ func TestAggregatorImmediateAndSingleImageRouting(t *testing.T) {
 	}
 
 	// 4. Single image in file mode -> WriteFiles directly (no DIB call).
+	cfgMu.Lock()
 	cfg.SingleImageMode = config.SingleImageFile
+	cfgMu.Unlock()
 	_, err = agg.Ingest(protocol.TransferMeta{
 		BatchID:    "b_img_file",
 		BatchIndex: 0,

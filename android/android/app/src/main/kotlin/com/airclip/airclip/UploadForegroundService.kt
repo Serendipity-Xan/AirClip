@@ -19,12 +19,14 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class UploadForegroundService : Service() {
@@ -184,7 +186,7 @@ class UploadForegroundService : Service() {
         val startMs = System.currentTimeMillis()
         val batchId = "b_${AirClipNet.randomHex(8)}"
         val textPreview = if (text.length > 4000) text.substring(0, 4000) else text
-        val config = prefs.loadConfig()
+        var config = prefs.loadConfig()
         if (!config.isConfigured) {
             recordAndNotifyFailure(
                 batchId = batchId,
@@ -202,8 +204,8 @@ class UploadForegroundService : Service() {
             return
         }
 
-        val resolved = resolveTargetAndRoute(config, preferredTargetId)
-        if (resolved == null) {
+        val isForceVpsMissingServer = config.routes.isEmpty() && !config.allowLan && config.allowVps && config.serverUrl.isBlank()
+        if (isForceVpsMissingServer) {
             recordAndNotifyFailure(
                 batchId = batchId,
                 targetId = preferredTargetId.orEmpty(),
@@ -212,7 +214,33 @@ class UploadForegroundService : Service() {
                 totalBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
                 kind = "text",
                 summary = snippetText(text),
-                error = "未找到可用的目标设备，请先在电脑端启动 AirClip",
+                error = "强制 VPS 模式需要先配置服务器地址",
+                startMs = startMs,
+                syncSource = syncSource,
+                textPreview = textPreview
+            )
+            return
+        }
+
+        val useLan = config.effectiveLanEnabled
+
+        val resolved = AirClipClipboardSync.resolveTargetAndRoute(config, prefs, preferredTargetId)
+        config = prefs.loadConfig()
+        if (resolved == null) {
+            val errMsg = when {
+                !config.allowVps -> "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+                !config.allowLan -> "强制 VPS 模式：未找到可用的目标设备，请确认服务器连接正常且电脑端已注册"
+                else -> "未找到可用的目标设备，请先在电脑端启动 AirClip"
+            }
+            recordAndNotifyFailure(
+                batchId = batchId,
+                targetId = preferredTargetId.orEmpty(),
+                targetName = "目标设备",
+                fileCount = 1,
+                totalBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
+                kind = "text",
+                summary = snippetText(text),
+                error = errMsg,
                 startMs = startMs,
                 syncSource = syncSource,
                 textPreview = textPreview
@@ -221,6 +249,7 @@ class UploadForegroundService : Service() {
         }
 
         val (target, lanAddr, _) = resolved
+        val useVps=config.allowed(target.deviceId) and (RELAY or DIRECT)!=0
         val (bytes, streamProvider) = AirClipNet.streamTextBytes(text)
         val req = PushItemRequest(
             fromDeviceId = config.deviceId,
@@ -236,7 +265,30 @@ class UploadForegroundService : Service() {
             syncSource = syncSource
         )
 
-        val routeLabel = if (lanAddr != null) "局域网直连" else "公网中转"
+        if(config.allowed(target.deviceId)==0){recordAndNotifyFailure(batchId,target.deviceId,target.name,1,bytes.size.toLong(),"text",snippetText(text),"当前通道需要连接服务器，请启用局域网或重新连接服务器",startMs);return}
+        if (!useVps && (!useLan || lanAddr == null)) {
+            val errMsg = if (!config.allowVps) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                "纯局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi 且电脑端 AirClip 正在运行"
+            }
+            recordAndNotifyFailure(
+                batchId = batchId,
+                targetId = target.deviceId,
+                targetName = target.name,
+                fileCount = 1,
+                totalBytes = bytes.size.toLong(),
+                kind = "text",
+                summary = snippetText(text),
+                error = errMsg,
+                startMs = startMs,
+                syncSource = syncSource,
+                textPreview = textPreview
+            )
+            return
+        }
+
+        val routeLabel = if (useLan && lanAddr != null) "局域网直连" else "公网中转"
         updateProgressNotification(
             title = "正在发送到 ${target.name}",
             subtitle = "$routeLabel · 文本剪贴板",
@@ -245,22 +297,7 @@ class UploadForegroundService : Service() {
             indeterminate = true
         )
 
-        var res = if (lanAddr != null) {
-            AirClipNet.streamPushLan(lanAddr, target.lanCertFp, config.token, req, streamProvider) {}
-        } else {
-            AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
-        }
-
-        if (!res.ok && lanAddr != null && res.networkFailure && config.normalizedServerUrl().isNotEmpty()) {
-            updateProgressNotification(
-                title = "正在发送到 ${target.name}",
-                subtitle = "公网中转 · 局域网回退中",
-                progress = 0,
-                max = 100,
-                indeterminate = true
-            )
-            res = AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
-        }
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
 
         val durationMs = System.currentTimeMillis() - startMs
         if (res.ok) {
@@ -292,6 +329,11 @@ class UploadForegroundService : Service() {
                 isError = false
             )
         } else {
+            val errMsg = if (!config.allowVps && res.networkFailure) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                res.errorMessage ?: "发送文本失败"
+            }
             recordAndNotifyFailure(
                 batchId = batchId,
                 targetId = target.deviceId,
@@ -300,7 +342,7 @@ class UploadForegroundService : Service() {
                 totalBytes = bytes.size.toLong(),
                 kind = "text",
                 summary = snippetText(text),
-                error = res.errorMessage ?: "发送文本失败",
+                error = errMsg,
                 startMs = startMs,
                 syncSource = syncSource,
                 textPreview = textPreview
@@ -308,16 +350,36 @@ class UploadForegroundService : Service() {
         }
     }
 
-    private fun processUrisJob(uris: List<Uri>, preferredTargetId: String?) {
+    private fun processUrisJob(uris: List<Uri>, preferredTargetId: String?, retry: Boolean = true,
+                               batchId: String = "b_${AirClipNet.randomHex(8)}") {
         val startMs = System.currentTimeMillis()
-        val batchId = "b_${AirClipNet.randomHex(8)}"
-        val config = prefs.loadConfig()
+        var config = prefs.loadConfig()
         val metas = uris.mapIndexed { idx, uri -> inspectUri(uri, idx) }
         val knownTotalBytes = metas.sumOf { if (it.size > 0) it.size else 0L }
         val primaryKind = choosePrimaryKind(metas)
         val batchSummary = buildBatchSummary(metas)
 
+        val firstFilename = metas.firstOrNull()?.filename ?: batchSummary
+        val fileTotal = metas.size.coerceAtLeast(1)
+        val expectedBusTotal = if (knownTotalBytes > 0L) knownTotalBytes else -1L
+        val initialPeerName = preferredTargetId?.let { id ->
+            prefs.getRemoteDevices().firstOrNull { it.deviceId == id }?.name
+        } ?: "目标设备"
+
         if (!config.isConfigured) {
+            val errMsg = "请先打开 AirClip 完成配对配置"
+            TransferProgressBus.publishCompleted(
+                context = applicationContext,
+                transferId = batchId,
+                direction = "sending",
+                filename = firstFilename,
+                fileIndex = 1,
+                fileTotal = fileTotal,
+                bytesTotal = knownTotalBytes,
+                route = "",
+                peerName = "未配置",
+                error = errMsg
+            )
             recordAndNotifyFailure(
                 batchId = batchId,
                 targetId = "",
@@ -326,72 +388,234 @@ class UploadForegroundService : Service() {
                 totalBytes = knownTotalBytes,
                 kind = primaryKind,
                 summary = batchSummary,
-                error = "请先打开 AirClip 完成配对配置",
+                error = errMsg,
                 startMs = startMs
             )
             return
         }
 
+        val isForceVpsMissingServer = config.routes.isEmpty() && !config.allowLan && config.allowVps && config.serverUrl.isBlank()
+        if (isForceVpsMissingServer) {
+            val errMsg = "强制 VPS 模式需要先配置服务器地址"
+            TransferProgressBus.publishCompleted(
+                context = applicationContext,
+                transferId = batchId,
+                direction = "sending",
+                filename = firstFilename,
+                fileIndex = 1,
+                fileTotal = fileTotal,
+                bytesTotal = knownTotalBytes,
+                route = "",
+                peerName = initialPeerName,
+                error = errMsg
+            )
+            recordAndNotifyFailure(
+                batchId = batchId,
+                targetId = preferredTargetId.orEmpty(),
+                targetName = initialPeerName,
+                fileCount = metas.size,
+                totalBytes = knownTotalBytes,
+                kind = primaryKind,
+                summary = batchSummary,
+                error = errMsg,
+                startMs = startMs
+            )
+            return
+        }
+
+        val useLan = config.effectiveLanEnabled
+
+        TransferProgressBus.publishProgress(
+            context = applicationContext,
+            transferId = batchId,
+            direction = "sending",
+            filename = firstFilename,
+            fileIndex = 1,
+            fileTotal = fileTotal,
+            bytesDone = 0L,
+            bytesTotal = expectedBusTotal,
+            speedBps = 0L,
+            route = "",
+            peerName = initialPeerName,
+            force = true
+        )
+
+        val connectSubtitle = when {
+            !useLan && config.effectiveVpsEnabled -> "正在连接公网通道..."
+            !config.effectiveVpsEnabled -> "正在探测局域网直连通道..."
+            else -> "正在并发探测局域网通道..."
+        }
         updateProgressNotification(
             title = "AirClip 正在连接目标设备",
-            subtitle = "正在并发探测局域网通道...",
+            subtitle = connectSubtitle,
             progress = 0,
             max = 100,
             indeterminate = true
         )
 
-        val resolved = resolveTargetAndRoute(config, preferredTargetId)
+        val resolved = AirClipClipboardSync.resolveTargetAndRoute(config, prefs, preferredTargetId)
+        config = prefs.loadConfig()
         if (resolved == null) {
+            val errMsg = when {
+                !config.allowVps -> "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+                !config.allowLan -> "强制 VPS 模式：未找到可用的目标设备，请确认服务器连接正常且电脑端已注册"
+                else -> "未找到可用的目标设备，请先在电脑端启动 AirClip"
+            }
+            TransferProgressBus.publishCompleted(
+                context = applicationContext,
+                transferId = batchId,
+                direction = "sending",
+                filename = firstFilename,
+                fileIndex = 1,
+                fileTotal = fileTotal,
+                bytesTotal = knownTotalBytes,
+                route = "",
+                peerName = initialPeerName,
+                error = errMsg
+            )
             recordAndNotifyFailure(
                 batchId = batchId,
                 targetId = preferredTargetId.orEmpty(),
-                targetName = "目标设备",
+                targetName = initialPeerName,
                 fileCount = metas.size,
                 totalBytes = knownTotalBytes,
                 kind = primaryKind,
                 summary = batchSummary,
-                error = "未找到可用的目标设备，请先在电脑端启动 AirClip",
+                error = errMsg,
                 startMs = startMs
             )
             return
         }
 
         val (target, initialLanAddr, vpsFresh) = resolved
+        val allowed=config.allowed(target.deviceId)
+        val useVps=allowed and (DIRECT or RELAY)!=0
+        fun unchanged()=prefs.loadConfig().allowed(target.deviceId)==allowed
+        if(allowed==0){
+            recordAndNotifyFailure(batchId,target.deviceId,target.name,metas.size,knownTotalBytes,primaryKind,batchSummary,"当前通道需要连接服务器，请启用局域网或重新连接服务器，请确认设置后重发",startMs)
+            return
+        }
+        require(target.deviceId != config.deviceId) {"不能向本机发送"}
+        val tasks=metas.mapIndexed { i,m -> TransferTasks.add(TransferTasks.Job(batchId,i,metas.size,m.filename,target.name,m.size,true)) }
+        try {
+        // Re-plan only on an explicit refusal before delivery. Never replay a partially delivered batch.
+        fun retryRejected(code: String?, completed: Int): Boolean {
+            if (!retry || code != "ROUTE_DISABLED" || completed != 0 || tasks.any { !it.active }) return false
+            tasks.forEach { it.finish(false) }
+            processUrisJob(uris, target.deviceId, retry = false, batchId = batchId)
+            return true
+        }
+        fun begin(i:Int,lan:String?):Boolean {
+            val task=tasks[i]
+            if(task.state=="cancelled") return false
+            if(lan!=null){
+                task.route="lan"
+                task.connect(AirClipNet.getLanHttp1Client(target.lanCertFp),"https://$lan/api/v1/lan/control",config.token)
+            }else{
+                task.route="stream"
+                task.connect(AirClipNet.relayHttpClient,config.normalizedServerUrl()+"/api/v1/relay/control",config.token) { !prefs.loadConfig().disconnected }
+            }
+            return try {task.await();true} catch(_:IOException){false}
+        }
         val notifyLock = Any()
         var lastNotifyTime = 0L
+        var lastBusTime = 0L
         var lastSpeedTime = System.currentTimeMillis()
         var lastSpeedBytes = 0L
-        var smoothedMbps = 0.0
+        var smoothedBps = 0.0
         val perItemProgress = ConcurrentHashMap<Int, Long>()
 
-        fun notifyBatchProgress(routeTag: String, currentItemNumber: Int) {
+        fun resetSpeedWindow() {
             synchronized(notifyLock) {
-                val now = System.currentTimeMillis()
-                if (now - lastNotifyTime < 300L) return
                 var currentTotal = 0L
                 for (v in perItemProgress.values) {
                     currentTotal += v
                 }
-                val dtSec = ((now - lastSpeedTime).coerceAtLeast(1L)) / 1000.0
+                lastSpeedTime = System.currentTimeMillis()
+                lastSpeedBytes = currentTotal
+                smoothedBps = 0.0
+            }
+        }
+
+        fun notifyBatchProgress(
+            routeCode: String,
+            routeTag: String,
+            currentItemNumber: Int,
+            currentFilename: String,
+            forceBus: Boolean = false
+        ) {
+            val now = System.currentTimeMillis()
+            val safeItemNum = currentItemNumber.coerceIn(1, fileTotal)
+            var publishBus = false
+            var publishNotif = false
+            var currentTotal = 0L
+            var speedBps = 0L
+            var speedStr = ""
+            var percent = -1
+
+            synchronized(notifyLock) {
+                val busDue = forceBus || (now - lastBusTime >= 120L)
+                val notifDue = (now - lastNotifyTime >= 300L)
+                if (!busDue && !notifDue) return
+
+                for (v in perItemProgress.values) {
+                    currentTotal += v
+                }
+                val dtMs = now - lastSpeedTime
                 val deltaBytes = (currentTotal - lastSpeedBytes).coerceAtLeast(0L)
-                if (dtSec >= 0.25) {
-                    val instantMbps = (deltaBytes / (1024.0 * 1024.0)) / dtSec
-                    smoothedMbps = if (smoothedMbps == 0.0) instantMbps else (smoothedMbps * 0.4 + instantMbps * 0.6)
+                if (dtMs >= 200L) {
+                    val instantBps = (deltaBytes * 1000.0) / dtMs.toDouble()
+                    smoothedBps = if (smoothedBps <= 0.0) {
+                        instantBps
+                    } else {
+                        smoothedBps * 0.4 + instantBps * 0.6
+                    }
                     lastSpeedTime = now
                     lastSpeedBytes = currentTotal
+                } else if (smoothedBps <= 0.0 && currentTotal > 0L) {
+                    val elapsedMs = (now - startMs).coerceAtLeast(1L)
+                    smoothedBps = (currentTotal * 1000.0) / elapsedMs.toDouble()
                 }
-                lastNotifyTime = now
+                speedBps = smoothedBps.toLong().coerceAtLeast(0L)
 
-                val speedStr = formatSpeed(smoothedMbps)
-                val percent = if (knownTotalBytes > 0) {
-                    ((currentTotal * 100L) / knownTotalBytes).toInt().coerceIn(0, 100)
-                } else {
-                    -1
+                if (busDue) {
+                    lastBusTime = now
+                    publishBus = true
                 }
+                if (notifDue) {
+                    lastNotifyTime = now
+                    publishNotif = true
+                    speedStr = formatSpeed(smoothedBps / (1024.0 * 1024.0))
+                    percent = if (knownTotalBytes > 0L) {
+                        ((currentTotal * 100L) / knownTotalBytes).toInt().coerceIn(0, 100)
+                    } else {
+                        -1
+                    }
+                }
+            }
+
+            if (publishBus) {
+                TransferProgressBus.publishProgress(
+                    context = applicationContext,
+                    transferId = batchId,
+                    direction = "sending",
+                    filename = currentFilename,
+                    fileIndex = safeItemNum,
+                    fileTotal = fileTotal,
+                    bytesDone = currentTotal,
+                    bytesTotal = expectedBusTotal,
+                    speedBps = speedBps,
+                    route = routeCode,
+                    peerName = target.name,
+                    force = forceBus
+                )
+            }
+
+            if (publishNotif) {
                 val subtitle = buildString {
                     append(routeTag)
                     if (metas.size > 1) {
-                        append(" · ${currentItemNumber.coerceIn(1, metas.size)}/${metas.size}")
+                        append(" · $safeItemNum/${metas.size}")
                     }
                     if (percent >= 0) {
                         append(" · $percent%")
@@ -428,47 +652,217 @@ class UploadForegroundService : Service() {
                 ?: throw IOException("无法读取文件: ${meta.filename}")
         }
 
-        var nextPendingIndex = 0
-        var finalMode = if (initialLanAddr != null) "lan" else "stream"
-        var transferredTotal = 0L
-
-        // =====================================================================
-        // Tier 1: LAN HTTPS Direct (300ms TLS cert-pinned probe passed)
-        // =====================================================================
-        if (initialLanAddr != null) {
-            for (index in metas.indices) {
-                val meta = metas[index]
-                val req = makeReq(index, meta)
-                val res = AirClipNet.streamPushLan(
-                    lanAddr = initialLanAddr,
+        fun pushLanItem(
+            lanAddr: String,
+            index: Int,
+            meta: UriMeta,
+            onProgress: (Long) -> Unit
+        ): PushItemResult {
+            if(!begin(index,lanAddr)) return PushItemResult(false,409,"cancelled",0)
+            val req = makeReq(index, meta)
+            val fallbackProvider = makeStreamProvider(meta)
+            if (!AirClipNet.shouldUseLanMultipart(meta.size, meta.kind)) {
+                return AirClipNet.streamPushLan(
+                    lanAddr = lanAddr,
                     certFp = target.lanCertFp,
                     token = config.token,
                     req = req,
-                    streamProvider = makeStreamProvider(meta),
-                    onProgress = { sent ->
-                        perItemProgress[index] = sent
-                        notifyBatchProgress("局域网直连", index + 1)
-                    }
+                    streamProvider = fallbackProvider,
+                    onProgress = onProgress
                 )
-                if (res.ok) {
-                    perItemProgress[index] = res.bytesTransferred
-                    transferredTotal += res.bytesTransferred
-                    finalMode = res.mode
-                    nextPendingIndex = index + 1
-                } else if (res.networkFailure && config.normalizedServerUrl().isNotEmpty()) {
-                    // LAN dropped mid-batch -> reset current item progress and fall through to Tier 2/3
-                    perItemProgress.remove(index)
-                    break
+            }
+            val pfd = try {
+                contentResolver.openFileDescriptor(meta.uri, "r")
+            } catch (_: Exception) {
+                null
+            }
+            if (pfd == null) {
+                return AirClipNet.streamPushLan(
+                    lanAddr = lanAddr,
+                    certFp = target.lanCertFp,
+                    token = config.token,
+                    req = req,
+                    streamProvider = fallbackProvider,
+                    onProgress = onProgress
+                )
+            }
+            return pfd.use { descriptor ->
+                try {
+                    FileInputStream(descriptor.fileDescriptor).use { fis ->
+                        val ch = fis.channel
+                        val chSize = try {
+                            ch.size()
+                        } catch (_: Exception) {
+                            -1L
+                        }
+                        if (chSize >= meta.size && meta.size > 0L) {
+                            AirClipNet.streamPushLanMultipart(
+                                lanAddr = lanAddr,
+                                certFp = target.lanCertFp,
+                                token = config.token,
+                                req = req,
+                                chunkReader = AirClipNet.fileChannelChunkReader(ch),
+                                fallbackStreamProvider = fallbackProvider,
+                                onProgress = onProgress
+                            )
+                        } else {
+                            AirClipNet.streamPushLan(
+                                lanAddr = lanAddr,
+                                certFp = target.lanCertFp,
+                                token = config.token,
+                                req = req,
+                                streamProvider = fallbackProvider,
+                                onProgress = onProgress
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
+                    AirClipNet.streamPushLan(
+                        lanAddr = lanAddr,
+                        certFp = target.lanCertFp,
+                        token = config.token,
+                        req = req,
+                        streamProvider = fallbackProvider,
+                        onProgress = onProgress
+                    )
+                }
+            }
+        }
+
+        val completedIndices = ConcurrentHashMap.newKeySet<Int>()
+        var finalMode = if (useLan && initialLanAddr != null) "lan" else "stream"
+        val transferredTotal = AtomicLong(0L)
+
+        // =====================================================================
+        // Tier 1: LAN HTTPS Direct (300ms TLS cert-pinned probe passed)
+        //  - Small/medium files (<= 8 MiB): up to 4 concurrent files on pooled HTTP/1.1 TLS sockets
+        //  - Large files (> 8 MiB): 1 file at a time with 4~6 parallel HTTP/1.1 multipart workers (4 MiB chunks)
+        // =====================================================================
+        if (useLan && initialLanAddr != null) {
+            notifyBatchProgress("lan", "局域网直连", 1, metas[0].filename, forceBus = true)
+            val indexedMetas = metas.indices.map { it to metas[it] }
+            val smallLan = indexedMetas.filter { (_, m) -> !AirClipNet.shouldUseLanMultipart(m.size, m.kind) }
+            val largeLan = indexedMetas.filter { (_, m) -> AirClipNet.shouldUseLanMultipart(m.size, m.kind) }
+
+            val lanCompletedCount = AtomicInteger(0)
+            val lanFirstError = AtomicReference<Pair<Int, PushItemResult>?>(null)
+
+            // 1A. Small/medium files concurrently (up to 4)
+            if (smallLan.isNotEmpty()) {
+                val concurrency = smallLan.size.coerceAtMost(AirClipNet.LAN_BATCH_FILE_CONCURRENCY)
+                if (concurrency <= 1) {
+                    for ((idx, meta) in smallLan) {
+                        if (lanFirstError.get() != null) break
+                        val res = pushLanItem(initialLanAddr, idx, meta) { sent ->
+                            tasks[idx].progress(sent);perItemProgress[idx] = sent
+                            notifyBatchProgress("lan", "局域网直连", lanCompletedCount.get() + 1, meta.filename)
+                        }
+                        if (tasks[idx].state=="cancelled") {completedIndices.add(idx)} else if (res.ok) {
+                            tasks[idx].finish(true);perItemProgress[idx] = res.bytesTransferred
+                            transferredTotal.addAndGet(res.bytesTransferred)
+                            completedIndices.add(idx)
+                            finalMode = res.mode
+                            lanCompletedCount.incrementAndGet()
+                        } else {
+                            lanFirstError.compareAndSet(null, idx to res)
+                            break
+                        }
+                    }
                 } else {
+                    val pool = Executors.newFixedThreadPool(concurrency)
+                    val futures = ArrayList<Future<*>>(smallLan.size)
+                    try {
+                        for ((idx, meta) in smallLan) {
+                            futures.add(pool.submit {
+                                if (lanFirstError.get() != null) return@submit
+                                val res = pushLanItem(initialLanAddr, idx, meta) { sent ->
+                                    tasks[idx].progress(sent);perItemProgress[idx] = sent
+                                    notifyBatchProgress("lan", "局域网直连", lanCompletedCount.get() + 1, meta.filename)
+                                }
+                                if (tasks[idx].state=="cancelled") {completedIndices.add(idx)} else if (res.ok) {
+                                    tasks[idx].finish(true);perItemProgress[idx] = res.bytesTransferred
+                                    transferredTotal.addAndGet(res.bytesTransferred)
+                                    completedIndices.add(idx)
+                                    finalMode = res.mode
+                                    lanCompletedCount.incrementAndGet()
+                                } else {
+                                    lanFirstError.compareAndSet(null, idx to res)
+                                }
+                            })
+                        }
+                        for (f in futures) {
+                            if (lanFirstError.get() != null) {
+                                f.cancel(true)
+                            } else {
+                                runCatching { f.get() }
+                            }
+                        }
+                    } finally {
+                        pool.shutdownNow()
+                    }
+                }
+            }
+
+            // 1B. Large files (> 8 MiB): 1 file at a time with 4~6 parallel chunk workers
+            if (lanFirstError.get() == null) {
+                for ((idx, meta) in largeLan) {
+                    val res = pushLanItem(initialLanAddr, idx, meta) { sent ->
+                        tasks[idx].progress(sent);perItemProgress[idx] = sent
+                        notifyBatchProgress("lan", "局域网直连", lanCompletedCount.get() + 1, meta.filename)
+                    }
+                    if (tasks[idx].state=="cancelled") {completedIndices.add(idx)} else if (res.ok) {
+                        tasks[idx].finish(true);perItemProgress[idx] = res.bytesTransferred
+                        transferredTotal.addAndGet(res.bytesTransferred)
+                        completedIndices.add(idx)
+                        finalMode = res.mode
+                        lanCompletedCount.incrementAndGet()
+                    } else {
+                        lanFirstError.compareAndSet(null, idx to res)
+                        break
+                    }
+                }
+            }
+
+            val lanErrPair = lanFirstError.get()
+            if (lanErrPair != null) {
+                val (failedIdx, failedRes) = lanErrPair
+                if (retryRejected(failedRes.errorCode, completedIndices.size)) return
+                if (failedRes.networkFailure && useVps && unchanged()) {
+                    // LAN dropped mid-batch -> clear incomplete items' progress and fall through to Tier 2/3
+                    for (idx in metas.indices) {
+                        if (idx !in completedIndices) {
+                            perItemProgress.remove(idx)
+                        }
+                    }
+                    resetSpeedWindow()
+                } else {
+                    val failedMeta = metas[failedIdx]
+                    val errMsg = if (!unchanged()) "传输通道已修改，原连接中断，请重新发送" else if (!config.allowVps && failedRes.networkFailure) {
+                        "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+                    } else {
+                        failedRes.errorMessage ?: "第 ${failedIdx + 1} 个文件发送失败"
+                    }
+                    TransferProgressBus.publishCompleted(
+                        context = applicationContext,
+                        transferId = batchId,
+                        direction = "sending",
+                        filename = failedMeta.filename,
+                        fileIndex = failedIdx + 1,
+                        fileTotal = fileTotal,
+                        bytesTotal = if (knownTotalBytes > 0L) knownTotalBytes else transferredTotal.get(),
+                        route = "lan",
+                        peerName = target.name,
+                        error = errMsg
+                    )
                     recordAndNotifyFailure(
                         batchId = batchId,
                         targetId = target.deviceId,
                         targetName = target.name,
                         fileCount = metas.size,
-                        totalBytes = if (knownTotalBytes > 0) knownTotalBytes else transferredTotal,
+                        totalBytes = if (knownTotalBytes > 0) knownTotalBytes else transferredTotal.get(),
                         kind = primaryKind,
                         summary = batchSummary,
-                        error = res.errorMessage ?: "第 ${index + 1} 个文件发送失败",
+                        error = errMsg,
                         startMs = startMs
                     )
                     return
@@ -476,21 +870,64 @@ class UploadForegroundService : Service() {
             }
         }
 
+        var remainingIndices = metas.indices.filter { it !in completedIndices }
+
+        // If VPS is disabled (Force LAN or Pure LAN without server URL), never enter Tier 2 P2P or Tier 3 VPS
+        if (remainingIndices.isNotEmpty() && !useVps) {
+            val firstPending = remainingIndices.first()
+            val errMsg = if (!config.allowVps) {
+                "强制局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi"
+            } else {
+                "纯局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi 且电脑端 AirClip 正在运行"
+            }
+            TransferProgressBus.publishCompleted(
+                context = applicationContext,
+                transferId = batchId,
+                direction = "sending",
+                filename = metas[firstPending].filename,
+                fileIndex = firstPending + 1,
+                fileTotal = fileTotal,
+                bytesTotal = if (knownTotalBytes > 0L) knownTotalBytes else transferredTotal.get(),
+                route = "lan",
+                peerName = target.name,
+                error = errMsg
+            )
+            recordAndNotifyFailure(
+                batchId = batchId,
+                targetId = target.deviceId,
+                targetName = target.name,
+                fileCount = metas.size,
+                totalBytes = if (knownTotalBytes > 0) knownTotalBytes else transferredTotal.get(),
+                kind = primaryKind,
+                summary = batchSummary,
+                error = errMsg,
+                startMs = startMs
+            )
+            return
+        }
+
         // =====================================================================
         // Tier 2: P2P UDP 国内直连 (STUN + UDP Hole Punch + AES-256-GCM SACK)
-        // Attempted when LAN is unavailable/dropped and target is online (or unknown)
+        // Attempted when LAN is unavailable/dropped/disabled and VPS is enabled
         // =====================================================================
         val serverUrl = config.normalizedServerUrl()
-        if (nextPendingIndex < metas.size && serverUrl.isNotEmpty() && (target.online || !vpsFresh)) {
-            val remainingIndices = (nextPendingIndex until metas.size).toList()
-            val p2pItems = remainingIndices.map { idx ->
+        if (remainingIndices.isNotEmpty() && allowed and DIRECT!=0 && unchanged() && (target.online || !vpsFresh)) {
+            val p2pIndices = remainingIndices.filter {tasks[it].active}
+            if(p2pIndices.isEmpty())return
+            val p2pItems = p2pIndices.map { idx ->
                 val meta = metas[idx]
                 AirClipP2P.BatchItem(
                     req = makeReq(idx, meta),
-                    streamProvider = makeStreamProvider(meta)
+                    streamProvider = {
+                        if(!begin(idx,null)) throw IOException("传输已取消")
+                        tasks[idx].route="p2p"
+                        makeStreamProvider(meta)()
+                    }
                 )
             }
 
+            val firstPending = p2pIndices.first()
+            notifyBatchProgress("p2p", "P2P 国内直连", completedIndices.size + 1, metas[firstPending].filename, forceBus = true)
             updateProgressNotification(
                 title = "正在发送到 ${target.name}",
                 subtitle = "P2P 国内直连 · 正在建立直连隧道...",
@@ -505,6 +942,7 @@ class UploadForegroundService : Service() {
                 fromDeviceId = config.deviceId,
                 toDeviceId = target.deviceId,
                 items = p2pItems,
+                prefs = prefs,
                 onStatus = { status ->
                     updateProgressNotification(
                         title = "正在发送到 ${target.name}",
@@ -515,50 +953,51 @@ class UploadForegroundService : Service() {
                     )
                 },
                 onItemProgress = { relIdx, bytesAcked ->
-                    val globalIdx = remainingIndices[relIdx]
+                    val globalIdx = p2pIndices[relIdx]
+                    tasks[globalIdx].progress(bytesAcked)
                     perItemProgress[globalIdx] = bytesAcked
-                    notifyBatchProgress("P2P 国内直连", globalIdx + 1)
+                    notifyBatchProgress("p2p", "P2P 国内直连", globalIdx + 1, metas[globalIdx].filename)
                 }
             )
 
+            if (retryRejected(p2pRes.errorCode, completedIndices.size + p2pRes.completedCount)) return
             if (p2pRes.ok) {
-                transferredTotal += p2pRes.bytesTransferred
+                transferredTotal.addAndGet(p2pRes.bytesTransferred)
+                completedIndices.addAll(p2pIndices)
                 finalMode = "p2p"
-                nextPendingIndex = metas.size
             } else {
                 // Keep any items already confirmed over P2P, clear incomplete item progress, fall through to Tier 3
                 if (p2pRes.completedCount > 0) {
-                    nextPendingIndex += p2pRes.completedCount
-                    transferredTotal += p2pRes.bytesTransferred
+                    val doneCount = p2pRes.completedCount.coerceAtMost(p2pIndices.size)
+                    for (i in 0 until doneCount) {
+                        completedIndices.add(p2pIndices[i])
+                    }
+                    transferredTotal.addAndGet(p2pRes.bytesTransferred)
                     finalMode = "p2p"
                 }
-                for (idx in nextPendingIndex until metas.size) {
-                    perItemProgress.remove(idx)
+                for (idx in p2pIndices) {
+                    if (idx !in completedIndices) {
+                        perItemProgress.remove(idx)
+                    }
                 }
+                resetSpeedWindow()
             }
+            completedIndices.forEach {tasks[it].finish(true)}
+            remainingIndices = metas.indices.filter { it !in completedIndices && tasks[it].active }
         }
 
         // =====================================================================
         // Tier 3: VPS Multi-Stream Parallel Relay
-        //  - Large files (> 512 KiB): 1 file at a time with 6-way parallel HTTP/1.1 multipart
-        //  - Small/medium files (<= 512 KiB): up to 4 concurrent files on pooled OkHttpClient
+        //  - Large files (> 2 MiB): 1 file at a time with adaptive parallel HTTP/1.1 multipart
+        //  - Small/medium files (<= 2 MiB): up to 4 concurrent files on pooled OkHttpClient
         // =====================================================================
-        if (nextPendingIndex < metas.size) {
-            if (serverUrl.isEmpty()) {
-                recordAndNotifyFailure(
-                    batchId = batchId,
-                    targetId = target.deviceId,
-                    targetName = target.name,
-                    fileCount = metas.size,
-                    totalBytes = if (knownTotalBytes > 0) knownTotalBytes else transferredTotal,
-                    kind = primaryKind,
-                    summary = batchSummary,
-                    error = "纯局域网模式：未连接到目标电脑，请确认在同一 Wi-Fi 且电脑端 AirClip 正在运行",
-                    startMs = startMs
-                )
+        if (remainingIndices.isNotEmpty()) {
+            if(allowed and RELAY==0 || !unchanged()) {
+                recordAndNotifyFailure(batchId,target.deviceId,target.name,metas.size,knownTotalBytes,primaryKind,batchSummary,"直连中断或通道已修改，未转中转，请重发",startMs)
                 return
             }
-
+            val firstPending = remainingIndices.first()
+            notifyBatchProgress("stream", "公网加速中转", completedIndices.size + 1, metas[firstPending].filename, forceBus = true)
             updateProgressNotification(
                 title = "正在发送到 ${target.name}",
                 subtitle = "公网加速中转 · 准备并发通道...",
@@ -571,7 +1010,7 @@ class UploadForegroundService : Service() {
                 AirClipNet.MULTIPART_MIN_WORKERS,
                 AirClipNet.MULTIPART_MAX_WORKERS
             )
-            val remaining = (nextPendingIndex until metas.size).map { it to metas[it] }
+            val remaining = remainingIndices.map { it to metas[it] }
             val smallBatch = remaining.filter { (_, m) ->
                 !AirClipNet.shouldUseMultipart(m.size, maxThreads, m.kind)
             }
@@ -579,7 +1018,7 @@ class UploadForegroundService : Service() {
                 AirClipNet.shouldUseMultipart(m.size, maxThreads, m.kind)
             }
 
-            val completedCounter = AtomicInteger(nextPendingIndex)
+            val completedCounter = AtomicInteger(completedIndices.size)
             val firstError = AtomicReference<PushItemResult?>(null)
             val tier3Bytes = java.util.concurrent.atomic.AtomicLong(0L)
             val tier3Mode = AtomicReference("stream")
@@ -590,18 +1029,19 @@ class UploadForegroundService : Service() {
                 if (fileConcurrency <= 1) {
                     for ((idx, meta) in smallBatch) {
                         if (firstError.get() != null) break
+                        if (!begin(idx,null)) continue
                         val res = AirClipNet.streamPushRelay(
                             serverUrl = serverUrl,
                             token = config.token,
                             req = makeReq(idx, meta),
                             streamProvider = makeStreamProvider(meta),
                             onProgress = { sent ->
-                                perItemProgress[idx] = sent
-                                notifyBatchProgress("公网加速中转", completedCounter.get() + 1)
+                                tasks[idx].progress(sent);perItemProgress[idx] = sent
+                                notifyBatchProgress("stream", "公网加速中转", completedCounter.get() + 1, meta.filename)
                             }
                         )
-                        if (res.ok) {
-                            perItemProgress[idx] = res.bytesTransferred
+                        if (tasks[idx].state=="cancelled") {completedIndices.add(idx)} else if (res.ok) {
+                            tasks[idx].finish(true);perItemProgress[idx] = res.bytesTransferred
                             tier3Bytes.addAndGet(res.bytesTransferred)
                             tier3Mode.set(res.mode)
                             completedCounter.incrementAndGet()
@@ -617,18 +1057,19 @@ class UploadForegroundService : Service() {
                         for ((idx, meta) in smallBatch) {
                             futures.add(pool.submit {
                                 if (firstError.get() != null) return@submit
+                                if (!begin(idx,null)) return@submit
                                 val res = AirClipNet.streamPushRelay(
                                     serverUrl = serverUrl,
                                     token = config.token,
                                     req = makeReq(idx, meta),
                                     streamProvider = makeStreamProvider(meta),
                                     onProgress = { sent ->
-                                        perItemProgress[idx] = sent
-                                        notifyBatchProgress("公网加速中转", completedCounter.get() + 1)
+                                        tasks[idx].progress(sent);perItemProgress[idx] = sent
+                                        notifyBatchProgress("stream", "公网加速中转", completedCounter.get() + 1, meta.filename)
                                     }
                                 )
-                                if (res.ok) {
-                                    perItemProgress[idx] = res.bytesTransferred
+                                if (tasks[idx].state=="cancelled") {completedIndices.add(idx)} else if (res.ok) {
+                                    tasks[idx].finish(true);perItemProgress[idx] = res.bytesTransferred
                                     tier3Bytes.addAndGet(res.bytesTransferred)
                                     tier3Mode.set(res.mode)
                                     completedCounter.incrementAndGet()
@@ -653,6 +1094,7 @@ class UploadForegroundService : Service() {
             // 3B. Large files (> 2 MiB & maxThreads > 1): 1 file at a time with adaptive parallel multipart
             if (firstError.get() == null) {
                 for ((idx, meta) in largeBatch) {
+                    if(!begin(idx,null)) continue
                     val res = AirClipNet.streamPushRelayMultipart(
                         serverUrl = serverUrl,
                         token = config.token,
@@ -660,12 +1102,12 @@ class UploadForegroundService : Service() {
                         streamProvider = makeStreamProvider(meta),
                         maxWorkers = maxThreads,
                         onProgress = { sent ->
-                            perItemProgress[idx] = sent
-                            notifyBatchProgress("公网加速中转", completedCounter.get() + 1)
+                            tasks[idx].progress(sent);perItemProgress[idx] = sent
+                            notifyBatchProgress("stream", "公网加速中转", completedCounter.get() + 1, meta.filename)
                         }
                     )
-                    if (res.ok) {
-                        perItemProgress[idx] = res.bytesTransferred
+                    if (tasks[idx].state=="cancelled") {completedIndices.add(idx)} else if (res.ok) {
+                        tasks[idx].finish(true);perItemProgress[idx] = res.bytesTransferred
                         tier3Bytes.addAndGet(res.bytesTransferred)
                         tier3Mode.set(res.mode)
                         completedCounter.incrementAndGet()
@@ -678,23 +1120,56 @@ class UploadForegroundService : Service() {
 
             val err = firstError.get()
             if (err != null) {
+                if (retryRejected(err.errorCode, completedCounter.get())) return
+                val errMsg = err.errorMessage ?: "公网加速中转失败"
+                TransferProgressBus.publishCompleted(
+                    context = applicationContext,
+                    transferId = batchId,
+                    direction = "sending",
+                    filename = batchSummary,
+                    fileIndex = (completedCounter.get() + 1).coerceIn(1, fileTotal),
+                    fileTotal = fileTotal,
+                    bytesTotal = if (knownTotalBytes > 0L) knownTotalBytes else (transferredTotal.get() + tier3Bytes.get()),
+                    route = "stream",
+                    peerName = target.name,
+                    error = errMsg
+                )
                 recordAndNotifyFailure(
                     batchId = batchId,
                     targetId = target.deviceId,
                     targetName = target.name,
                     fileCount = metas.size,
-                    totalBytes = if (knownTotalBytes > 0) knownTotalBytes else (transferredTotal + tier3Bytes.get()),
+                    totalBytes = if (knownTotalBytes > 0) knownTotalBytes else (transferredTotal.get() + tier3Bytes.get()),
                     kind = primaryKind,
                     summary = batchSummary,
-                    error = err.errorMessage ?: "公网加速中转失败",
+                    error = errMsg,
                     startMs = startMs
                 )
                 return
             }
 
-            transferredTotal += tier3Bytes.get()
+            transferredTotal.addAndGet(tier3Bytes.get())
             finalMode = tier3Mode.get()
         }
+
+        val delivered=metas.filterIndexed {i,_->tasks[i].state=="done"}
+        if(delivered.isEmpty()) {
+            TransferProgressBus.publishCompleted(applicationContext,batchId,"sending",batchSummary,1,fileTotal,0L,finalMode,target.name,"已取消")
+            return
+        }
+        val finalTransferredBytes = transferredTotal.get()
+        TransferProgressBus.publishCompleted(
+            context = applicationContext,
+            transferId = batchId,
+            direction = "sending",
+            filename = if (metas.size == 1) metas[0].filename else batchSummary,
+            fileIndex = fileTotal,
+            fileTotal = fileTotal,
+            bytesTotal = if (knownTotalBytes > 0L) knownTotalBytes else finalTransferredBytes,
+            route = finalMode,
+            peerName = target.name,
+            error = null
+        )
 
         val durationMs = System.currentTimeMillis() - startMs
         val entry = TransferHistoryEntry(
@@ -703,10 +1178,10 @@ class UploadForegroundService : Service() {
             targetId = target.deviceId,
             targetName = target.name,
             route = finalMode,
-            fileCount = metas.size,
-            totalBytes = transferredTotal,
+            fileCount = delivered.size,
+            totalBytes = finalTransferredBytes,
             primaryKind = primaryKind,
-            summary = batchSummary,
+            summary = if(delivered.size==metas.size)batchSummary else "${delivered.size} 个文件",
             error = null,
             durationMs = durationMs,
             direction = "sent",
@@ -715,152 +1190,18 @@ class UploadForegroundService : Service() {
         prefs.appendHistory(entry)
         broadcastUpdate()
 
-        val countLabel = if (metas.size == 1) metas[0].filename else "${metas.size} 个文件"
+        val countLabel = if (delivered.size == 1) delivered[0].filename else "${delivered.size} 个文件"
         val resultMsg = if (finalMode == "offline") {
-            "目标电脑离线，已暂存服务器 · ${formatBytes(transferredTotal)}"
+            "目标电脑离线，已暂存服务器 · ${formatBytes(finalTransferredBytes)}"
         } else {
-            "${routeDisplayName(finalMode)} · ${formatBytes(transferredTotal)}"
+            "${routeDisplayName(finalMode)} · ${formatBytes(finalTransferredBytes)}"
         }
         postResultNotification(
             title = "已发送 $countLabel 到 ${target.name}",
             message = resultMsg,
             isError = false
         )
-    }
-
-    private data class ResolvedRoute(
-        val target: DeviceInfo,
-        val lanAddr: String?,
-        val vpsFresh: Boolean
-    )
-
-    private fun resolveTargetAndRoute(
-        config: AirClipConfig,
-        preferredTargetId: String?
-    ): ResolvedRoute? {
-        // 1. Refresh from VPS quickly (2.5s timeout) so lan_addrs, lan_cert_fp & online status are fresh
-        var remoteDevices = prefs.getRemoteDevices()
-        var vpsFresh = false
-        if (config.normalizedServerUrl().isNotEmpty() && config.token.isNotBlank()) {
-            val reg = AirClipNet.registerAndFetchDevices(config, timeoutMs = 2500)
-            if (reg.isSuccess) {
-                vpsFresh = true
-                val prevById = remoteDevices.associateBy { it.deviceId }
-                val fresh = reg.getOrThrow().first
-                    .filter { it.deviceId != config.deviceId }
-                    .map { d ->
-                        val prev = prevById[d.deviceId]
-                        d.copy(
-                            lanAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct(),
-                            lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() }
-                        )
-                    }
-                if (fresh.isNotEmpty()) {
-                    remoteDevices = fresh
-                    prefs.saveCachedDevices(fresh)
-                }
-            }
-        }
-
-        // 2. Pick candidate target
-        var target = pickTarget(remoteDevices, preferredTargetId, config.defaultTargetId)
-
-        // 3. If no target or target lacks LAN info, try UDP 18444 HMAC discovery fallback
-        if (target == null || target.lanAddrs.isEmpty() || target.lanCertFp.length != 64) {
-            val udpDevices = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 600)
-                .filter { it.deviceId != config.deviceId }
-            if (udpDevices.isNotEmpty()) {
-                val mergedMap = LinkedHashMap<String, DeviceInfo>()
-                remoteDevices.forEach { mergedMap[it.deviceId] = it }
-                udpDevices.forEach { u ->
-                    val existing = mergedMap[u.deviceId]
-                    mergedMap[u.deviceId] = if (existing != null) {
-                        existing.copy(
-                            online = true,
-                            lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
-                            lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp }
-                        )
-                    } else u
-                }
-                remoteDevices = mergedMap.values.toList()
-                prefs.saveCachedDevices(remoteDevices)
-                target = pickTarget(remoteDevices, preferredTargetId, config.defaultTargetId)
-            }
-        }
-
-        val chosen = target ?: return null
-
-        // 4. Concurrent 300ms (configurable) LAN HTTPS ping probe with SHA-256 cert pinning
-        val candidateAddrs = buildList {
-            if (chosen.bestLanAddr.isNotBlank()) add(chosen.bestLanAddr)
-            addAll(chosen.lanAddrs)
-            if (config.manualLanAddr.isNotBlank()) add(config.manualLanAddr)
-        }.distinct()
-
-        var activeChosen = chosen
-        var lanProbe = if (candidateAddrs.isNotEmpty() && activeChosen.lanCertFp.length == 64) {
-            AirClipNet.probeLanAddresses(
-                lanAddrs = candidateAddrs,
-                certFp = activeChosen.lanCertFp,
-                token = config.token,
-                expectedDeviceId = activeChosen.deviceId,
-                timeoutMs = config.lanProbeTimeoutMs
-            )
-        } else {
-            null
-        }
-
-        // 5. In pure-LAN mode (or when cached LAN IP became stale due to DHCP change),
-        // actively run UDP 18444 discovery to locate the PC's fresh LAN IP and re-probe once.
-        if (lanProbe == null && config.normalizedServerUrl().isEmpty() && config.token.isNotBlank()) {
-            val freshUdp = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 650)
-                .filter { it.deviceId != config.deviceId }
-            if (freshUdp.isNotEmpty()) {
-                val mergedMap = LinkedHashMap<String, DeviceInfo>()
-                remoteDevices.forEach { mergedMap[it.deviceId] = it }
-                freshUdp.forEach { u ->
-                    val existing = mergedMap[u.deviceId]
-                    mergedMap[u.deviceId] = if (existing != null) {
-                        existing.copy(
-                            online = true,
-                            lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
-                            lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp },
-                            lastSeen = u.lastSeen
-                        )
-                    } else u
-                }
-                val updatedList = mergedMap.values.toList()
-                prefs.saveCachedDevices(updatedList)
-                val refreshed = pickTarget(updatedList, preferredTargetId, config.defaultTargetId)
-                if (refreshed != null && refreshed.lanCertFp.length == 64 && refreshed.lanAddrs.isNotEmpty()) {
-                    activeChosen = refreshed
-                    lanProbe = AirClipNet.probeLanAddresses(
-                        lanAddrs = refreshed.lanAddrs,
-                        certFp = refreshed.lanCertFp,
-                        token = config.token,
-                        expectedDeviceId = refreshed.deviceId,
-                        timeoutMs = config.lanProbeTimeoutMs
-                    )
-                }
-            }
-        }
-
-        return ResolvedRoute(activeChosen, lanProbe?.addr, vpsFresh)
-    }
-
-    private fun pickTarget(
-        devices: List<DeviceInfo>,
-        preferredId: String?,
-        defaultId: String
-    ): DeviceInfo? {
-        if (devices.isEmpty()) return null
-        if (!preferredId.isNullOrBlank()) {
-            devices.firstOrNull { it.deviceId == preferredId }?.let { return it }
-        }
-        if (defaultId.isNotBlank()) {
-            devices.firstOrNull { it.deviceId == defaultId }?.let { return it }
-        }
-        return devices.firstOrNull { it.online } ?: devices.first()
+        } finally { tasks.forEach { if(it.active || it.state=="cancelled") it.finish(false) } }
     }
 
     private data class UriMeta(

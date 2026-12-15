@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const Version = "1.3.0"
+const Version = "1.4.0"
 
 // HTTP headers defined by PROTOCOL.md.
 const (
@@ -43,6 +43,7 @@ const (
 	ErrCodeP2PTimeout            = "P2P_TIMEOUT"
 	ErrCodeClipboardTimeout      = "CLIPBOARD_TIMEOUT"
 	ErrCodeTransferNotFound      = "TRANSFER_NOT_FOUND"
+	ErrCodeTransferInProgress    = "TRANSFER_IN_PROGRESS"
 	ErrCodeStreamAborted         = "STREAM_ABORTED"
 	ErrCodeInternal              = "INTERNAL_ERROR"
 )
@@ -188,6 +189,7 @@ type ServerConfigResponse struct {
 
 // ServerConfigUpdateRequest is the payload for PUT /api/v1/server/config.
 type ServerConfigUpdateRequest struct {
+	OfflineTTLSeconds int64 `json:"offline_ttl_seconds,omitempty"`
 	MaxOfflineMB      int64 `json:"max_offline_mb"`
 	MaxOfflineTotalMB int64 `json:"max_offline_total_mb,omitempty"`
 }

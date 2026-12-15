@@ -10,11 +10,13 @@ import (
 	"html/template"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"airclip/pc-windows/assets"
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
 )
@@ -26,7 +28,7 @@ type WebUI struct {
 	getLANAddrs     func() []string
 	getDevices      func() []protocol.DeviceInfo
 	getServerCfg    func(context.Context) (protocol.ServerConfigResponse, error)
-	updateServerCfg func(context.Context, int64) (protocol.ServerConfigResponse, error)
+	updateServerCfg func(context.Context, int64, int64) (protocol.ServerConfigResponse, error)
 	certFP          string
 
 	mu      sync.Mutex
@@ -57,7 +59,7 @@ func (u *WebUI) SetDevicesProvider(fn func() []protocol.DeviceInfo) {
 // SetServerConfigClient registers callbacks to fetch and update VPS offline buffer size (min 50 MB, no upper cap).
 func (u *WebUI) SetServerConfigClient(
 	getFn func(context.Context) (protocol.ServerConfigResponse, error),
-	updateFn func(context.Context, int64) (protocol.ServerConfigResponse, error),
+	updateFn func(context.Context, int64, int64) (protocol.ServerConfigResponse, error),
 ) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -80,6 +82,8 @@ func (u *WebUI) ensureStarted() (string, error) {
 	u.baseURL = fmt.Sprintf("http://127.0.0.1:%d", addr.Port)
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/favicon.ico", u.handleFaviconICO)
+	mux.HandleFunc("/favicon.png", u.handleFaviconPNG)
 	mux.HandleFunc("/pair", u.requireSecret(u.handlePair))
 	mux.HandleFunc("/config", u.requireSecret(u.handleConfig))
 
@@ -120,6 +124,18 @@ func (u *WebUI) Close(ctx context.Context) error {
 		return nil
 	}
 	return srv.Shutdown(ctx)
+}
+
+func (u *WebUI) handleFaviconICO(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/x-icon")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(assets.IconICO)
+}
+
+func (u *WebUI) handleFaviconPNG(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(assets.IconPNG256)
 }
 
 func (u *WebUI) requireSecret(next http.HandlerFunc) http.HandlerFunc {
@@ -197,9 +213,32 @@ func (u *WebUI) handlePair(w http.ResponseWriter, r *http.Request) {
 	_ = pairTmpl.Execute(w, data)
 }
 
+// ValidateKeys validates and normalizes the three shortcuts shared by the desktop and web settings.
+func ValidateKeys(files, clip, drag string) (string, string, string, error) {
+	for _, key := range []*string{&files, &clip, &drag} {
+		if *key == "" {
+			continue
+		}
+		spec, err := config.ParseHotkey(*key)
+		if err != nil {
+			return "", "", "", err
+		}
+		if (&drag == key && !spec.IsDragTrigger()) || (&drag != key && spec.IsMouse()) {
+			return "", "", "", fmt.Errorf("请分别设置键盘快捷键和鼠标拖拽组合")
+		}
+		*key = spec.Canonical()
+	}
+	if files != "" && files == clip {
+		return "", "", "", fmt.Errorf("文件与剪贴板不能用同一快捷键")
+	}
+	return files, clip, drag, nil
+}
+
 type configPageData struct {
 	Config          config.Config
 	RemoteDevices   []protocol.DeviceInfo
+	HiddenDevices   []protocol.DeviceInfo
+	MissingDefault  string
 	Secret          string
 	ConfigPath      string
 	PairLink        string
@@ -211,6 +250,7 @@ type configPageData struct {
 	HotkeyTrigger   string
 	HotkeyDisplay   string
 	VPSMaxOfflineMB int64
+	TTLHours        int64
 	VPSConfigLoaded bool
 	VPSConfigErr    string
 }
@@ -291,16 +331,49 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 			if composedHotkey == "" {
 				composedHotkey = config.DefaultQuickSendHotkey
 			}
-			if _, hkErr := config.ParseHotkey(composedHotkey); hkErr != nil && hotkeyEnabled {
+			keysV2 := r.PostForm.Has("keys_v2")
+			filesKey, clipboardKey := cfg.FilesKey, cfg.ClipboardKey
+			var hkErr error
+			if keysV2 {
+				filesKey, clipboardKey, composedHotkey, hkErr = ValidateKeys(r.FormValue("files_key"), r.FormValue("clipboard_key"), r.FormValue("drag_key"))
+				hotkeyEnabled = composedHotkey != ""
+			} else if hotkeyEnabled {
+				_, hkErr = config.ParseHotkey(composedHotkey)
+			}
+			if hkErr != nil {
 				data.ErrorMsg = "热键配置无效：" + hkErr.Error()
 			} else {
 				updated, err := u.store.Update(func(c *config.Config) {
 					c.ServerURL = serverURL
 					c.Token = token
+					if r.PostForm.Has("send_policy") {
+						c.SendLANOnly = r.PostForm.Has("send_lan_only")
+					}
+					for _, id := range r.PostForm["hide_device"] {
+						if id != "" && id != c.DeviceID && !c.Hidden(id) {
+							c.HiddenDeviceIDs = append(c.HiddenDeviceIDs, id)
+						}
+					}
+					c.HiddenDeviceIDs = slices.DeleteFunc(c.HiddenDeviceIDs, func(id string) bool { return slices.Contains(r.PostForm["restore_device"], id) })
+					for _, d := range remotes {
+						id := d.DeviceID
+						if !r.PostForm.Has("alias_" + id) {
+							continue
+						}
+						if c.Aliases == nil {
+							c.Aliases = make(map[string]string)
+						}
+						if c.Pinned == nil {
+							c.Pinned = make(map[string]bool)
+						}
+						c.Aliases[id] = strings.TrimSpace(r.PostForm.Get("alias_" + id))
+						c.Pinned[id] = r.PostForm.Has("pin_" + id)
+					}
 					c.DefaultTargetID = defaultTargetID
 					c.AutoSyncClipboardText = false
 					c.AutoSyncClipboardImage = false
 					c.HotkeyEnabled = hotkeyEnabled
+					c.FilesKey, c.ClipboardKey = filesKey, clipboardKey
 					if composedHotkey != "" {
 						c.QuickSendHotkey = config.NormalizeHotkey(composedHotkey)
 					}
@@ -340,12 +413,17 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 							data.Saved = false
 						} else {
 							ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-							srvCfg, srvErr := updateServerCfg(ctx, mb)
+							hours, _ := strconv.ParseInt(r.FormValue("ttl_hours"), 10, 32)
+							srvCfg, srvErr := updateServerCfg(ctx, mb, hours*3600)
+							if srvErr == nil && hours > 0 && srvCfg.OfflineTTLSeconds != hours*3600 {
+								srvErr = fmt.Errorf("服务器未应用暂存期限，请检查服务器版本")
+							}
 							cancel()
 							if srvErr != nil {
 								data.VPSConfigErr = "同步 VPS 缓冲大小失败：" + srvErr.Error()
 							} else {
 								data.VPSMaxOfflineMB = srvCfg.MaxOfflineMB
+								data.TTLHours = srvCfg.OfflineTTLSeconds / 3600
 								data.VPSConfigLoaded = true
 							}
 						}
@@ -355,6 +433,24 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Keep an absent default selected when saving unrelated preferences.
+	data.RemoteDevices = nil
+	if id := data.Config.DefaultTargetID; id != "" {
+		data.MissingDefault = protocol.IDHint(id)
+	}
+	for _, d := range remotes {
+		if data.Config.Hidden(d.DeviceID) {
+			continue
+		}
+		if d.DeviceID == data.Config.DefaultTargetID {
+			data.MissingDefault = ""
+		}
+		data.RemoteDevices = append(data.RemoteDevices, d)
+	}
+	for _, id := range data.Config.HiddenDeviceIDs {
+		data.HiddenDevices = append(data.HiddenDevices, protocol.DeviceInfo{DeviceID: id})
+	}
+
 	// Fetch live VPS buffer config when server is configured and not already loaded
 	if !data.VPSConfigLoaded && getServerCfg != nil && data.Config.ServerURL != "" && data.Config.Token != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
@@ -362,6 +458,7 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		if err == nil && srvCfg.MaxOfflineMB > 0 {
 			data.VPSMaxOfflineMB = srvCfg.MaxOfflineMB
+			data.TTLHours = srvCfg.OfflineTTLSeconds / 3600
 			data.VPSConfigLoaded = true
 		} else if err != nil && data.VPSConfigErr == "" {
 			data.VPSConfigErr = "暂未获取到 VPS 缓冲配置（服务器未升级或离线）"
@@ -378,12 +475,16 @@ var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AirClip 配对二维码</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --accent:#4f46e5; --accent2:#6366f1; --border:#334155; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding:32px 16px; }
   .card { width:100%; max-width:560px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.35); }
-  h1 { margin:0 0 6px; font-size:22px; }
+  .brand-head { display:flex; align-items:center; gap:10px; margin-bottom:6px; }
+  .brand-icon { width:28px; height:28px; border-radius:7px; flex-shrink:0; }
+  h1 { margin:0; font-size:22px; }
   .sub { color:var(--muted); font-size:13px; margin:0 0 20px; }
   .ok { background:rgba(16,185,129,.15); border:1px solid rgba(16,185,129,.45); color:#6ee7b7; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:18px; }
   .warn { background:rgba(245,158,11,.15); border:1px solid rgba(245,158,11,.45); color:#fde68a; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:18px; }
@@ -408,7 +509,7 @@ var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1>AirClip 手机扫码配对</h1>
+    <div class="brand-head"><img class="brand-icon" src="/favicon.png" alt="AirClip"><h1>AirClip 手机扫码配对</h1></div>
     <p class="sub">使用 AirClip Android 客户端扫描下方二维码，即可自动导入配对密钥与局域网直连证书指纹（无需服务器即可局域网直连）。</p>
     {{if .LANReady}}
     <div class="ok">纯局域网直连模式已就绪（无需服务器，直接用手机扫码即可配对）</div>
@@ -462,12 +563,16 @@ var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AirClip 配置</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --accent:#4f46e5; --accent2:#6366f1; --border:#334155; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding:32px 16px; }
   .card { width:100%; max-width:560px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.35); }
-  h1 { margin:0 0 6px; font-size:22px; }
+  .brand-head { display:flex; align-items:center; gap:10px; margin-bottom:6px; }
+  .brand-icon { width:28px; height:28px; border-radius:7px; flex-shrink:0; }
+  h1 { margin:0; font-size:22px; }
   .sub { color:var(--muted); font-size:13px; margin:0 0 20px; }
   .ok { background:rgba(16,185,129,.15); border:1px solid rgba(16,185,129,.45); color:#6ee7b7; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:16px; }
   .err { background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.45); color:#fca5a5; border-radius:10px; padding:12px 14px; font-size:13px; margin-bottom:16px; }
@@ -492,7 +597,7 @@ var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1>AirClip 服务器与接收设置</h1>
+    <div class="brand-head"><img class="brand-icon" src="/favicon.png" alt="AirClip"><h1>AirClip 服务器与接收设置</h1></div>
     <p class="sub">保存后会立即写入配置文件并自动生效，无需重启客户端。</p>
     {{if .Saved}}<div class="ok">配置已保存并立即生效！你可以前往 <a class="link" href="{{.PairLink}}">配对二维码页面</a> 供手机扫码。</div>{{end}}
     {{if .ErrorMsg}}<div class="err">{{.ErrorMsg}}</div>{{end}}
@@ -553,68 +658,66 @@ var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
         <div class="hint">并非越高越好：线程过多会增加 TCP/TLS 握手开销与拥塞丢包，反而可能降速。底层已智能优化，仅对 &gt; 2 MiB 的大文件按体积阶梯并发（2–5 MiB 最多 4 线程，5–15 MiB 最多 6 线程，&gt; 15 MiB 按此上限并发），小中文件始终单流直传。</div>
       </div>
       <div class="field">
-        <label>默认发送目标设备 (default_target_id)</label>
-        {{if .RemoteDevices}}
+        <label>默认发送目标设备</label>
         <select name="default_target_id">
-          <option value="" {{if eq .Config.DefaultTargetID ""}}selected{{end}}>自动选择（优先在线设备）</option>
+          <option value="" {{if eq .Config.DefaultTargetID ""}}selected{{end}}>自动选择（优先局域网）</option>
+          {{if .MissingDefault}}<option value="{{.Config.DefaultTargetID}}" selected>{{.MissingDefault}} · 暂未发现，保留指定目标</option>{{end}}
           {{range .RemoteDevices}}
-          <option value="{{.DeviceID}}" {{if eq $.Config.DefaultTargetID .DeviceID}}selected{{end}}>{{.Name}} ({{.Platform}} · {{if .Online}}在线{{else}}离线{{end}})</option>
+          <option value="{{.DeviceID}}" {{if eq $.Config.DefaultTargetID .DeviceID}}selected{{end}}>{{.DisplayName}} {{.Hint}} · {{.Platform}} · {{.Presence}}</option>
           {{end}}
         </select>
-        {{else}}
-        <input name="default_target_id" type="text" placeholder="留空则自动选择已配对设备" value="{{.Config.DefaultTargetID}}">
+        <div class="hint">可在手机「关于 AirClip」核对 ID 尾号。多台设备都离线时，请指定发送目标。</div>
+        {{if or .RemoteDevices .HiddenDevices}}
+        <details><summary>管理本机设备列表</summary>
+          <div class="hint">隐藏后不再向该 ID 发送，隐藏默认目标将恢复自动选择。服务器记录保留，可随时恢复显示。</div>
+          {{range .RemoteDevices}}<div class="field"><strong>{{.DisplayName}}</strong> {{.Hint}} · {{.Platform}} · {{.Presence}}
+          <input type="text" maxlength="48" name="alias_{{.DeviceID}}" value="{{index $.Config.Aliases .DeviceID}}" placeholder="本机别名（留空跟随设备名称）">
+          <label class="check-item"><input type="checkbox" name="pin_{{.DeviceID}}" {{if index $.Config.Pinned .DeviceID}}checked{{end}}>离线时仍可选</label>
+          <label class="check-item"><input type="checkbox" name="hide_device" value="{{.DeviceID}}">隐藏此设备</label></div>{{end}}
+          {{range .HiddenDevices}}<label class="check-item"><input type="checkbox" name="restore_device" value="{{.DeviceID}}">恢复显示 {{.Hint}}</label>{{end}}
+        </details>
         {{end}}
-        <div class="hint">用于选择文件发送、快捷键发送剪贴板以及资源管理器「发送到 → AirClip」</div>
+        <input type="hidden" name="send_policy" value="1">
+        <label class="check-item"><input type="checkbox" name="send_lan_only" {{if .Config.SendLANOnly}}checked{{end}}>未单独配置的设备仅局域网发送</label>
+        <div class="hint">这是未设置双向通道的默认值。请在主窗口「设备」中查看和修改各设备实际使用的通道。</div>
       </div>
       {{if .Config.ServerURL}}
       <div class="field">
+        <label>暂存保留时间（小时）</label>
+        <input name="ttl_hours" type="number" min="1" step="1" placeholder="默认 24" value="{{if .TTLHours}}{{.TTLHours}}{{end}}">
+        <div class="hint">暂停不延长保留时间。缩短期限可能清理已有的过期文件。</div>
         <label>VPS 离线缓冲单文件上限 (MB · 下限 50 MB，无上限)</label>
         <input name="vps_max_offline_mb" type="number" min="50" step="1" placeholder="50" value="{{if .VPSConfigLoaded}}{{.VPSMaxOfflineMB}}{{end}}">
         <div class="hint">{{if .VPSConfigErr}}{{.VPSConfigErr}}{{else}}手机离线时小于此上限的文件将暂存在 VPS，打开手机 App 自动拉取（总缓存池会自动同步扩容）。{{end}}</div>
       </div>
       {{end}}
-      <div class="checks">
-        <label class="check-item">
-          <input type="checkbox" name="hotkey_enabled" {{if .Config.HotkeyEnabled}}checked{{end}}>
-          <span><strong>启用自定义快速发送热键</strong>（当前：{{.HotkeyDisplay}}）</span>
-        </label>
-        <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding-left:24px;">
-          <label class="check-item"><input type="checkbox" name="hk_ctrl" {{if .HotkeyCtrl}}checked{{end}}><span>Ctrl</span></label>
-          <label class="check-item"><input type="checkbox" name="hk_shift" {{if .HotkeyShift}}checked{{end}}><span>Shift</span></label>
-          <label class="check-item"><input type="checkbox" name="hk_alt" {{if .HotkeyAlt}}checked{{end}}><span>Alt</span></label>
-          <select name="hk_trigger" style="width:auto;min-width:210px;padding:7px 10px;">
-            <optgroup label="鼠标按键（左/右键支持按住拖文件弹出投递浮窗）">
-              <option value="MouseLeft" {{if eq .HotkeyTrigger "MouseLeft"}}selected{{end}}>鼠标左键（默认 · 拖文件弹出「发送至 AirClip」）</option>
-              <option value="MouseRight" {{if eq .HotkeyTrigger "MouseRight"}}selected{{end}}>鼠标右键（拖文件弹出「发送至 AirClip」）</option>
-              <option value="MouseMiddle" {{if eq .HotkeyTrigger "MouseMiddle"}}selected{{end}}>鼠标中键（快速发送当前剪贴板）</option>
-            </optgroup>
-            <optgroup label="键盘按键（快速发送当前剪贴板）">
-              <option value="S" {{if eq .HotkeyTrigger "S"}}selected{{end}}>S</option>
-              <option value="A" {{if eq .HotkeyTrigger "A"}}selected{{end}}>A</option>
-              <option value="C" {{if eq .HotkeyTrigger "C"}}selected{{end}}>C</option>
-              <option value="D" {{if eq .HotkeyTrigger "D"}}selected{{end}}>D</option>
-              <option value="E" {{if eq .HotkeyTrigger "E"}}selected{{end}}>E</option>
-              <option value="F" {{if eq .HotkeyTrigger "F"}}selected{{end}}>F</option>
-              <option value="Q" {{if eq .HotkeyTrigger "Q"}}selected{{end}}>Q</option>
-              <option value="V" {{if eq .HotkeyTrigger "V"}}selected{{end}}>V</option>
-              <option value="W" {{if eq .HotkeyTrigger "W"}}selected{{end}}>W</option>
-              <option value="X" {{if eq .HotkeyTrigger "X"}}selected{{end}}>X</option>
-              <option value="Z" {{if eq .HotkeyTrigger "Z"}}selected{{end}}>Z</option>
-              <option value="F1" {{if eq .HotkeyTrigger "F1"}}selected{{end}}>F1</option>
-              <option value="F2" {{if eq .HotkeyTrigger "F2"}}selected{{end}}>F2</option>
-              <option value="F3" {{if eq .HotkeyTrigger "F3"}}selected{{end}}>F3</option>
-              <option value="F4" {{if eq .HotkeyTrigger "F4"}}selected{{end}}>F4</option>
-              <option value="F6" {{if eq .HotkeyTrigger "F6"}}selected{{end}}>F6</option>
-              <option value="F7" {{if eq .HotkeyTrigger "F7"}}selected{{end}}>F7</option>
-              <option value="F8" {{if eq .HotkeyTrigger "F8"}}selected{{end}}>F8</option>
-              <option value="F9" {{if eq .HotkeyTrigger "F9"}}selected{{end}}>F9</option>
-              <option value="F10" {{if eq .HotkeyTrigger "F10"}}selected{{end}}>F10</option>
-              <option value="F11" {{if eq .HotkeyTrigger "F11"}}selected{{end}}>F11</option>
-              <option value="F12" {{if eq .HotkeyTrigger "F12"}}selected{{end}}>F12</option>
-            </optgroup>
-          </select>
-        </div>
-        <div class="hint" style="padding-left:24px;">默认 <strong>Ctrl+Shift+鼠标左键</strong>：按住文件拖动时自动出现「发送至 AirClip」悬浮框，多设备时并排显示，拖到哪台设备松手即发送。</div>
+      <div id="shortcuts" class="field" style="scroll-margin:24px">
+        <h3>自定义快捷键</h3>
+        <input type="hidden" name="keys_v2" value="1">
+        <div class="hint">点击输入框后按下组合键。按退格键清除，留空关闭。拖拽请按住修饰键再点鼠标左键或右键。</div>
+        <label>发送桌面或资源管理器中选中的文件</label>
+        <input readonly type="text" name="files_key" placeholder="未启用 · 例如 Ctrl+Alt+S" value="{{.Config.FilesKey}}">
+        <label>拖文件打开投递浮窗</label>
+        <input readonly type="text" name="drag_key" placeholder="未启用 · 例如 Alt+MouseLeft" value="{{if .Config.HotkeyEnabled}}{{.Config.QuickSendHotkey}}{{end}}">
+        <label>发送剪贴板</label>
+        <input readonly type="text" name="clipboard_key" placeholder="未启用 · 例如 Ctrl+Alt+V" value="{{.Config.ClipboardKey}}">
+        <script>
+          for (const input of document.querySelectorAll('#shortcuts input[readonly]')) {
+            const drag=input.name==='drag_key';
+            function record(e,key) {
+              const parts=[e.ctrlKey&&'Ctrl',e.shiftKey&&'Shift',e.altKey&&'Alt'].filter(Boolean);
+              if (!parts.length && !/^F\d+$/.test(key)) return;
+              input.value=parts.concat(key).join('+');
+            }
+            input.onkeydown=e=>{
+              if(e.key==='Tab')return;
+              e.preventDefault();
+              if(['Backspace','Delete'].includes(e.key)){input.value='';return}
+              if(!drag && /^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-2]))$/.test(e.code))record(e,e.code.replace(/^(Key|Digit)/,''));
+            };
+            if(drag){input.oncontextmenu=e=>e.preventDefault();input.onmousedown=e=>{if(e.button===0||e.button===2)record(e,e.button===0?'MouseLeft':'MouseRight')}}
+          }
+        </script>
       </div>
       <div class="actions">
         <a class="link" href="{{.PairLink}}">&larr; 返回配对二维码</a>

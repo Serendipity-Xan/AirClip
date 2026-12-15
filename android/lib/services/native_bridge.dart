@@ -16,6 +16,43 @@ class NativeBridge {
         return const <Object?, Object?>{};
       });
 
+  static Future<BootstrapState?> getBootstrapState() async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'getBootstrapState',
+    );
+    if (res == null) return null;
+    final cfgMap = res['config'] as Map<Object?, Object?>?;
+    final rawDevices = res['devices'] as List? ?? const [];
+    final rawHistory = res['history'] as List? ?? const [];
+    final rawRx = res['receiver_state'] as Map<Object?, Object?>?;
+    final rawProgress =
+        res['active_transfer_progress'] as Map<Object?, Object?>?;
+    final rawInstall = res['pending_install_prompt'] as Map<Object?, Object?>?;
+    return BootstrapState(
+      config: cfgMap != null
+          ? AirClipConfig.fromMap(cfgMap)
+          : AirClipConfig.empty(),
+      devices: rawDevices
+          .whereType<Map<Object?, Object?>>()
+          .map(DeviceInfo.fromMap)
+          .toList(),
+      history: rawHistory
+          .whereType<Map<Object?, Object?>>()
+          .map(TransferRecord.fromMap)
+          .toList(),
+      hasNotificationPermission:
+          (res['has_notification_permission'] as bool?) ?? true,
+      receiverState: rawRx != null
+          ? ReceiverState.fromMap(rawRx)
+          : ReceiverState.stopped(),
+      activeTransferProgress: rawProgress != null
+          ? TransferProgress.fromMap(rawProgress)
+          : null,
+      pendingInstallPrompt: rawInstall,
+      pendingPairingUri: res['pending_pairing_uri'] as String?,
+    );
+  }
+
   static Future<AirClipConfig> getConfig() async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>('getConfig');
     if (res == null) return AirClipConfig.empty();
@@ -60,10 +97,9 @@ class NativeBridge {
   }
 
   static Future<bool> setExcludeFromRecents(bool enabled) async {
-    final res = await _method.invokeMethod<bool>(
-      'setExcludeFromRecents',
-      {'enabled': enabled},
-    );
+    final res = await _method.invokeMethod<bool>('setExcludeFromRecents', {
+      'enabled': enabled,
+    });
     return res ?? enabled;
   }
 
@@ -77,8 +113,9 @@ class NativeBridge {
   }
 
   static Future<ProbeSummary> probeAndRefreshDevices() async {
-    final res = await _method
-        .invokeMethod<Map<Object?, Object?>>('probeAndRefreshDevices');
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'probeAndRefreshDevices',
+    );
     if (res == null) {
       return const ProbeSummary(
         vpsReachable: false,
@@ -109,21 +146,19 @@ class NativeBridge {
     String? targetDeviceId,
     String syncSource = 'share',
   }) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'sendText',
-      {
-        'text': text,
-        'sync_source': syncSource,
-        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-          'target_device_id': targetDeviceId,
-      },
-    );
+    final res = await _method.invokeMethod<Map<Object?, Object?>>('sendText', {
+      'text': text,
+      'sync_source': syncSource,
+      if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+        'target_device_id': targetDeviceId,
+    });
     return res ?? const {'ok': false};
   }
 
   static Future<ReceiverState> getReceiverState() async {
-    final res =
-        await _method.invokeMethod<Map<Object?, Object?>>('getReceiverState');
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'getReceiverState',
+    );
     if (res == null) return ReceiverState.stopped();
     return ReceiverState.fromMap(res);
   }
@@ -131,13 +166,11 @@ class NativeBridge {
   static Future<ClipboardActionResult> pullClipboardFromPc({
     String? targetDeviceId,
   }) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'pullClipboardFromPc',
-      {
-        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-          'target_device_id': targetDeviceId,
-      },
-    );
+    final res = await _method
+        .invokeMethod<Map<Object?, Object?>>('pullClipboardFromPc', {
+          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+            'target_device_id': targetDeviceId,
+        });
     if (res == null) {
       return const ClipboardActionResult(
         ok: false,
@@ -154,14 +187,12 @@ class NativeBridge {
     String? text,
     String? targetDeviceId,
   }) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'pushClipboardToPc',
-      {
-        if (text != null) 'text': text,
-        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-          'target_device_id': targetDeviceId,
-      },
-    );
+    final res = await _method
+        .invokeMethod<Map<Object?, Object?>>('pushClipboardToPc', {
+          if (text != null) 'text': text,
+          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+            'target_device_id': targetDeviceId,
+        });
     if (res == null) {
       return const ClipboardActionResult(
         ok: false,
@@ -188,8 +219,9 @@ class NativeBridge {
   }
 
   static Future<ServerBufferConfig> getServerConfig() async {
-    final res =
-        await _method.invokeMethod<Map<Object?, Object?>>('getServerConfig');
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'getServerConfig',
+    );
     if (res == null) {
       return const ServerBufferConfig(
         ok: false,
@@ -200,10 +232,13 @@ class NativeBridge {
     return ServerBufferConfig.fromMap(res);
   }
 
-  static Future<ServerBufferConfig> updateServerConfig(int maxOfflineMb) async {
+  static Future<ServerBufferConfig> updateServerConfig(
+    int maxOfflineMb, [
+    int ttl = 0,
+  ]) async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>(
       'updateServerConfig',
-      {'max_offline_mb': maxOfflineMb},
+      {'max_offline_mb': maxOfflineMb, 'offline_ttl_seconds': ttl},
     );
     if (res == null) {
       return const ServerBufferConfig(
@@ -216,56 +251,148 @@ class NativeBridge {
   }
 
   static Future<Map<Object?, Object?>> pullPendingItems() async {
-    final res =
-        await _method.invokeMethod<Map<Object?, Object?>>('pullPendingItems');
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'pullPendingItems',
+    );
     return res ?? const {'ok': false, 'pulled_count': 0};
   }
 
   static Future<bool> copyToClipboard(String text) async {
-    final res = await _method.invokeMethod<bool>(
-      'copyToClipboard',
-      {'text': text},
-    );
+    final res = await _method.invokeMethod<bool>('copyToClipboard', {
+      'text': text,
+    });
     return res ?? false;
   }
 
   static Future<Map<Object?, Object?>> openUri(
     String uri, {
     String? mimeType,
+    String? filename,
   }) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'openUri',
-      {
-        'uri': uri,
-        if (mimeType != null && mimeType.isNotEmpty) 'mime_type': mimeType,
-      },
-    );
+    final res = await _method.invokeMethod<Map<Object?, Object?>>('openUri', {
+      'uri': uri,
+      if (mimeType != null && mimeType.isNotEmpty) 'mime_type': mimeType,
+      if (filename != null && filename.isNotEmpty) 'filename': filename,
+    });
     return res ?? const {'ok': false, 'error': '无法打开文件'};
+  }
+
+  static Future<bool> canRequestPackageInstalls() async {
+    final res = await _method.invokeMethod<bool>('canRequestPackageInstalls');
+    return res ?? true;
+  }
+
+  static Future<bool> openInstallPermissionSettings() async {
+    final res = await _method.invokeMethod<bool>(
+      'openInstallPermissionSettings',
+    );
+    return res ?? false;
+  }
+
+  static Future<Map<Object?, Object?>?> consumePendingInstallPrompt() async {
+    return _method.invokeMethod<Map<Object?, Object?>>(
+      'consumePendingInstallPrompt',
+    );
   }
 
   static Future<Map<Object?, Object?>> pickMediaAndSend({
     String? targetDeviceId,
   }) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'pickMediaAndSend',
-      {
-        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-          'target_device_id': targetDeviceId,
-      },
-    );
+    final res = await _method
+        .invokeMethod<Map<Object?, Object?>>('pickMediaAndSend', {
+          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+            'target_device_id': targetDeviceId,
+        });
     return res ?? const {'ok': false};
   }
 
   static Future<Map<Object?, Object?>> pickFilesAndSend({
     String? targetDeviceId,
   }) async {
+    final res = await _method
+        .invokeMethod<Map<Object?, Object?>>('pickFilesAndSend', {
+          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+            'target_device_id': targetDeviceId,
+        });
+    return res ?? const {'ok': false};
+  }
+
+  static Future<TransferProgress?> getActiveTransferProgress() async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'pickFilesAndSend',
-      {
-        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-          'target_device_id': targetDeviceId,
-      },
+      'getActiveTransferProgress',
     );
+    if (res == null) return null;
+    return TransferProgress.fromMap(res);
+  }
+
+  static Future<Map<Object?, Object?>> checkMediaPermission() async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'checkMediaPermission',
+    );
+    return res ?? const {'granted': false, 'partial': false};
+  }
+
+  static Future<Map<Object?, Object?>> requestMediaPermission() async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'requestMediaPermission',
+    );
+    return res ?? const {'granted': false, 'partial': false};
+  }
+
+  static Future<List<MediaBucketInfo>> listMediaBuckets({
+    String filter = 'all',
+  }) async {
+    final raw = await _method.invokeMethod<List<Object?>>('listMediaBuckets', {
+      'filter': filter,
+    });
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map<Object?, Object?>>()
+        .map(MediaBucketInfo.fromMap)
+        .toList();
+  }
+
+  static Future<List<MediaItemInfo>> listMediaItems({
+    String bucketId = '__all__',
+    String filter = 'all',
+    int offset = 0,
+    int limit = 80,
+  }) async {
+    final raw = await _method.invokeMethod<List<Object?>>('listMediaItems', {
+      'bucket_id': bucketId,
+      'filter': filter,
+      'offset': offset,
+      'limit': limit,
+    });
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map<Object?, Object?>>()
+        .map(MediaItemInfo.fromMap)
+        .toList();
+  }
+
+  static Future<Uint8List?> getMediaThumbnail({
+    required int id,
+    required String kind,
+    int size = 256,
+  }) async {
+    return _method.invokeMethod<Uint8List>('getMediaThumbnail', {
+      'id': id,
+      'kind': kind,
+      'size': size,
+    });
+  }
+
+  static Future<Map<Object?, Object?>> sendMediaUris(
+    List<String> uris, {
+    String? targetDeviceId,
+  }) async {
+    final res = await _method
+        .invokeMethod<Map<Object?, Object?>>('sendMediaUris', {
+          'uris': uris,
+          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+            'target_device_id': targetDeviceId,
+        });
     return res ?? const {'ok': false};
   }
 
@@ -275,8 +402,9 @@ class NativeBridge {
   }
 
   static Future<bool> requestNotificationPermission() async {
-    final res =
-        await _method.invokeMethod<bool>('requestNotificationPermission');
+    final res = await _method.invokeMethod<bool>(
+      'requestNotificationPermission',
+    );
     return res ?? false;
   }
 

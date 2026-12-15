@@ -1,10 +1,7 @@
 import 'package:flutter/material.dart';
 
 class AccentPreset {
-  const AccentPreset({
-    required this.name,
-    required this.color,
-  });
+  const AccentPreset({required this.name, required this.color});
 
   final String name;
   final Color color;
@@ -30,21 +27,35 @@ class AirClipTheme {
   static const Color errorRed = Color(0xFFEF4444);
   static const Color clipboardPurple = Color(0xFF7C5CFC);
 
+  // Cache built ThemeData by (seedColor, brightness) so MaterialApp receives an
+  // identical reference across unrelated setState() calls, preventing expensive
+  // ColorScheme.fromSeed recalculation and spurious AnimatedTheme rebuilds.
+  static final Map<String, ThemeData> _themeCache = <String, ThemeData>{};
+
   static ThemeData build(Color seedColor, Brightness brightness) {
+    final cacheKey = '${seedColor.toARGB32()}:${brightness.name}';
+    final cached = _themeCache[cacheKey];
+    if (cached != null) return cached;
+
     final scheme = ColorScheme.fromSeed(
       seedColor: seedColor,
       brightness: brightness,
     );
 
     final isDark = brightness == Brightness.dark;
-    final scaffoldBg =
-        isDark ? scheme.surface : scheme.surfaceContainerLowest;
+    final scaffoldBg = isDark ? scheme.surface : scheme.surfaceContainerLowest;
 
-    return ThemeData(
+    final theme = ThemeData(
       useMaterial3: true,
       brightness: brightness,
       colorScheme: scheme,
       scaffoldBackgroundColor: scaffoldBg,
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+        },
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
@@ -89,8 +100,10 @@ class AirClipTheme {
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 16,
+          vertical: 14,
+        ),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(16),
           borderSide: BorderSide(
@@ -128,14 +141,15 @@ class AirClipTheme {
             borderRadius: BorderRadius.circular(16),
           ),
           side: BorderSide(color: scheme.outlineVariant),
-          textStyle: const TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-          ),
+          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
         ),
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
+        backgroundColor: scheme.primaryContainer,
+        contentTextStyle: TextStyle(color: scheme.onPrimaryContainer),
+        actionTextColor: scheme.primary,
+        insetPadding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
       dialogTheme: DialogThemeData(
@@ -144,5 +158,7 @@ class AirClipTheme {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       ),
     );
+    _themeCache[cacheKey] = theme;
+    return theme;
   }
 }

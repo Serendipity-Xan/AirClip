@@ -51,6 +51,41 @@ type DeviceInfo struct {
 	LANAddrs  []string `json:"lan_addrs"`
 	LANCertFP string   `json:"lan_cert_fp"`
 	LastSeen  int64    `json:"last_seen"`
+	LANFound  bool     `json:"-"` // Recent authenticated UDP response, not a TLS check.
+	LANOnly   bool     `json:"-"` // Never use P2P, relay or offline storage for this send.
+}
+
+func (d DeviceInfo) Hint() string { return IDHint(d.DeviceID) }
+
+func (d DeviceInfo) DisplayName() string {
+	if d.Name == "" || d.Name == d.DeviceID {
+		return "设备"
+	}
+	return d.Name
+}
+
+func (d DeviceInfo) Presence() string {
+	switch {
+	case d.LANFound && d.Online:
+		return "局域网已发现 · 公网在线"
+	case d.LANFound:
+		return "局域网已发现"
+	case d.Online:
+		return "公网在线"
+	case d.LastSeen > 0:
+		return "离线 · " + time.Unix(d.LastSeen, 0).Format("01-02 15:04")
+	default:
+		return "离线"
+	}
+}
+
+// IDHint is for display only. Always route by the complete DeviceID.
+func IDHint(id string) string {
+	if id == "" {
+		return "自动选择"
+	}
+	r := []rune(id)
+	return "…" + string(r[max(1, len(r)-6):])
 }
 
 // TransferMeta matches PROTOCOL.md section 3.2.
@@ -121,6 +156,7 @@ type ServerConfigResponse struct {
 
 // ServerConfigUpdateRequest matches PUT /api/v1/server/config.
 type ServerConfigUpdateRequest struct {
+	OfflineTTLSeconds int64 `json:"offline_ttl_seconds,omitempty"`
 	MaxOfflineMB      int64 `json:"max_offline_mb"`
 	MaxOfflineTotalMB int64 `json:"max_offline_total_mb,omitempty"`
 }

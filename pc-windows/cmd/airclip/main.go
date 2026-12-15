@@ -27,22 +27,47 @@ import (
 	"airclip/pc-windows/internal/relay"
 	"airclip/pc-windows/internal/sender"
 	"airclip/pc-windows/internal/sendto"
+	"airclip/pc-windows/internal/transfer"
 	"airclip/pc-windows/internal/tray"
 )
 
 const singleInstanceMutexName = `Local\AirClip_Windows_SingleInstance`
 
 func main() {
-	// CLI --send mode bypasses the single-instance tray mutex so Explorer "Send to -> AirClip"
-	// works seamlessly even while the background AirClip tray process is already running.
-	if len(os.Args) >= 2 && os.Args[1] == "--send" {
-		runSendCLI(os.Args[2:])
+	if len(os.Args) == 2 && os.Args[1] == "--desktop-ui" {
+		runDesktop()
+		return
+	}
+	// Forward Explorer requests to the running tray. A cold --send starts the
+	// tray so the new transfer is also visible in the taskbar panel.
+	fromExplorer := len(os.Args) > 1 && os.Args[1] == "--send"
+	if fromExplorer && forwardExplorer(os.Args[2:]) {
+		return
+	}
+	if fromExplorer && len(os.Args) == 2 {
+		tray.ShowMessageBox("AirClip", "请先选择文件", true)
 		return
 	}
 
+	// The browser UI stays available by explicit request for compatibility.
+	var launch string
+	switch {
+	case len(os.Args) == 1:
+		launch = "::airclip-home::"
+	case len(os.Args) == 2 && os.Args[1] == "--web-config":
+		launch = "::airclip-web-config::"
+	case len(os.Args) == 2 && os.Args[1] == "--web-pair":
+		launch = "::airclip-web-pair::"
+	}
 	mutexHandle, acquired, err := tray.AcquireSingleInstance(singleInstanceMutexName)
 	if err == nil && !acquired {
-		// Another AirClip tray instance is already running.
+		if launch != "" {
+			forwardExplorer([]string{launch})
+		}
+		// Compatibility for an older tray without a named pipe.
+		if fromExplorer && !forwardExplorer(os.Args[2:]) {
+			runSendCLI(os.Args[2:])
+		}
 		return
 	}
 	if mutexHandle != 0 {
@@ -64,38 +89,49 @@ func main() {
 	if err != nil {
 		log.Fatalf("resolve config path: %v", err)
 	}
-	store, err := config.NewStore(cfgPath, config.PortableConfigPath())
+	store, created, err := config.OpenStore(cfgPath, config.PortableConfigPath())
 	if err != nil {
 		log.Fatalf("load config: %v", err)
+	}
+	if created {
+		// The two switches live in Windows. Never reapply them on subsequent
+		// launches, even if a user disables them outside AirClip.
+		if err := autostart.SetEnabled(true); err != nil {
+			log.Printf("enable autostart: %v", err)
+		}
+		if err := sendto.SetEnabled(true); err != nil {
+			log.Printf("enable Explorer SendTo: %v", err)
+		}
 	}
 
 	certBundle, err := lan.LoadOrCreateCert(appDir)
 	if err != nil {
 		log.Fatalf("load/create LAN TLS cert: %v", err)
 	}
-	log.Printf("AirClip starting: device_id=%s cert_fp=%s", store.Get().DeviceID, certBundle.Fingerprint)
+	log.Printf("AirClip starting: device=%s", protocol.IDHint(store.Get().DeviceID))
 
-	cacheDir, err := config.DefaultCacheDir()
-	if err != nil {
-		log.Fatalf("resolve cache dir: %v", err)
-	}
+	cacheDir := filepath.Join(appDir, "staging", fmt.Sprintf("run-%d", time.Now().UnixNano()))
 	cacheMgr, err := receiver.NewCacheManager(cacheDir)
 	if err != nil {
 		log.Fatalf("init cache manager: %v", err)
 	}
 
+	history := openHistory(appDir)
+	transfer.OnSent(history.sent)
+	var relayPeers func() []protocol.DeviceInfo
 	var trayApp *tray.App
 	clip := clipboard.NewWinClipboard()
 	echoGuard := clipboard.NewEchoGuard(clipboard.DefaultEchoTTL)
-	outSender := sender.New(store.Get)
+	outSender := sender.New(store.Network, store)
 
 	agg := receiver.NewAggregator(receiver.AggregatorOptions{
 		Cache:             cacheMgr,
 		Clipboard:         clip,
 		EchoGuard:         echoGuard,
-		GetConfig:         store.Get,
+		GetConfig:         func() config.Config { c := store.Get(); c.ReceiveDir = receiveDir(appDir, c); return c },
 		InactivityTimeout: receiver.DefaultInactivityTimeout,
 		OnDelivered: func(ev receiver.DeliveryEvent) {
+			history.received(ev)
 			title, body := receiver.FormatNotification(ev)
 			if ev.Err != nil {
 				log.Printf("delivery error batch=%s mode=%s: %v", ev.BatchID, ev.Mode, ev.Err)
@@ -109,20 +145,36 @@ func main() {
 		},
 	})
 
-	lanServer, err := lan.StartServer(store.Get().LANPort, certBundle, store.Get, agg)
+	lanServer, err := lan.StartServer(store.Get().LANPort, certBundle, store.Get, agg, store)
 	if err != nil {
 		agg.Close()
 		log.Fatalf("start LAN HTTPS server: %v", err)
 	}
 	log.Printf("LAN HTTPS receiver listening on port %d", lanServer.Port())
 
-	readClipboardSnapshot := func() protocol.ClipboardSnapshot {
+	var dispatchPull func(string, []string)
+	readClipboardSnapshot := func(peer string, local bool) protocol.ClipboardSnapshot {
+		c := store.Network()
+		allowed := c.Allowed(peer)
+		refuse := func(msg string) protocol.ClipboardSnapshot {
+			return protocol.ClipboardSnapshot{Kind: "error", Message: msg}
+		}
+		if peer == c.DeviceID || c.Hidden(peer) || (local && allowed&config.Local == 0) || (!local && allowed&(config.Direct|config.Relay) == 0) {
+			return refuse("当前通道未启用，无法拉取剪贴板")
+		}
 		content, err := clip.Read()
 		if err != nil {
 			return protocol.ClipboardSnapshot{
 				Kind:    "error",
 				Message: "读取电脑剪贴板失败: " + err.Error(),
 			}
+		}
+		if !local && allowed&config.Relay == 0 && (content.Kind == clipboard.ContentText || content.Kind == clipboard.ContentImage) {
+			if peer == "" || dispatchPull == nil {
+				return refuse("无法确认请求设备")
+			}
+			go sendDirectSnapshot(outSender, relayPeers(), peer, content)
+			return protocol.ClipboardSnapshot{Kind: "queued", Message: "正在通过 P2P 发送剪贴板"}
 		}
 		switch content.Kind {
 		case clipboard.ContentText:
@@ -140,10 +192,14 @@ func main() {
 				Body:     content.PNGBytes,
 			}
 		case clipboard.ContentFiles:
-			return protocol.ClipboardSnapshot{
-				Kind:    "files",
-				Message: fmt.Sprintf("电脑剪贴板当前是 %d 个文件，请在电脑直接拖入投递区或右键发送", len(content.Files)),
+			if peer == "" || dispatchPull == nil {
+				return refuse("无法确认请求设备，请升级手机端")
 			}
+			if err := checkClipboardFiles(content.Files); err != nil {
+				return refuse(err.Error())
+			}
+			go dispatchPull(peer, content.Files)
+			return protocol.ClipboardSnapshot{Kind: "queued", Message: fmt.Sprintf("已请求传输 %d 个文件", len(content.Files))}
 		default:
 			return protocol.ClipboardSnapshot{
 				Kind:    "empty",
@@ -151,7 +207,6 @@ func main() {
 			}
 		}
 	}
-	lanServer.SetClipboardProvider(readClipboardSnapshot)
 
 	discovery, err := lan.StartDiscoveryResponder(
 		fmt.Sprintf(":%d", lan.DefaultDiscoveryPort),
@@ -174,64 +229,17 @@ func main() {
 	var relayClient *relay.Client
 	var lanPeersMu sync.Mutex
 	lanPeers := make(map[string]protocol.DeviceInfo)
-
-	mergePeerLists := func(wsDevices []protocol.DeviceInfo, extra []protocol.DeviceInfo) []protocol.DeviceInfo {
-		byID := make(map[string]protocol.DeviceInfo, len(wsDevices)+len(extra))
-		for _, d := range wsDevices {
-			if d.DeviceID != "" {
-				byID[d.DeviceID] = d
-			}
-		}
-		for _, d := range extra {
-			if d.DeviceID == "" {
-				continue
-			}
-			if prev, exists := byID[d.DeviceID]; exists {
-				merged := prev
-				if d.Online {
-					merged.Online = true
-				}
-				if d.LANCertFP != "" {
-					merged.LANCertFP = d.LANCertFP
-				}
-				if d.Name != "" && (merged.Name == "" || merged.Name == merged.DeviceID) {
-					merged.Name = d.Name
-				}
-				if d.Platform != "" && merged.Platform == "" {
-					merged.Platform = d.Platform
-				}
-				seen := make(map[string]struct{}, len(merged.LANAddrs)+len(d.LANAddrs))
-				var addrs []string
-				for _, a := range append(append([]string(nil), d.LANAddrs...), merged.LANAddrs...) {
-					if a == "" {
-						continue
-					}
-					if _, dup := seen[a]; !dup {
-						seen[a] = struct{}{}
-						addrs = append(addrs, a)
-					}
-				}
-				merged.LANAddrs = addrs
-				if d.LastSeen > merged.LastSeen {
-					merged.LastSeen = d.LastSeen
-				}
-				byID[d.DeviceID] = merged
-			} else {
-				byID[d.DeviceID] = d
-			}
-		}
-		out := make([]protocol.DeviceInfo, 0, len(byID))
-		for _, d := range byID {
-			out = append(out, d)
-		}
-		return out
-	}
+	lanToken := store.Get().Token
 
 	snapshotLANPeers := func() []protocol.DeviceInfo {
 		lanPeersMu.Lock()
 		defer lanPeersMu.Unlock()
 		out := make([]protocol.DeviceInfo, 0, len(lanPeers))
-		for _, d := range lanPeers {
+		for id, d := range lanPeers {
+			if time.Now().Unix()-d.LastSeen > 15 {
+				delete(lanPeers, id)
+				continue
+			}
 			out = append(out, d)
 		}
 		return out
@@ -246,6 +254,10 @@ func main() {
 			return nil
 		}
 		lanPeersMu.Lock()
+		if lanToken != cfg.Token {
+			lanPeersMu.Unlock()
+			return nil
+		}
 		for _, d := range found {
 			if d.DeviceID == "" || d.DeviceID == cfg.DeviceID {
 				continue
@@ -256,67 +268,52 @@ func main() {
 		return found
 	}
 
-	formatTrayStatus := func(st relay.Status) (connected bool, statusText, tooltip string) {
-		cfg := store.Get()
-		if strings.TrimSpace(cfg.ServerURL) == "" {
-			if strings.TrimSpace(cfg.Token) != "" {
-				lanAddrs := getLANAddrs()
-				if len(lanAddrs) > 0 {
-					return true,
-						fmt.Sprintf("AirClip · 纯局域网就绪 (%s)", lanAddrs[0]),
-						fmt.Sprintf("AirClip · 纯局域网就绪（%s，右键扫码直连，无需服务器）", lanAddrs[0])
-				}
-				return true, "AirClip · 纯局域网就绪", "AirClip · 纯局域网就绪（无需服务器，右键显示配对二维码）"
-			}
-			return false, "AirClip · 未配置", "AirClip · 未配置（右键打开设置）"
-		}
-		if st.Connected {
-			totalDevices := len(st.Devices)
-			if totalDevices == 0 {
-				totalDevices = st.OnlinePeers + 1
-			}
-			statusText = fmt.Sprintf("AirClip · 已连接 (%d 台设备)", totalDevices)
-			tooltip = fmt.Sprintf("AirClip · 已连接（%d 台其他设备在线）", st.OnlinePeers)
-			return true, statusText, tooltip
-		}
-		return false, "AirClip · 离线重连中", "AirClip · 离线重连中"
+	refreshStatus := func(st relay.Status) {
+		cfg := store.Network()
+		conn, tip := trayStatus(cfg, st, peerList(cfg, st.Devices, snapshotLANPeers(), false))
+		trayApp.UpdateStatus(conn, tip)
 	}
 
 	relayClient = relay.NewClient(relay.Options{
-		GetConfig:    store.Get,
-		GetLANAddrs:  getLANAddrs,
-		CertFP:       certBundle.Fingerprint,
-		Ingestor:     agg,
-		GetClipboard: readClipboardSnapshot,
-		Logf:         log.Printf,
-		OnStatusChange: func(st relay.Status) {
-			if trayApp != nil {
-				conn, _, tip := formatTrayStatus(st)
-				trayApp.UpdateStatus(conn, tip)
-			}
-		},
+		Store:          store,
+		GetConfig:      store.Network,
+		GetLANAddrs:    getLANAddrs,
+		CertFP:         certBundle.Fingerprint,
+		Ingestor:       agg,
+		GetClipboard:   readClipboardSnapshot,
+		Logf:           log.Printf,
+		OnStatusChange: refreshStatus,
 	})
 
+	relayPeers = func() []protocol.DeviceInfo { return relayClient.Status().Devices }
 	webUI.SetDevicesProvider(func() []protocol.DeviceInfo {
-		return mergePeerLists(relayClient.Status().Devices, snapshotLANPeers())
+		return peerList(store.Get(), relayClient.Status().Devices, snapshotLANPeers(), true)
 	})
 	webUI.SetServerConfigClient(outSender.GetServerConfig, outSender.UpdateServerConfig)
 
 	// Track connection-relevant fields so local toggles don't needlessly drop & reconnect WS.
 	var connCfgMu sync.Mutex
-	initCfg := store.Get()
+	initCfg := store.Network()
 	lastServerURL := initCfg.ServerURL
 	lastToken := initCfg.Token
 	lastDeviceName := initCfg.DeviceName
 
 	store.OnChange(func(cfg config.Config) {
-		log.Printf("config updated: server_url=%s batch_mode=%s single_image_mode=%s hotkey=%v(%s) target=%s",
-			cfg.ServerURL, cfg.BatchMode, cfg.SingleImageMode, cfg.HotkeyEnabled, cfg.QuickSendHotkey, cfg.DefaultTargetID)
+		if cfg.Disconnect {
+			cfg.ServerURL = ""
+		}
+		log.Printf("config updated: relay=%t send_lan_only=%t target=%s", cfg.ServerURL != "", cfg.SendLANOnly, protocol.IDHint(cfg.DefaultTargetID))
 		if trayApp != nil {
 			trayApp.SetHotkeyConfig(cfg.HotkeyEnabled, cfg.QuickSendHotkey)
 		}
 		connCfgMu.Lock()
 		reconnect := cfg.ServerURL != lastServerURL || cfg.Token != lastToken || cfg.DeviceName != lastDeviceName
+		if cfg.Token != lastToken {
+			lanPeersMu.Lock()
+			lanToken = cfg.Token
+			clear(lanPeers)
+			lanPeersMu.Unlock()
+		}
 		if reconnect {
 			lastServerURL = cfg.ServerURL
 			lastToken = cfg.Token
@@ -326,38 +323,30 @@ func main() {
 		if reconnect {
 			relayClient.NotifyConfigChanged()
 		}
+		refreshStatus(relayClient.Status())
 	})
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
-	relayClient.Start(runCtx)
 
 	const waitForPhoneTimeout = 15 * time.Second
 
 	resolveTargetByID := func(ctx context.Context, preferredID string, allowActiveDiscovery bool) (protocol.DeviceInfo, bool) {
-		cfg := store.Get()
-		wantID := strings.TrimSpace(preferredID)
-		if wantID == "" {
-			wantID = cfg.DefaultTargetID
+		cfg := store.Network()
+		if allowActiveDiscovery {
+			fresh := discoverAndCacheLANPeers(ctx, cfg)
+			if d, ok := chooseTarget(cfg, relayClient.Status().Devices, fresh, preferredID); ok && d.LANFound {
+				return d, true
+			}
 		}
-		combined := mergePeerLists(relayClient.Status().Devices, snapshotLANPeers())
-		if target, ok := sender.ResolveTarget(combined, cfg.DeviceID, wantID); ok {
-			return target, true
+		st := relayClient.Status()
+		if d, ok := chooseTarget(cfg, st.Devices, snapshotLANPeers(), preferredID); ok {
+			return d, true
 		}
-		if allowActiveDiscovery && cfg.ServerURL != "" && cfg.Token != "" {
+		if allowActiveDiscovery && !st.Connected && cfg.ServerURL != "" && cfg.Token != "" {
 			fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
 			if fetched, err := outSender.FetchDevices(fetchCtx); err == nil {
-				combined = mergePeerLists(fetched, snapshotLANPeers())
-				if target, ok := sender.ResolveTarget(combined, cfg.DeviceID, wantID); ok {
-					return target, true
-				}
-			}
-		}
-		if allowActiveDiscovery && strings.TrimSpace(cfg.Token) != "" {
-			discovered := discoverAndCacheLANPeers(ctx, cfg)
-			combined = mergePeerLists(combined, discovered)
-			if target, ok := sender.ResolveTarget(combined, cfg.DeviceID, wantID); ok {
-				return target, true
+				return chooseTarget(cfg, fetched, snapshotLANPeers(), preferredID)
 			}
 		}
 		return protocol.DeviceInfo{}, false
@@ -365,32 +354,17 @@ func main() {
 
 	// waitForPhoneAvailable polls LAN UDP discovery (and VPS WS status when configured)
 	// for up to 15 seconds until the user opens the AirClip Android homepage.
-	waitForPhoneAvailable := func(ctx context.Context, preferredID string, requireOnline bool) (protocol.DeviceInfo, bool) {
+	waitForPhoneAvailable := func(ctx context.Context, preferredID string, localOnly bool) (protocol.DeviceInfo, bool) {
 		deadline := time.Now().Add(waitForPhoneTimeout)
 		for time.Now().Before(deadline) {
 			if ctx.Err() != nil {
 				return protocol.DeviceInfo{}, false
 			}
-			cfg := store.Get()
+			cfg := store.Network()
 			discovered := discoverAndCacheLANPeers(ctx, cfg)
-			combined := mergePeerLists(relayClient.Status().Devices, snapshotLANPeers())
-			combined = mergePeerLists(combined, discovered)
-			wantID := strings.TrimSpace(preferredID)
-			if wantID == "" {
-				wantID = cfg.DefaultTargetID
-			}
-			if target, ok := sender.ResolveTarget(combined, cfg.DeviceID, wantID); ok {
-				if !requireOnline || target.Online || len(discovered) > 0 {
-					// If pure LAN or discovered on LAN right now, verify it's freshly reachable
-					for _, d := range discovered {
-						if d.DeviceID == target.DeviceID {
-							return target, true
-						}
-					}
-					if target.Online && cfg.ServerURL != "" {
-						return target, true
-					}
-				}
+			cfg.SendLANOnly = cfg.SendLANOnly || localOnly
+			if target, ok := chooseTarget(cfg, relayClient.Status().Devices, discovered, preferredID); ok && (target.LANFound || target.Online) {
+				return target, true
 			}
 			select {
 			case <-ctx.Done():
@@ -402,12 +376,12 @@ func main() {
 	}
 
 	sendFilesSmart := func(preferredTargetID string, paths []string) {
-		cfg := store.Get()
+		cfg := store.Network()
 		if strings.TrimSpace(cfg.Token) == "" {
 			trayApp.ShowNotification("AirClip 未配置", "请先右键打开「配置服务器与密钥...」完成配置")
 			return
 		}
-		hasServer := strings.TrimSpace(cfg.ServerURL) != ""
+		hasServer := serverAllowed(cfg, preferredTargetID)
 
 		target, ok := resolveTargetByID(runCtx, preferredTargetID, true)
 		if !ok {
@@ -418,11 +392,11 @@ func main() {
 				)
 				target, ok = waitForPhoneAvailable(runCtx, preferredTargetID, true)
 				if !ok {
-					trayApp.ShowNotification("AirClip 等待超时", "15 秒内未检测到手机端 AirClip，请打开手机首页后重试")
+					trayApp.ShowNotification("AirClip 等待超时", targetHint(cfg, preferredTargetID))
 					return
 				}
 			} else {
-				trayApp.ShowNotification("AirClip 未发现目标设备", "请先在手机端扫码配对，或检查网络连接")
+				trayApp.ShowNotification("AirClip 未发现目标设备", targetHint(cfg, preferredTargetID))
 				return
 			}
 		}
@@ -430,22 +404,19 @@ func main() {
 		res, err := outSender.SendFiles(runCtx, target, paths, protocol.SyncSourceShare)
 		if err != nil {
 			var apiErr *sender.APIError
-			needWaitForPhone := !hasServer ||
+			needWaitForPhone := errors.Is(err, sender.ErrLANProbe) ||
 				(errors.As(err, &apiErr) && (apiErr.Code == "TARGET_OFFLINE_TOO_LARGE" || apiErr.Code == "OFFLINE_QUOTA_FULL"))
 
 			if needWaitForPhone {
-				if !hasServer {
-					trayApp.ShowNotification(
-						"AirClip 等待手机端接收",
-						"手机端 AirClip 未打开，请在 15 秒内打开手机端首页，打开后将自动开始传输",
-					)
+				if errors.Is(err, sender.ErrLANProbe) {
+					trayApp.ShowNotification("AirClip 等待局域网直连", "安全连接失败，未上传公网。请保持手机 AirClip 在前台，15 秒内将重试。")
 				} else {
 					trayApp.ShowNotification(
 						"AirClip 文件超过服务器缓冲上限",
 						"请 15 秒内打开手机端 AirClip 首页，打开后将自动开始在线/局域网传输",
 					)
 				}
-				waitedTarget, found := waitForPhoneAvailable(runCtx, target.DeviceID, true)
+				waitedTarget, found := waitForPhoneAvailable(runCtx, target.DeviceID, target.LANOnly)
 				if found {
 					res, err = outSender.SendFiles(runCtx, waitedTarget, paths, protocol.SyncSourceShare)
 				}
@@ -453,12 +424,12 @@ func main() {
 		}
 
 		if err != nil {
-			log.Printf("send files to %s failed: %v", target.Name, err)
+			log.Printf("send files to %s failed: %v", target.Hint(), err)
 			trayApp.ShowNotification("AirClip 发送失败", sender.FriendlyError(err))
 			return
 		}
 
-		log.Printf("sent %d files (%d bytes) to %s via %s", res.Count, res.Bytes, res.TargetName, res.Mode)
+		log.Printf("sent %d files (%d bytes) to %s via %s", res.Count, res.Bytes, target.Hint(), res.Mode)
 		if res.Mode == protocol.ModeOffline {
 			trayApp.ShowNotification(
 				"AirClip 已通过公网暂存发送",
@@ -472,27 +443,29 @@ func main() {
 		}
 	}
 
-	handleManualPushClipboard := func() {
-		cfg := store.Get()
+	dispatchPull = sendFilesSmart
+	lanServer.SetClipboardProvider(readClipboardSnapshot)
+	handleManualPushClipboard := func(id string) {
+		cfg := store.Network()
 		if strings.TrimSpace(cfg.Token) == "" {
 			trayApp.ShowNotification("AirClip 未配置", "请先右键打开「配置服务器与密钥...」完成配置")
 			return
 		}
-		hasServer := strings.TrimSpace(cfg.ServerURL) != ""
-		target, ok := resolveTargetByID(runCtx, "", true)
+		hasServer := serverAllowed(cfg, id)
+		target, ok := resolveTargetByID(runCtx, id, true)
 		if !ok {
 			if !hasServer {
 				trayApp.ShowNotification(
 					"AirClip 等待手机端接收",
 					"纯局域网模式下请 15 秒内打开手机端 AirClip 首页，打开后将自动发送",
 				)
-				target, ok = waitForPhoneAvailable(runCtx, "", true)
+				target, ok = waitForPhoneAvailable(runCtx, id, true)
 				if !ok {
-					trayApp.ShowNotification("AirClip 等待超时", "15 秒内未检测到手机端 AirClip，请打开手机首页后重试")
+					trayApp.ShowNotification("AirClip 等待超时", targetHint(cfg, ""))
 					return
 				}
 			} else {
-				trayApp.ShowNotification("AirClip 未发现目标设备", "请先在手机端扫码配对，或检查网络连接")
+				trayApp.ShowNotification("AirClip 未发现目标设备", targetHint(cfg, ""))
 				return
 			}
 		}
@@ -530,22 +503,22 @@ func main() {
 		}
 
 		res, sendErr = sendOnce(target)
-		if sendErr != nil && !hasServer {
+		if errors.Is(sendErr, sender.ErrLANProbe) {
 			trayApp.ShowNotification(
 				"AirClip 等待手机端接收",
 				"请 15 秒内打开手机端 AirClip 首页，打开后将自动开始传输",
 			)
-			if waitedTarget, found := waitForPhoneAvailable(runCtx, target.DeviceID, true); found {
+			if waitedTarget, found := waitForPhoneAvailable(runCtx, target.DeviceID, target.LANOnly); found {
 				res, sendErr = sendOnce(waitedTarget)
 			}
 		}
 
 		if sendErr != nil {
-			log.Printf("manual push (%s) to %s failed: %v", content.Kind, target.Name, sendErr)
+			log.Printf("manual push (%s) to %s failed: %v", content.Kind, target.Hint(), sendErr)
 			trayApp.ShowNotification("AirClip 发送失败", sender.FriendlyError(sendErr))
 			return
 		}
-		log.Printf("manual pushed %s (%d bytes) to %s via %s", label, res.Bytes, res.TargetName, res.Mode)
+		log.Printf("manual pushed %s (%d bytes) to %s via %s", label, res.Bytes, target.Hint(), res.Mode)
 		if res.Mode == protocol.ModeOffline {
 			trayApp.ShowNotification(
 				"AirClip 已通过公网暂存发送",
@@ -557,28 +530,6 @@ func main() {
 				fmt.Sprintf("已将%s发送到 %s（%s）", label, res.TargetName, sender.RouteLabel(res.Mode)),
 			)
 		}
-	}
-
-	handlePickFiles := func() {
-		cfg := store.Get()
-		if strings.TrimSpace(cfg.Token) == "" {
-			trayApp.ShowNotification("AirClip 未配置", "请先右键打开「配置服务器与密钥...」完成配置")
-			return
-		}
-		targetName := "手机"
-		if target, ok := resolveTargetByID(runCtx, "", false); ok && target.Name != "" {
-			targetName = target.Name
-		}
-
-		paths, err := tray.PickFiles(fmt.Sprintf("选择要发送到 %s 的文件", targetName))
-		if err != nil {
-			trayApp.ShowNotification("AirClip 打开文件选择器失败", err.Error())
-			return
-		}
-		if len(paths) == 0 {
-			return
-		}
-		sendFilesSmart("", paths)
 	}
 
 	var shutdownOnce sync.Once
@@ -601,55 +552,62 @@ func main() {
 		})
 	}
 
+	desk := &desktop{}
+	home := func() { desk.open(runCtx, "home") }
+	desk.handle = desktopHandler(runCtx, desk, store, appDir, cacheDir, history, func() []protocol.DeviceInfo {
+		return peerList(store.Network(), relayClient.Status().Devices, snapshotLANPeers(), true)
+	}, func() {
+		found := discoverAndCacheLANPeers(runCtx, store.Network())
+		syncCtx, cancel := context.WithTimeout(runCtx, 2*time.Second)
+		outSender.SyncLANRoutes(syncCtx, routePeers(store.Get(), found))
+		cancel()
+		_ = store.SyncRoutes(runCtx)
+	}, sendFilesSmart, handleManualPushClipboard, func() string {
+		addrs := getLANAddrs()
+		first := ""
+		if len(addrs) > 0 {
+			first = addrs[0]
+		}
+		return qr.BuildPairURI(store.Network(), first, certBundle.Fingerprint)
+	}, shutdown, func() bool { return relayClient.Status().Connected }, outSender, func() { trayApp.ShowDropZone() })
 	trayApp = tray.NewApp(tray.Callbacks{
+		OnHome: home, OnTransfers: func() { desk.open(runCtx, "live") },
+		DiscoverLAN: func() {
+			discoverAndCacheLANPeers(runCtx, store.Get())
+			refreshStatus(relayClient.Status())
+		},
 		GetMenuState: func() tray.MenuState {
-			cfg := store.Get()
+			cfg := store.Network()
 			st := relayClient.Status()
-			conn, statusText, tooltip := formatTrayStatus(st)
+			remotes := peerList(cfg, st.Devices, snapshotLANPeers(), false)
+			conn, statusText := trayStatus(cfg, st, remotes)
 			autoEnabled, _ := autostart.IsEnabled()
-			sendToEnabled, _ := sendto.IsEnabled()
-
-			allDevices := mergePeerLists(st.Devices, snapshotLANPeers())
-			remotes := sender.RemoteDevices(allDevices, cfg.DeviceID)
-			activeTarget, hasTarget := sender.ResolveTarget(allDevices, cfg.DeviceID, cfg.DefaultTargetID)
 			targetOpts := make([]tray.TargetOption, 0, len(remotes))
 			for _, d := range remotes {
-				name := d.Name
-				if name == "" {
-					name = d.DeviceID
-				}
 				targetOpts = append(targetOpts, tray.TargetOption{
-					DeviceID: d.DeviceID,
-					Name:     name,
-					Platform: d.Platform,
-					Online:   d.Online,
-					Active:   hasTarget && d.DeviceID == activeTarget.DeviceID,
+					DeviceID: d.DeviceID, Name: d.DisplayName(), Platform: d.Platform,
+					Online: d.Online, LANFound: d.LANFound, Presence: d.Presence(),
+					Active: d.DeviceID == cfg.DefaultTargetID, Allowed: cfg.Allowed(d.DeviceID),
 				})
 			}
-			activeName := ""
-			if hasTarget {
-				activeName = activeTarget.Name
-				if activeName == "" {
-					activeName = activeTarget.DeviceID
-				}
+			if len(targetOpts) == 1 && cfg.DefaultTargetID == "" {
+				targetOpts[0].Active = true
 			}
 
 			return tray.MenuState{
 				Connected:       conn,
-				StatusText:      statusText,
-				Tooltip:         tooltip,
-				ActiveTarget:    activeName,
+				Tooltip:         statusText,
+				DefaultID:       cfg.DefaultTargetID,
+				DefaultAllowed:  cfg.Allowed(cfg.DefaultTargetID),
 				Targets:         targetOpts,
 				HotkeyEnabled:   cfg.HotkeyEnabled,
 				QuickSendHotkey: cfg.QuickSendHotkey,
-				BatchAtomic:     cfg.BatchMode == config.BatchModeAtomic,
-				SingleImgBitmap: cfg.SingleImageMode == config.SingleImageBitmap,
 				AutoStart:       autoEnabled,
-				SendToEnabled:   sendToEnabled,
 			}
 		},
-		OnPushClipboard: handleManualPushClipboard,
-		OnPickFiles:     handlePickFiles,
+		GetKeys:         store.Get,
+		OnPushClipboard: func() { handleManualPushClipboard("") },
+		OnPickFiles:     func() { desk.open(runCtx, "picker") },
 		OnDropFiles: func(targetDeviceID string, paths []string) {
 			sendFilesSmart(targetDeviceID, paths)
 		},
@@ -661,71 +619,17 @@ func main() {
 				trayApp.ShowNotification("AirClip 设置失败", err.Error())
 				return
 			}
-			name := deviceID
-			for _, d := range relayClient.Status().Devices {
-				if d.DeviceID == deviceID && d.Name != "" {
-					name = d.Name
+			name := protocol.IDHint(deviceID)
+			for _, d := range peerList(store.Get(), relayClient.Status().Devices, snapshotLANPeers(), false) {
+				if d.DeviceID == deviceID {
+					name = d.DisplayName()
 					break
 				}
 			}
 			trayApp.ShowNotification("AirClip 默认目标已切换", fmt.Sprintf("当前发送目标：%s", name))
 		},
-		OnShowQR: func() {
-			u, err := webUI.PairURL()
-			if err != nil {
-				log.Printf("start pair webui failed: %v", err)
-				return
-			}
-			if err := tray.OpenShell(u); err != nil {
-				log.Printf("open pair URL failed: %v", err)
-			}
-		},
-		OnOpenConfig: func() {
-			u, err := webUI.ConfigURL()
-			if err != nil {
-				log.Printf("start config webui failed: %v", err)
-				return
-			}
-			if err := tray.OpenShell(u); err != nil {
-				log.Printf("open config URL failed: %v", err)
-			}
-		},
-		OnToggleBatch: func() {
-			updated, err := store.Update(func(c *config.Config) {
-				if c.BatchMode == config.BatchModeAtomic {
-					c.BatchMode = config.BatchModeImmediate
-				} else {
-					c.BatchMode = config.BatchModeAtomic
-				}
-			})
-			if err != nil {
-				trayApp.ShowNotification("AirClip 设置失败", err.Error())
-				return
-			}
-			if updated.BatchMode == config.BatchModeAtomic {
-				trayApp.ShowNotification("AirClip 批量模式已切换", "当前：收齐后一次性写入剪贴板（适合多文件批量发送）")
-			} else {
-				trayApp.ShowNotification("AirClip 批量模式已切换", "当前：逐个到达立即写入剪贴板")
-			}
-		},
-		OnToggleImage: func() {
-			updated, err := store.Update(func(c *config.Config) {
-				if c.SingleImageMode == config.SingleImageBitmap {
-					c.SingleImageMode = config.SingleImageFile
-				} else {
-					c.SingleImageMode = config.SingleImageBitmap
-				}
-			})
-			if err != nil {
-				trayApp.ShowNotification("AirClip 设置失败", err.Error())
-				return
-			}
-			if updated.SingleImageMode == config.SingleImageBitmap {
-				trayApp.ShowNotification("AirClip 单图模式已切换", "当前：单图优先写入位图 CF_DIB（适合直接 Ctrl+V）")
-			} else {
-				trayApp.ShowNotification("AirClip 单图模式已切换", "当前：单图按文件写入剪贴板 CF_HDROP")
-			}
-		},
+		OnShowQR:     func() { desk.open(runCtx, "pair") },
+		OnOpenConfig: func() { desk.open(runCtx, "network") },
 		OnToggleAuto: func() {
 			enabled, err := autostart.IsEnabled()
 			if err != nil {
@@ -743,30 +647,18 @@ func main() {
 				trayApp.ShowNotification("AirClip 开机自启已关闭", "已从当前用户启动项移除")
 			}
 		},
-		OnToggleSendTo: func() {
-			enabled, err := sendto.IsEnabled()
-			if err != nil {
-				trayApp.ShowNotification("AirClip「发送到」检测失败", err.Error())
-				return
-			}
-			next := !enabled
-			if err := sendto.SetEnabled(next); err != nil {
-				trayApp.ShowNotification("AirClip「发送到」设置失败", err.Error())
-				return
-			}
-			if next {
-				trayApp.ShowNotification("已添加到资源管理器「发送到」", "在任意文件上右键 → 发送到 → AirClip 即可一键发送")
-			} else {
-				trayApp.ShowNotification("已移除资源管理器「发送到」快捷方式", "你可以随时在托盘菜单重新开启")
-			}
-		},
 		OnOpenCacheDir: func() {
-			if err := tray.OpenShell(cacheMgr.Root()); err != nil {
-				log.Printf("open cache dir failed: %v", err)
+			dir := receiveDir(appDir, store.Get())
+			err := os.MkdirAll(dir, 0700)
+			if err == nil {
+				err = tray.OpenShell(dir)
+			}
+			if err != nil {
+				trayApp.ShowNotification("AirClip 打开接收文件夹失败", err.Error())
 			}
 		},
 		OnClearCache: func() {
-			stats, err := cacheMgr.ClearAll()
+			stats, err := cleanStaging(cacheDir)
 			if err != nil {
 				trayApp.ShowNotification("AirClip 清理缓存失败", err.Error())
 				return
@@ -774,8 +666,93 @@ func main() {
 			freedMB := float64(stats.FreedBytes) / (1024 * 1024)
 			trayApp.ShowNotification("AirClip 缓存已清理", fmt.Sprintf("已移除 %d 个缓存目录，释放 %.2f MiB", stats.RemovedDirs, freedMB))
 		},
-		OnQuit: shutdown,
+		Outgoing: func(id string) ([]tray.PendingFile, error) { return pendingFiles(runCtx, store.Network(), id) },
+		OnQuit:   shutdown,
 	})
+
+	openPage := func(page string) bool {
+		var getURL func() (string, error)
+		switch page {
+		case "::airclip-home::":
+			home()
+			return true
+		case "::airclip-web-config::":
+			getURL = webUI.ConfigURL
+		case "::airclip-web-pair::":
+			getURL = webUI.PairURL
+		default:
+			return false
+		}
+		u, err := getURL()
+		if err == nil {
+			err = tray.OpenShell(u)
+		}
+		if err != nil {
+			trayApp.ShowNotification("AirClip 打开网页失败", err.Error())
+		}
+		return true
+	}
+	go serveExplorer(pipeEndpoint(), nil, func(id string, paths []string) {
+		if len(paths) == 1 && openPage(paths[0]) {
+			return
+		}
+		sendFilesSmart(id, paths)
+	})
+	if launch != "" {
+		go func() {
+			select {
+			case <-trayApp.Ready():
+				openPage(launch)
+			case <-runCtx.Done():
+			}
+		}()
+	}
+	if fromExplorer {
+		go func() {
+			select {
+			case <-trayApp.Ready():
+				sendFilesSmart("", os.Args[2:])
+			case <-runCtx.Done():
+			}
+		}()
+	}
+	relayClient.Start(runCtx)
+	// Start after the tray is assigned. Configuration writes also notify it.
+	go func() {
+		ticker := time.NewTicker(6 * time.Second)
+		defer ticker.Stop()
+		for {
+			cfg := store.Network()
+			for _, peer := range relayClient.Status().Devices {
+				if peer.Online && peer.DeviceID != cfg.DeviceID && !cfg.Hidden(peer.DeviceID) {
+					store.PeerPolicy(peer.DeviceID)
+				}
+			}
+			_ = store.SyncRoutes(runCtx)
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	// Refresh on a worker so a LAN-only phone appears before a drag starts.
+	go func() {
+		tick := time.NewTicker(10 * time.Second)
+		defer tick.Stop()
+		for {
+			found := discoverAndCacheLANPeers(runCtx, store.Get())
+			refreshStatus(relayClient.Status())
+			syncCtx, cancel := context.WithTimeout(runCtx, 3*time.Second)
+			outSender.SyncLANRoutes(syncCtx, routePeers(store.Get(), found))
+			cancel()
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
 
 	// Graceful exit on Ctrl+C / SIGTERM if started from terminal.
 	sigCh := make(chan os.Signal, 1)
@@ -788,11 +765,9 @@ func main() {
 	// Helpful startup status sync + first-run pure-LAN hint.
 	go func() {
 		time.Sleep(800 * time.Millisecond)
-		st := relayClient.Status()
-		conn, _, tip := formatTrayStatus(st)
-		trayApp.UpdateStatus(conn, tip)
+		refreshStatus(relayClient.Status())
 
-		cfg := store.Get()
+		cfg := store.Network()
 		if strings.TrimSpace(cfg.ServerURL) == "" {
 			trayApp.ShowNotification("AirClip 纯局域网已就绪", "无需服务器：右键托盘点击「显示配对二维码」，手机扫码即可直连")
 		}
@@ -833,28 +808,24 @@ func runSendCLI(paths []string) {
 		return
 	}
 
+	if cfg.Disconnect {
+		cfg.ServerURL = ""
+	}
 	outSender := sender.New(func() config.Config { return cfg })
 
-	hasServer := strings.TrimSpace(cfg.ServerURL) != ""
-	var devices []protocol.DeviceInfo
-	if hasServer {
+	hasServer := serverAllowed(cfg, "")
+	fresh := lan.DiscoverPeers(context.Background(), cfg.Token, lan.DefaultDiscoveryPort, 800*time.Millisecond)
+	target, ok := chooseTarget(cfg, nil, fresh, "")
+	if !ok && hasServer {
 		fetchCtx, cancelFetch := context.WithTimeout(context.Background(), 15*time.Second)
 		fetched, err := outSender.FetchDevices(fetchCtx)
 		cancelFetch()
 		if err != nil {
 			log.Printf("cli --send FetchDevices failed (will try UDP LAN discovery): %v", err)
 		} else {
-			devices = fetched
+			target, ok = chooseTarget(cfg, fetched, fresh, "")
 		}
 	}
-	if _, ok := sender.ResolveTarget(devices, cfg.DeviceID, cfg.DefaultTargetID); !ok {
-		udpCtx, cancelUDP := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-		udpPeers := lan.DiscoverPeers(udpCtx, cfg.Token, lan.DefaultDiscoveryPort, 800*time.Millisecond)
-		cancelUDP()
-		devices = append(devices, udpPeers...)
-	}
-
-	target, ok := sender.ResolveTarget(devices, cfg.DeviceID, cfg.DefaultTargetID)
 	if !ok && !hasServer {
 		// Pure LAN: wait up to 15s for user to open Android AirClip homepage.
 		deadline := time.Now().Add(15 * time.Second)
@@ -862,7 +833,7 @@ func runSendCLI(paths []string) {
 			udpCtx, cancelUDP := context.WithTimeout(context.Background(), 700*time.Millisecond)
 			udpPeers := lan.DiscoverPeers(udpCtx, cfg.Token, lan.DefaultDiscoveryPort, 500*time.Millisecond)
 			cancelUDP()
-			if t, found := sender.ResolveTarget(udpPeers, cfg.DeviceID, cfg.DefaultTargetID); found {
+			if t, found := chooseTarget(cfg, nil, udpPeers, ""); found {
 				target = t
 				ok = true
 				break
@@ -871,21 +842,17 @@ func runSendCLI(paths []string) {
 		}
 	}
 	if !ok {
-		if !hasServer {
-			tray.ShowMessageBox("AirClip 未发现手机端", "纯局域网模式下，请打开手机端 AirClip 首页后再发送（无需点其他按钮）。", true)
-		} else {
-			tray.ShowMessageBox("AirClip 未发现目标设备", "当前集群中没有可发送的其他设备，请先在手机端扫码配对。", true)
-		}
+		tray.ShowMessageBox("AirClip 未发现目标设备", targetHint(cfg, ""), true)
 		return
 	}
 
 	res, err := outSender.SendFiles(context.Background(), target, paths, protocol.SyncSourceShare)
 	if err != nil {
-		log.Printf("cli --send failed to %s: %v", target.Name, err)
+		log.Printf("cli --send failed to %s: %v", target.Hint(), err)
 		tray.ShowMessageBox("AirClip 发送失败", sender.FriendlyError(err), true)
 		return
 	}
-	log.Printf("cli --send succeeded: %d files (%d bytes) -> %s via %s", res.Count, res.Bytes, res.TargetName, res.Mode)
+	log.Printf("cli --send succeeded: %d files (%d bytes) -> %s via %s", res.Count, res.Bytes, target.Hint(), res.Mode)
 	if res.Mode == protocol.ModeOffline {
 		tray.ShowMessageBox("AirClip 已通过公网暂存发送", fmt.Sprintf("已发送 %d 个文件到 %s（公网暂存）；如需局域网直传请打开手机端 AirClip 首页。", res.Count, res.TargetName), false)
 	}

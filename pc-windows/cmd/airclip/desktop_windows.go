@@ -1,0 +1,331 @@
+package main
+
+import (
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/tray"
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	webview "github.com/jchv/go-webview2"
+	"golang.org/x/sys/windows"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
+)
+
+//go:embed desktop.html
+var desktopHTML string
+
+//go:embed desktop.js
+var desktopJS string
+
+type command struct {
+	Seq                                             int64
+	Action, ID, Address, State, Value, Alias, Token string
+	Mask                                            int
+	Version                                         int64
+	Flag, Whole                                     bool
+	IDs, Files                                      []string
+	Rect                                            [4]int
+}
+type response struct {
+	Seq   int64
+	Data  any
+	Error string
+}
+type desktop struct {
+	sync.Mutex
+	active bool
+	page   string
+	handle func(command) (any, error)
+}
+
+func (d *desktop) open(ctx context.Context, page string) {
+	d.Lock()
+	d.page = page
+	if d.active {
+		d.Unlock()
+		return
+	}
+	d.active = true
+	d.Unlock()
+	go func() {
+		defer func() { d.Lock(); d.active = false; d.Unlock() }()
+		exe, err := os.Executable()
+		if err != nil {
+			return
+		}
+		child := exec.CommandContext(ctx, exe, "--desktop-ui")
+		in, err := child.StdinPipe()
+		if err != nil {
+			return
+		}
+		defer in.Close()
+		out, err := child.StdoutPipe()
+		if err != nil {
+			return
+		}
+		defer out.Close()
+		if err = child.Start(); err != nil {
+			tray.ShowMessageBox("AirClip", err.Error(), true)
+			return
+		}
+		dec, enc := json.NewDecoder(out), json.NewEncoder(in)
+		var writeMu sync.Mutex
+		var wg sync.WaitGroup
+		for {
+			var req command
+			if dec.Decode(&req) != nil {
+				break
+			}
+			wg.Add(1)
+			go func(req command) {
+				defer wg.Done()
+				v, e := d.handle(req)
+				res := response{Seq: req.Seq, Data: v}
+				if e != nil {
+					res.Error = e.Error()
+				}
+				writeMu.Lock()
+				_ = enc.Encode(res)
+				writeMu.Unlock()
+			}(req)
+		}
+		wg.Wait()
+		if child.Wait() != nil && ctx.Err() == nil {
+			tray.ShowMessageBox("AirClip", "无法启动桌面窗口，请检查 Microsoft Edge WebView2 运行时。托盘仍可使用。", true)
+		}
+	}()
+}
+func (d *desktop) takePage() string { d.Lock(); defer d.Unlock(); p := d.page; d.page = ""; return p }
+
+var uiUser = windows.NewLazySystemDLL("user32.dll")
+var uiShell = windows.NewLazySystemDLL("shell32.dll")
+var setDWMAttribute = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
+
+// Leave the standard frame and caption buttons intact for native drag, snap
+// layouts and accessibility. Windows 10 supports dark mode but not custom colors.
+func themeCaption(hwnd uintptr, dark bool) {
+	if setDWMAttribute.Find() != nil {
+		return
+	}
+	set := func(attr uintptr, value uint32) bool {
+		hr, _, _ := setDWMAttribute.Call(hwnd, attr, uintptr(unsafe.Pointer(&value)), unsafe.Sizeof(value))
+		return hr == 0
+	}
+	// DWM expects COLORREF (0x00BBGGRR).
+	mode, background, text := uint32(0), uint32(0xfbf9f8), uint32(0x1e1b1b)
+	if dark {
+		mode, background, text = 1, 0x1e1b1b, 0xfbf9f8
+	}
+	if !set(20, mode) { // DWMWA_USE_IMMERSIVE_DARK_MODE
+		set(19, mode) // Windows 10 before 20H1
+	}
+	set(35, background) // DWMWA_CAPTION_COLOR
+	set(36, text)       // DWMWA_TEXT_COLOR
+}
+
+func focusDesktop(hwnd uintptr) {
+	// SW_RESTORE on a maximized window would also undo the user's layout.
+	if minimized, _, _ := uiUser.NewProc("IsIconic").Call(hwnd); minimized != 0 {
+		uiUser.NewProc("ShowWindow").Call(hwnd, 9)
+	}
+	uiUser.NewProc("SetForegroundWindow").Call(hwnd)
+}
+
+func runDesktop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	dir, _ := config.AppDataDir()
+	w := webview.NewWithOptions(webview.WebViewOptions{DataPath: filepath.Join(dir, "WebView"), AutoFocus: true, WindowOptions: webview.WindowOptions{Title: "AirClip", Width: 1040, Height: 740, Center: true, IconId: 1}})
+	if w == nil {
+		os.Exit(2)
+	}
+	defer w.Destroy()
+	w.SetSize(680, 510, webview.HintMin)
+	hwnd := uintptr(w.Window())
+	themeCaption(hwnd, true)
+	dec, enc := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	var writeMu, pendingMu sync.Mutex
+	var nextSeq atomic.Int64
+	pending := map[int64]chan response{}
+	closed := false
+	go func() {
+		for {
+			var res response
+			if dec.Decode(&res) != nil {
+				break
+			}
+			pendingMu.Lock()
+			ch := pending[res.Seq]
+			delete(pending, res.Seq)
+			pendingMu.Unlock()
+			if ch != nil {
+				ch <- res
+			}
+		}
+		pendingMu.Lock()
+		closed = true
+		for id, ch := range pending {
+			delete(pending, id)
+			close(ch)
+		}
+		pendingMu.Unlock()
+		w.Dispatch(func() { w.Terminate() })
+	}()
+	request := func(q command) (any, error) {
+		q.Seq = nextSeq.Add(1)
+		ch := make(chan response, 1)
+		pendingMu.Lock()
+		if closed {
+			pendingMu.Unlock()
+			return nil, errors.New("后台已退出")
+		}
+		pending[q.Seq] = ch
+		pendingMu.Unlock()
+		writeMu.Lock()
+		err := enc.Encode(q)
+		writeMu.Unlock()
+		if err != nil {
+			pendingMu.Lock()
+			delete(pending, q.Seq)
+			pendingMu.Unlock()
+			w.Dispatch(func() { w.Terminate() })
+			return nil, errors.New("后台已退出")
+		}
+		res, ok := <-ch
+		if !ok {
+			return nil, errors.New("后台已退出")
+		}
+		if res.Error != "" {
+			return nil, errors.New(res.Error)
+		}
+		return res.Data, nil
+	}
+	var selected string
+	var picking bool
+	submit := func(id string, paths []string) {
+		if len(paths) == 0 {
+			return
+		}
+		_, err := request(command{Action: "drop", ID: id, Files: paths})
+		if err != nil {
+			tray.ShowMessageBox("AirClip", err.Error(), true)
+		} else {
+			w.Dispatch(func() { w.Eval(`toast('已提交发送')`) })
+		}
+	}
+	drop := newDropWindow(hwnd, func(paths []string) { submit(selected, paths) })
+	var b [24]byte
+	_, _ = rand.Read(b[:])
+	key := hex.EncodeToString(b[:])
+	err := w.Bind("airclip", func(token string, q command) (any, error) {
+		if token != key || q.Action == "drop" {
+			return nil, errors.New("无效的窗口请求")
+		}
+		switch q.Action {
+		case "theme":
+			themeCaption(hwnd, q.Flag)
+			return nil, nil
+		case "picker":
+			// A WebView2 callback must return before a modal message loop starts.
+			// Keep both the HWND and the selected file paths in native code.
+			if !picking {
+				picking = true
+				w.Dispatch(func() {
+					defer func() { picking = false }()
+					focusDesktop(hwnd)
+					paths, err := tray.PickFiles(hwnd, "选择发送文件")
+					if err != nil {
+						tray.ShowMessageBox("AirClip", err.Error(), true)
+						return
+					}
+					submit(q.ID, paths)
+				})
+			}
+			return nil, nil
+		case "rect":
+			selected = q.ID
+			r := q.Rect
+			if r[2] <= 0 || r[3] <= 0 {
+				uiUser.NewProc("ShowWindow").Call(drop, 0)
+			} else {
+				uiUser.NewProc("SetWindowPos").Call(drop, 0, uintptr(r[0]), uintptr(r[1]), uintptr(r[2]), uintptr(r[3]), 0x50)
+			}
+			return nil, nil
+		case "focus":
+			visible, _, _ := uiUser.NewProc("IsWindowVisible").Call(drop)
+			_, _ = request(command{Action: "visible", Flag: visible != 0})
+			focusDesktop(hwnd)
+			return nil, nil
+		case "folder":
+			return chooseFolder(hwnd), nil
+		}
+		return request(q)
+	})
+	if err != nil {
+		os.Exit(2)
+	}
+	w.SetHtml(strings.Replace(desktopHTML, "/*APP*/", strings.Replace(desktopJS, "__KEY__", key, 1), 1))
+	w.Run()
+}
+
+// Keep Explorer paths native: an almost transparent child over the drop target
+// handles HDROP so even a multi-GB file never crosses the JavaScript bridge.
+func newDropWindow(parent uintptr, onDrop func([]string)) uintptr {
+	name, _ := windows.UTF16PtrFromString("STATIC")
+	h, _, _ := uiUser.NewProc("CreateWindowExW").Call(0x80000, uintptr(unsafe.Pointer(name)), 0, 0x40000100, 0, 0, 0, 0, parent, 0, 0, 0)
+	uiUser.NewProc("SetLayeredWindowAttributes").Call(h, 0, 1, 2)
+	var prev uintptr
+	callback := syscall.NewCallback(func(h, m, w, l uintptr) uintptr {
+		if m == 0x233 {
+			defer uiShell.NewProc("DragFinish").Call(w)
+			query := uiShell.NewProc("DragQueryFileW")
+			n, _, _ := query.Call(w, 0xffffffff, 0, 0)
+			var paths []string
+			for i := uintptr(0); i < n; i++ {
+				size, _, _ := query.Call(w, i, 0, 0)
+				buf := make([]uint16, size+1)
+				query.Call(w, i, uintptr(unsafe.Pointer(&buf[0])), size+1)
+				paths = append(paths, windows.UTF16ToString(buf))
+			}
+			onDrop(paths)
+			return 0
+		}
+		v, _, _ := uiUser.NewProc("CallWindowProcW").Call(prev, h, m, w, l)
+		return v
+	})
+	prev, _, _ = uiUser.NewProc("SetWindowLongPtrW").Call(h, ^uintptr(3), callback)
+	uiShell.NewProc("DragAcceptFiles").Call(h, 1)
+	return h
+}
+func chooseFolder(owner uintptr) string {
+	var path [windows.MAX_PATH]uint16
+	title, _ := windows.UTF16PtrFromString("选择接收文件保存位置")
+	info := struct {
+		owner, root     uintptr
+		display, title  *uint16
+		flags           uint32
+		callback, param uintptr
+		image           int32
+	}{owner: owner, display: &path[0], title: title, flags: 0x51}
+	pidl, _, _ := uiShell.NewProc("SHBrowseForFolderW").Call(uintptr(unsafe.Pointer(&info)))
+	if pidl == 0 {
+		return ""
+	}
+	defer windows.NewLazySystemDLL("ole32.dll").NewProc("CoTaskMemFree").Call(pidl)
+	ok, _, _ := uiShell.NewProc("SHGetPathFromIDListW").Call(pidl, uintptr(unsafe.Pointer(&path[0])))
+	if ok == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(path[:])
+}

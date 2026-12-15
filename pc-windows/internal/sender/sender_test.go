@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,6 +103,7 @@ func TestSenderLANFirstAndSyncSourceHeader(t *testing.T) {
 	defer relaySrv.Close()
 
 	myCfg := config.DefaultConfig()
+	myCfg.SendLANOnly = false
 	myCfg.DeviceID = "win-sender"
 	myCfg.DeviceName = "Work PC"
 	myCfg.ServerURL = relaySrv.URL
@@ -197,6 +200,7 @@ func TestSenderRelayFallbackOnFingerprintMismatchAnd409(t *testing.T) {
 	defer relaySrv.Close()
 
 	myCfg := config.DefaultConfig()
+	myCfg.SendLANOnly = false
 	myCfg.DeviceID = "win-sender"
 	myCfg.DeviceName = "Desktop"
 	myCfg.ServerURL = relaySrv.URL
@@ -290,6 +294,7 @@ func TestSenderSendFilesBatchStreamingAndDirExpansion(t *testing.T) {
 	defer relaySrv.Close()
 
 	myCfg := config.DefaultConfig()
+	myCfg.SendLANOnly = false
 	myCfg.DeviceID = "win-sender"
 	myCfg.DeviceName = "PC"
 	myCfg.ServerURL = relaySrv.URL
@@ -399,6 +404,7 @@ func TestSenderThreeTierRoutingP2PAndFallback(t *testing.T) {
 	defer srv.Close()
 
 	myCfg := config.DefaultConfig()
+	myCfg.SendLANOnly = false
 	myCfg.DeviceID = "win-sender"
 	myCfg.DeviceName = "PC"
 	myCfg.ServerURL = srv.URL
@@ -556,6 +562,7 @@ func TestSenderMultipartSixParallelWorkers(t *testing.T) {
 	defer srv.Close()
 
 	myCfg := config.DefaultConfig()
+	myCfg.SendLANOnly = false
 	myCfg.DeviceID = "win-sender"
 	myCfg.DeviceName = "PC"
 	myCfg.ServerURL = srv.URL
@@ -624,6 +631,7 @@ func TestSenderMultiFileConcurrentBatch(t *testing.T) {
 	defer srv.Close()
 
 	myCfg := config.DefaultConfig()
+	myCfg.SendLANOnly = false
 	myCfg.DeviceID = "win-sender"
 	myCfg.DeviceName = "PC"
 	myCfg.ServerURL = srv.URL
@@ -672,5 +680,242 @@ func TestEffectiveMultipartWorkersAdaptiveLadder(t *testing.T) {
 				t.Fatalf("EffectiveMultipartWorkers(%d, %d, %q) = %d, want %d", tc.size, tc.maxThreads, tc.kind, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEffectiveLANMultipartWorkers(t *testing.T) {
+	const mb = int64(1024 * 1024)
+	cases := []struct {
+		name string
+		size int64
+		kind string
+		want int
+	}{
+		{"small_4mb", 4 * mb, protocol.KindImage, 1},
+		{"boundary_8mb", 8 * mb, protocol.KindFile, 1},
+		{"text_always_single", 50 * mb, protocol.KindText, 1},
+		{"medium_10mb_capped_by_3_chunks", 10 * mb, protocol.KindVideo, 3},
+		{"medium_20mb_4_workers", 20 * mb, protocol.KindVideo, 4},
+		{"large_100mb_6_workers", 100 * mb, protocol.KindVideo, 6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EffectiveLANMultipartWorkers(tc.size, tc.kind); got != tc.want {
+				t.Fatalf("EffectiveLANMultipartWorkers(%d, %q) = %d, want %d", tc.size, tc.kind, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSenderLANMultipartLargeFileAnd404Fallback(t *testing.T) {
+	const token = "sender-lan-mp-token-0123456789abcdef"
+
+	// Create a 13 MiB binary file (> 8 MiB -> 4 chunks of 4 MiB).
+	fileSize := 13*1024*1024 + 777
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte((i*53 + 19) & 0xff)
+	}
+	wantSHA := sha256.Sum256(payload)
+	filePath := filepath.Join(t.TempDir(), "big_lan_video.mp4")
+	if err := os.WriteFile(filePath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part A: Real LAN server with multipart support -> succeeds over /api/v1/lan/multipart/*
+	cert, err := lan.LoadOrCreateCert(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerCfg := config.DefaultConfig()
+	peerCfg.DeviceID = "and-mp-peer"
+	peerCfg.DeviceName = "Xiaomi 14"
+	peerCfg.Token = token
+
+	ing := &captureIngestor{}
+	lanSrv, err := lan.StartServer(0, cert, func() config.Config { return peerCfg }, ing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lanSrv.Close(context.Background())
+
+	myCfg := config.DefaultConfig()
+	myCfg.DeviceID = "win-sender"
+	myCfg.DeviceName = "Work-PC"
+	myCfg.Token = token
+
+	s := New(func() config.Config { return myCfg })
+	target := protocol.DeviceInfo{
+		DeviceID:  peerCfg.DeviceID,
+		Name:      peerCfg.DeviceName,
+		Platform:  "android",
+		Online:    true,
+		LANAddrs:  []string{fmt.Sprintf("127.0.0.1:%d", lanSrv.Port())},
+		LANCertFP: cert.Fingerprint,
+	}
+
+	res, err := s.SendFiles(context.Background(), target, []string{filePath}, protocol.SyncSourceShare)
+	if err != nil {
+		t.Fatalf("LAN multipart SendFiles failed: %v", err)
+	}
+	if res.Mode != protocol.ModeLAN || !strings.HasPrefix(res.TransferID, "lanmp_") || res.Bytes != int64(fileSize) {
+		t.Fatalf("unexpected LAN multipart PushResult: %+v", res)
+	}
+	ing.mu.Lock()
+	if len(ing.items) != 1 || sha256.Sum256(ing.items[0].body) != wantSHA {
+		t.Fatalf("LAN multipart delivered payload SHA-256 mismatch (count=%d)", len(ing.items))
+	}
+	ing.mu.Unlock()
+
+	// Part B: Legacy LAN peer that returns 404 on /api/v1/lan/multipart/init -> seamless fallback to /api/v1/lan/push
+	legacyCert, err := lan.LoadOrCreateCert(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fallbackPushHits atomic.Int32
+	var fallbackBody []byte
+	var fallbackMu sync.Mutex
+
+	legacyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyTLS := tls.NewListener(legacyLn, &tls.Config{
+		Certificates: []tls.Certificate{legacyCert.TLSCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	legacySrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+token {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/api/v1/lan/ping":
+				_ = json.NewEncoder(w).Encode(protocol.LANPingResponse{
+					OK:       true,
+					DeviceID: "and-legacy",
+					Name:     "Legacy Phone",
+					Platform: "android",
+				})
+			case "/api/v1/lan/push":
+				b, _ := io.ReadAll(r.Body)
+				fallbackPushHits.Add(1)
+				fallbackMu.Lock()
+				fallbackBody = b
+				fallbackMu.Unlock()
+				_ = json.NewEncoder(w).Encode(protocol.LANPushResponse{
+					OK:    true,
+					Mode:  protocol.ModeLAN,
+					Bytes: int64(len(b)),
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = legacySrv.Serve(legacyTLS) }()
+	defer legacySrv.Close()
+
+	legacyTarget := protocol.DeviceInfo{
+		DeviceID:  "and-legacy",
+		Name:      "Legacy Phone",
+		Platform:  "android",
+		Online:    true,
+		LANAddrs:  []string{legacyLn.Addr().String()},
+		LANCertFP: legacyCert.Fingerprint,
+	}
+
+	res2, err := s.SendFiles(context.Background(), legacyTarget, []string{filePath}, protocol.SyncSourceShare)
+	if err != nil {
+		t.Fatalf("LAN 404 fallback SendFiles failed: %v", err)
+	}
+	if res2.Mode != protocol.ModeLAN || fallbackPushHits.Load() != 1 {
+		t.Fatalf("expected 1 fallback /api/v1/lan/push hit, got mode=%q hits=%d", res2.Mode, fallbackPushHits.Load())
+	}
+	fallbackMu.Lock()
+	if sha256.Sum256(fallbackBody) != wantSHA {
+		t.Fatalf("fallback payload SHA-256 mismatch (len=%d want=%d)", len(fallbackBody), len(payload))
+	}
+	fallbackMu.Unlock()
+}
+
+func TestSenderLANMultiFileConcurrentBatch(t *testing.T) {
+	const token = "sender-lan-batch-token-0123456789abcdef"
+
+	dir := t.TempDir()
+	var paths []string
+	for i := 0; i < 6; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("img_%d.png", i))
+		if err := os.WriteFile(p, bytes.Repeat([]byte{byte(i + 1)}, 1024), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+
+	cert, err := lan.LoadOrCreateCert(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{
+		Certificates: []tls.Certificate{cert.TLSCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	srv := &http.Server{
+		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/lan/ping":
+				_ = json.NewEncoder(w).Encode(protocol.LANPingResponse{OK: true, DeviceID: "and-batch", Name: "Phone", Platform: "android"})
+			case "/api/v1/lan/push":
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(50 * time.Millisecond)
+				b, _ := io.ReadAll(r.Body)
+				inFlight.Add(-1)
+				_ = json.NewEncoder(w).Encode(protocol.LANPushResponse{OK: true, Mode: protocol.ModeLAN, Bytes: int64(len(b))})
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	myCfg := config.DefaultConfig()
+	myCfg.DeviceID = "win-sender"
+	myCfg.DeviceName = "PC"
+	myCfg.Token = token
+	s := New(func() config.Config { return myCfg })
+	target := protocol.DeviceInfo{
+		DeviceID:  "and-batch",
+		Name:      "Phone",
+		Platform:  "android",
+		Online:    true,
+		LANAddrs:  []string{ln.Addr().String()},
+		LANCertFP: cert.Fingerprint,
+	}
+
+	res, err := s.SendFiles(context.Background(), target, paths, protocol.SyncSourceShare)
+	if err != nil {
+		t.Fatalf("LAN multi-file SendFiles failed: %v", err)
+	}
+	if res.Mode != protocol.ModeLAN || res.Count != 6 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	peak := maxInFlight.Load()
+	if peak < 2 || peak > LANBatchFileConcurrency {
+		t.Fatalf("expected concurrent LAN file uploads in [2..%d], got peak=%d", LANBatchFileConcurrency, peak)
 	}
 }

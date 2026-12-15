@@ -83,12 +83,32 @@ data class AirClipConfig(
     val autoSyncClipboardOnResume: Boolean = true,
     val receiverAutoSleepMinutes: Int = 0,
     val clipboardSyncEnabled: Boolean = false,
-    val relayMaxThreads: Int = AirClipNet.MULTIPART_DEFAULT_WORKERS
+    val relayMaxThreads: Int = AirClipNet.MULTIPART_DEFAULT_WORKERS,
+    val allowLan: Boolean = true,
+    val allowVps: Boolean = true,
+    val routes: Map<String,PairRoute> = emptyMap(),
+    val disconnected:Boolean=false
 ) {
     val isConfigured: Boolean
         get() = token.trim().isNotEmpty()
 
-    fun normalizedServerUrl(): String = serverUrl.trim().trimEnd('/')
+    val effectiveLanEnabled: Boolean
+        get() = isConfigured // LAN discovery and policy exchange are independent of data channels.
+
+    val effectiveVpsEnabled: Boolean
+        get() = normalizedServerUrl().isNotEmpty()
+
+    fun configuredMask(id: String): Int {
+        val row = routes[id]
+        return row?.edit?.takeIf { it in 1..7 } ?: row?.mask?.takeIf { it in 1..7 }
+            ?: ((if (allowLan || serverUrl.isBlank()) LAN else 0) or
+                (if (allowVps && serverUrl.isNotBlank()) DIRECT or RELAY else 0))
+    }
+
+    fun allowed(id: String): Int = configuredMask(id) and (if (effectiveVpsEnabled) 7 else LAN)
+    fun manual(id:String)=routes[id]?.address ?: if(id==defaultTargetId || defaultTargetId.isBlank()) manualLanAddr else ""
+
+    fun normalizedServerUrl(): String = if(disconnected) "" else serverUrl.trim().trimEnd('/')
 
     fun toMap(): Map<String, Any?> = mapOf(
         "device_id" to deviceId,
@@ -105,7 +125,9 @@ data class AirClipConfig(
         "auto_sync_clipboard_on_resume" to autoSyncClipboardOnResume,
         "receiver_auto_sleep_minutes" to receiverAutoSleepMinutes,
         "clipboard_sync_enabled" to clipboardSyncEnabled,
-        "relay_max_threads" to relayMaxThreads
+        "relay_max_threads" to relayMaxThreads,
+        "allow_lan" to allowLan,
+        "allow_vps" to allowVps
     )
 }
 

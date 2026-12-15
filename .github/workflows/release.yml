@@ -1,0 +1,339 @@
+name: Release
+
+# Required Repository Secrets (Settings -> Secrets and variables -> Actions)
+# for official Android Release APK signing (no silent debug fallback):
+#   - AIRCLIP_KEYSTORE_BASE64   : Base64-encoded release keystore (.jks)
+#                                 Linux/macOS: base64 -w 0 airclip-release.jks
+#                                 PowerShell : [Convert]::ToBase64String([IO.File]::ReadAllBytes("airclip-release.jks"))
+#   - AIRCLIP_KEYSTORE_PASSWORD : Keystore password (storePassword)
+#   - AIRCLIP_KEY_ALIAS         : Signing key alias (keyAlias)
+#   - AIRCLIP_KEY_PASSWORD      : Signing key password (keyPassword)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (must start with 'v', e.g. v1.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-server:
+    name: Build Server (Linux amd64 & arm64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Build Linux amd64 & arm64 binaries
+        run: |
+          mkdir -p ../release-artifacts
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o ../release-artifacts/airclip-server-linux-amd64 \
+            ./cmd/airclip-server
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o ../release-artifacts/airclip-server-linux-arm64 \
+            ./cmd/airclip-server
+
+          ls -lh ../release-artifacts/airclip-server-linux-amd64 ../release-artifacts/airclip-server-linux-arm64
+          file ../release-artifacts/airclip-server-linux-amd64 ../release-artifacts/airclip-server-linux-arm64
+
+      - name: Upload server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: airclip-server
+          path: |
+            release-artifacts/airclip-server-linux-amd64
+            release-artifacts/airclip-server-linux-arm64
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows Client (AirClip.exe)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pc-windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: pc-windows/go.mod
+          cache: true
+          cache-dependency-path: pc-windows/go.sum
+
+      - name: Build Windows amd64 GUI binary
+        run: |
+          mkdir -p ../release-artifacts
+
+          if [ -f cmd/airclip/rsrc_windows_amd64.syso ]; then
+            echo "Found embedded Windows icon resource: cmd/airclip/rsrc_windows_amd64.syso"
+          else
+            echo "::warning::cmd/airclip/rsrc_windows_amd64.syso not found; building without custom .syso icon resource."
+          fi
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags="-s -w -H=windowsgui" \
+            -o ../release-artifacts/AirClip.exe \
+            ./cmd/airclip
+
+          ls -lh ../release-artifacts/AirClip.exe
+          file ../release-artifacts/AirClip.exe
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airclip-windows
+          path: release-artifacts/AirClip.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: Build Android Release APKs (Signed)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Android release signing secrets are configured
+        env:
+          AIRCLIP_KEYSTORE_BASE64: ${{ secrets.AIRCLIP_KEYSTORE_BASE64 }}
+          AIRCLIP_KEYSTORE_PASSWORD: ${{ secrets.AIRCLIP_KEYSTORE_PASSWORD }}
+          AIRCLIP_KEY_ALIAS: ${{ secrets.AIRCLIP_KEY_ALIAS }}
+          AIRCLIP_KEY_PASSWORD: ${{ secrets.AIRCLIP_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [ -n "${AIRCLIP_KEYSTORE_BASE64}" ]   || missing+=("AIRCLIP_KEYSTORE_BASE64")
+          [ -n "${AIRCLIP_KEYSTORE_PASSWORD}" ] || missing+=("AIRCLIP_KEYSTORE_PASSWORD")
+          [ -n "${AIRCLIP_KEY_ALIAS}" ]         || missing+=("AIRCLIP_KEY_ALIAS")
+          [ -n "${AIRCLIP_KEY_PASSWORD}" ]      || missing+=("AIRCLIP_KEY_PASSWORD")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android release signing GitHub Secrets: ${missing[*]}"
+            echo "Refusing to publish an unsigned or debug-signed Release APK."
+            echo "Configure all 4 secrets under Repository Settings -> Secrets and variables -> Actions:"
+            echo "  - AIRCLIP_KEYSTORE_BASE64   (base64-encoded .jks keystore)"
+            echo "  - AIRCLIP_KEYSTORE_PASSWORD (keystore password)"
+            echo "  - AIRCLIP_KEY_ALIAS         (signing key alias)"
+            echo "  - AIRCLIP_KEY_PASSWORD      (signing key password)"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Cache Flutter pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-cache-${{ runner.os }}-${{ hashFiles('android/pubspec.yaml') }}
+          restore-keys: |
+            pub-cache-${{ runner.os }}-
+
+      - name: Decode release keystore into runner temp directory
+        env:
+          AIRCLIP_KEYSTORE_BASE64: ${{ secrets.AIRCLIP_KEYSTORE_BASE64 }}
+          AIRCLIP_KEYSTORE_PASSWORD: ${{ secrets.AIRCLIP_KEYSTORE_PASSWORD }}
+          AIRCLIP_KEY_ALIAS: ${{ secrets.AIRCLIP_KEY_ALIAS }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/airclip-release.jks"
+          printf '%s' "${AIRCLIP_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+          keytool -list \
+            -keystore "${KEYSTORE_FILE}" \
+            -storepass:env AIRCLIP_KEYSTORE_PASSWORD \
+            -alias "${AIRCLIP_KEY_ALIAS}" >/dev/null
+          echo "Release keystore decoded and alias verified."
+
+      - name: Build signed split-per-ABI release APKs
+        working-directory: android
+        env:
+          AIRCLIP_KEYSTORE_PATH: ${{ runner.temp }}/airclip-release.jks
+          AIRCLIP_KEYSTORE_PASSWORD: ${{ secrets.AIRCLIP_KEYSTORE_PASSWORD }}
+          AIRCLIP_KEY_ALIAS: ${{ secrets.AIRCLIP_KEY_ALIAS }}
+          AIRCLIP_KEY_PASSWORD: ${{ secrets.AIRCLIP_KEY_PASSWORD }}
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build apk --release --split-per-abi
+
+      - name: Stage APKs and verify non-debug release signature
+        run: |
+          mkdir -p release-artifacts
+          cp android/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-artifacts/AirClip-arm64-v8a.apk
+          cp android/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk release-artifacts/AirClip-armeabi-v7a.apk
+
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "${SDK_DIR}/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          for apk in release-artifacts/AirClip-arm64-v8a.apk release-artifacts/AirClip-armeabi-v7a.apk; do
+            echo "=== Verifying signature: ${apk} ==="
+            if [ -n "${APKSIGNER}" ]; then
+              CERT_INFO="$("${APKSIGNER}" verify --verbose --print-certs "${apk}")"
+            else
+              CERT_INFO="$(keytool -printcert -jarfile "${apk}")"
+            fi
+            echo "${CERT_INFO}"
+
+            if echo "${CERT_INFO}" | grep -qi "Android Debug"; then
+              echo "::error::${apk} is signed with the Android Debug keystore! Check build.gradle.kts signing config and release secrets."
+              exit 1
+            fi
+          done
+
+          ls -lh release-artifacts/AirClip-*.apk
+
+      - name: Remove temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/airclip-release.jks"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: airclip-android
+          path: |
+            release-artifacts/AirClip-arm64-v8a.apk
+            release-artifacts/AirClip-armeabi-v7a.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - build-server
+      - build-windows
+      - build-android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if [[ -z "${TAG}" || "${TAG}" != v* ]]; then
+            echo "::error::Invalid release tag '${TAG}'. Tag must start with 'v' (e.g. v1.3.0)."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Verify artifact allowlist and generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+
+          expected=(
+            "AirClip-arm64-v8a.apk"
+            "AirClip-armeabi-v7a.apk"
+            "AirClip.exe"
+            "airclip-server-linux-amd64"
+            "airclip-server-linux-arm64"
+          )
+
+          # Verify every expected artifact exists and is non-empty
+          for f in "${expected[@]}"; do
+            if [ ! -s "${f}" ]; then
+              echo "::error::Missing or empty expected release artifact: ${f}"
+              exit 1
+            fi
+          done
+
+          # Reject any unexpected or sensitive file before publishing
+          for actual in *; do
+            matched=false
+            for f in "${expected[@]}"; do
+              if [ "${actual}" = "${f}" ]; then
+                matched=true
+                break
+              fi
+            done
+            if [ "${matched}" = false ]; then
+              echo "::error::Unexpected file in release-artifacts: ${actual}"
+              exit 1
+            fi
+          done
+
+          LC_ALL=C sha256sum \
+            airclip-server-linux-amd64 \
+            airclip-server-linux-arm64 \
+            AirClip.exe \
+            AirClip-arm64-v8a.apk \
+            AirClip-armeabi-v7a.apk \
+            > SHA256SUMS.txt
+
+          ls -lh
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: AirClip ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/airclip-server-linux-amd64
+            release-artifacts/airclip-server-linux-arm64
+            release-artifacts/AirClip.exe
+            release-artifacts/AirClip-arm64-v8a.apk
+            release-artifacts/AirClip-armeabi-v7a.apk
+            release-artifacts/SHA256SUMS.txt

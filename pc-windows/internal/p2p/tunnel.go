@@ -20,7 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/transfer"
 )
 
 const (
@@ -58,6 +60,7 @@ type CachedFileIngestor interface {
 
 // SendItem describes one file or text item to transmit over a P2P tunnel.
 type SendItem struct {
+	Task       *transfer.Task
 	BatchID    string
 	BatchIndex int
 	BatchTotal int
@@ -71,6 +74,7 @@ type SendItem struct {
 
 // SendBatchOptions configures an initiator P2P batch transfer.
 type SendBatchOptions struct {
+	Store             *config.Store
 	ServerURL         string
 	Token             string
 	FromDeviceID      string
@@ -98,6 +102,9 @@ type BatchResult struct {
 
 // OfferOptions configures a responder P2P session triggered by a WS p2p_offer.
 type OfferOptions struct {
+	Store             *config.Store
+	GetConfig         func() config.Config
+	ControlURL        string
 	SessionID         string
 	Token             string
 	FromDeviceID      string
@@ -306,11 +313,23 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 
 	var totalSent int64
 	for idx, item := range opts.Items {
-		fileIdx := uint16(idx)
-		n, err := sendSingleFile(ctx, conn, recvCh, aead, key[:], sessionID, remoteAddr, opts, fileIdx, item, nextNonce, inactivityTimeout)
-		if err != nil {
-			return BatchResult{}, fmt.Errorf("p2p file %d (%s): %w", idx, item.Filename, err)
+		if item.Task != nil && item.Task.State() == transfer.Cancelled {
+			continue
 		}
+		fileIdx := uint16(idx)
+		var stop func()
+		if item.Task != nil && opts.HTTPClient != nil {
+			item.Task.Route(protocol.ModeP2P)
+			stop = item.Task.Sync(ctx, opts.HTTPClient, strings.TrimRight(opts.ServerURL, "/")+"/api/v1/relay/control", opts.Token)
+		}
+		n, err := sendSingleFile(ctx, conn, recvCh, aead, key[:], sessionID, remoteAddr, opts, fileIdx, item, nextNonce, inactivityTimeout)
+		if stop != nil {
+			stop()
+		}
+		if err != nil {
+			return BatchResult{Bytes: totalSent, Count: idx}, fmt.Errorf("p2p file %d (%s): %w", idx, item.Filename, err)
+		}
+		item.Task.Finish(true)
 		totalSent += n
 	}
 
@@ -362,6 +381,10 @@ func postP2POffer(ctx context.Context, opts SendBatchOptions, sessionID string, 
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
+		var rejected protocol.ErrorResponse
+		if json.Unmarshal(raw, &rejected) == nil && rejected.Code == "ROUTE_DISABLED" {
+			return nil, ErrRouteDisabled
+		}
 		return nil, fmt.Errorf("p2p offer HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
@@ -443,7 +466,7 @@ func sendSingleFile(
 	inactivityTimeout time.Duration,
 ) (int64, error) {
 	// Step 1: FILE_START handshake until FILE_START_ACK.
-	metaPayload, err := json.Marshal(FileStartMeta{
+	metaPayload, err := opts.fileStart(FileStartMeta{
 		BatchID:        item.BatchID,
 		BatchIndex:     item.BatchIndex,
 		BatchTotal:     item.BatchTotal,
@@ -496,8 +519,13 @@ func sendSingleFile(
 			if err != nil || frame.Role != RoleResponder {
 				continue
 			}
-			if frame.Type == FrameFileStartAck && frame.FileIdx == fileIdx {
-				ackedStart = true
+			if frame.FileIdx == fileIdx && (frame.Type == FrameFileStartAck || frame.Type == FrameSessionClose) {
+				if opts.handleRouteReply(frame) {
+					startRetry.Stop()
+					startDeadline.Stop()
+					return 0, ErrRouteDisabled
+				}
+				ackedStart = frame.Type == FrameFileStartAck
 			}
 		}
 	}
@@ -718,6 +746,10 @@ func sendSingleFile(
 				return 0, err
 			}
 		case now := <-rtoTick.C:
+			if item.Task != nil && item.Task.Held() {
+				lastProgress = now
+				continue
+			}
 			if now.Sub(lastProgress) > inactivityTimeout {
 				return 0, errors.New("p2p transfer stalled (inactivity timeout)")
 			}
@@ -792,6 +824,9 @@ func sendSingleFile(
 }
 
 type activeRecvFile struct {
+	startReply   []byte
+	task         *transfer.Task
+	stopSync     func()
 	fileIdx      uint16
 	meta         FileStartMeta
 	isText       bool
@@ -827,10 +862,16 @@ func (a *activeRecvFile) writeBytes(p []byte) error {
 		}
 	}
 	a.writtenBytes += uint64(len(p))
+	a.task.Add(int64(len(p)))
 	return nil
 }
 
 func (a *activeRecvFile) abort() {
+	a.task.Finish(false)
+	if a.stopSync != nil {
+		a.stopSync()
+		a.stopSync = nil
+	}
 	if a == nil {
 		return
 	}
@@ -1119,6 +1160,10 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			return
 		}
 
+		active.task.Finish(true)
+		if active.stopSync != nil {
+			active.stopSync()
+		}
 		// File successfully delivered; detach so defer doesn't remove it.
 		active.file = nil
 		active.filePath = ""
@@ -1139,7 +1184,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			}
 			if active != nil && active.fileIdx == frame.FileIdx {
 				// Duplicate FILE_START; re-ack without resetting state.
-				ack := SealFrame(aead, FrameFileStartAck, RoleResponder, frame.FileIdx, 0, nextNonce(), nil)
+				ack := SealFrame(aead, FrameFileStartAck, RoleResponder, frame.FileIdx, 0, nextNonce(), active.startReply)
 				_, _ = conn.WriteToUDP(ack, remoteAddr)
 				return false, nil
 			}
@@ -1152,6 +1197,15 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			if err := json.Unmarshal(frame.Payload, &meta); err != nil {
 				return false, nil
 			}
+			reply, allowed := opts.admit(meta, frame.Payload)
+			if !allowed {
+				// A legacy initiator treats any FILE_START_ACK as permission to send.
+				for i := 0; i < 3; i++ {
+					wire := SealFrame(aead, FrameSessionClose, RoleResponder, frame.FileIdx, 0, nextNonce(), reply)
+					_, _ = conn.WriteToUDP(wire, remoteAddr)
+				}
+				return true, ErrRouteDisabled
+			}
 			kind, kerr := protocol.NormalizeKind(meta.Kind)
 			if kerr != nil {
 				kind = protocol.KindFile
@@ -1159,6 +1213,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			meta.Kind = kind
 
 			recvFile := &activeRecvFile{
+				startReply:  reply,
 				fileIdx:     frame.FileIdx,
 				meta:        meta,
 				isText:      kind == protocol.KindText,
@@ -1196,8 +1251,13 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 				}
 			}
 
+			if opts.ControlURL != "" {
+				recvFile.task = transfer.Begin(meta.BatchID, meta.BatchIndex, meta.BatchTotal, meta.Filename, meta.FromDeviceName, meta.Size, false)
+				recvFile.task.Route(protocol.ModeP2P)
+				recvFile.stopSync = recvFile.task.Sync(ctx, http.DefaultClient, opts.ControlURL, opts.Token)
+			}
 			active = recvFile
-			ack := SealFrame(aead, FrameFileStartAck, RoleResponder, frame.FileIdx, 0, nextNonce(), nil)
+			ack := SealFrame(aead, FrameFileStartAck, RoleResponder, frame.FileIdx, 0, nextNonce(), active.startReply)
 			_, _ = conn.WriteToUDP(ack, remoteAddr)
 			return false, nil
 
@@ -1300,6 +1360,14 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case now := <-sackTicker.C:
+			if active != nil && active.task != nil {
+				if active.task.State() == transfer.Cancelled {
+					return transfer.ErrCancelled
+				}
+				if active.task.Held() {
+					lastActivity = now
+				}
+			}
 			if now.Sub(lastActivity) > inactivityTimeout {
 				if len(completedFiles) > 0 && active == nil {
 					return nil

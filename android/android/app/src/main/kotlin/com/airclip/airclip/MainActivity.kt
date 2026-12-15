@@ -14,6 +14,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -34,29 +36,48 @@ class MainActivity : FlutterActivity() {
     private var eventSink: EventChannel.EventSink? = null
     private var historyReceiver: BroadcastReceiver? = null
     private var pendingPairingUri: String? = null
+    private var pendingInstallPrompt: Map<String, Any?>? = null
     private var pendingPickerResult: MethodChannel.Result? = null
     private var pendingPickerTargetId: String? = null
     private var pendingNotifResult: MethodChannel.Result? = null
+    private var pendingMediaPermResult: MethodChannel.Result? = null
+    private var coldStartForegroundPending = true
+    private val deferredForegroundStart = Runnable {
+        ForegroundReceiverManager.onAppForeground(this)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = AirClipPrefs(this)
-        AirClipPrefs.applyExcludeFromRecents(this, prefs.isExcludeFromRecents())
         capturePairingDeepLink(intent)
-    }
-
-    override fun onStart() {
-        super.onStart()
-        ForegroundReceiverManager.onAppForeground(this)
+        captureNotificationOpenFile(intent)
+        // Apply exclude-from-recents asynchronously so cold start never blocks on SharedPreferences/Binder IPC
+        ioExecutor.execute {
+            if (prefs.isExcludeFromRecents()) {
+                mainHandler.post { AirClipPrefs.applyExcludeFromRecents(this, true) }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        AirClipPrefs.applyExcludeFromRecents(this, prefs.isExcludeFromRecents())
-        ForegroundReceiverManager.onAppForeground(this)
+        mainHandler.removeCallbacks(deferredForegroundStart)
+        if (coldStartForegroundPending) {
+            coldStartForegroundPending = false
+            // Defer LAN/WS startup slightly so Flutter's first frame paints with zero CPU contention
+            mainHandler.postDelayed(deferredForegroundStart, 180L)
+        } else {
+            ForegroundReceiverManager.onAppForeground(this)
+        }
+        ioExecutor.execute {
+            if (prefs.isExcludeFromRecents()) {
+                mainHandler.post { AirClipPrefs.applyExcludeFromRecents(this, true) }
+            }
+        }
     }
 
     override fun onStop() {
+        mainHandler.removeCallbacks(deferredForegroundStart)
         ForegroundReceiverManager.onAppBackground()
         super.onStop()
     }
@@ -65,6 +86,27 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         capturePairingDeepLink(intent)
+        captureNotificationOpenFile(intent)
+    }
+
+    private fun captureNotificationOpenFile(intent: Intent?) {
+        val rawUri = intent?.getStringExtra(EXTRA_OPEN_APK_URI)?.trim().orEmpty()
+        if (rawUri.isEmpty()) return
+        val name = intent?.getStringExtra(EXTRA_OPEN_APK_NAME)?.trim().orEmpty()
+        intent?.removeExtra(EXTRA_OPEN_APK_URI)
+        intent?.removeExtra(EXTRA_OPEN_APK_NAME)
+        val res = openSavedUri(rawUri, APK_MIME_TYPE, name)
+        if (res["needs_install_permission"] == true) {
+            val payload = mapOf(
+                "type" to "open_apk_needs_permission",
+                "uri" to rawUri,
+                "filename" to (res["filename"] ?: name.ifBlank { "安装包.apk" })
+            )
+            pendingInstallPrompt = payload
+            mainHandler.post {
+                eventSink?.success(payload)
+            }
+        }
     }
 
     private fun capturePairingDeepLink(intent: Intent?) {
@@ -86,37 +128,78 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getBootstrapState" -> {
+                        val notifGranted = hasNotifPermission()
+                        val installPrompt = pendingInstallPrompt
+                        pendingInstallPrompt = null
+                        val pairingUri = pendingPairingUri
+                        pendingPairingUri = null
+                        ioExecutor.execute {
+                            val cfgMap = prefs.loadConfig().toMap()
+                            val devicesList = prefs.getRemoteDevices().map { it.toMap() }
+                            val historyList = prefs.getHistory().map { it.toMap() }
+                            val payload = mapOf(
+                                "config" to cfgMap,
+                                "devices" to devicesList,
+                                "history" to historyList,
+                                "has_notification_permission" to notifGranted,
+                                "receiver_state" to ForegroundReceiverManager.currentState.toMap(),
+                                "active_transfer_progress" to TransferProgressBus.getCurrentSnapshotMap(),
+                                "pending_install_prompt" to installPrompt,
+                                "pending_pairing_uri" to pairingUri
+                            )
+                            mainHandler.post { result.success(payload) }
+                        }
+                    }
                     "getConfig" -> {
-                        result.success(prefs.loadConfig().toMap())
+                        ioExecutor.execute {
+                            val cfgMap = prefs.loadConfig().toMap()
+                            mainHandler.post { result.success(cfgMap) }
+                        }
                     }
                     "saveConfig" -> {
                         @Suppress("UNCHECKED_CAST")
                         val map = call.arguments as? Map<String, Any?> ?: emptyMap()
-                        val updated = prefs.saveConfig(map)
-                        if (map.containsKey("exclude_from_recents")) {
-                            AirClipPrefs.applyExcludeFromRecents(this, updated.excludeFromRecents)
+                        ioExecutor.execute {
+                            val updated = prefs.saveConfig(map)
+                            val updatedMap = updated.toMap()
+                            if (map.containsKey("exclude_from_recents")) {
+                                mainHandler.post {
+                                    AirClipPrefs.applyExcludeFromRecents(this, updated.excludeFromRecents)
+                                }
+                            }
+                            if (map.containsKey("server_url") ||
+                                map.containsKey("token") ||
+                                map.containsKey("device_name") ||
+                                map.containsKey("allow_lan") ||
+                                map.containsKey("allow_vps")
+                            ) {
+                                ForegroundReceiverManager.onConfigUpdated(this)
+                            }
+                            mainHandler.post { result.success(updatedMap) }
                         }
-                        if (map.containsKey("server_url") || map.containsKey("token") || map.containsKey("device_name")) {
-                            ForegroundReceiverManager.onConfigUpdated(this)
-                        }
-                        result.success(updated.toMap())
                     }
                     "parseAndApplyPairingUri" -> {
                         val rawUri = call.argument<String>("uri").orEmpty()
-                        val parsed = PairingPayload.parse(rawUri)
-                        if (parsed == null) {
-                            result.success(mapOf("ok" to false, "error" to "无效的配对二维码链接（需以 airclip://pair 开头并包含 token）"))
-                        } else {
-                            val updated = prefs.applyPairing(parsed)
-                            ForegroundReceiverManager.onConfigUpdated(this)
-                            result.success(
-                                mapOf(
+                        ioExecutor.execute {
+                            val parsed = PairingPayload.parse(rawUri)
+                            if (parsed?.targetId?.trim()==prefs.loadConfig().deviceId) {
+                                mainHandler.post {result.success(mapOf("ok" to false,"error" to "不能与本机配对"))}
+                            } else if (parsed == null) {
+                                mainHandler.post {
+                                    result.success(mapOf("ok" to false, "error" to "无效的配对二维码链接（需以 airclip://pair 开头并包含 token）"))
+                                }
+                            } else {
+                                val updated = prefs.applyPairing(parsed)
+                                ForegroundReceiverManager.onConfigUpdated(this)
+                                val resp = mapOf(
                                     "ok" to true,
                                     "config" to updated.toMap(),
                                     "devices" to prefs.getRemoteDevices().map { it.toMap() },
                                     "paired_target_name" to parsed.targetName
                                 )
-                            )
+                                mainHandler.post { result.success(resp) }
+                            }
                         }
                     }
                     "setExcludeFromRecents" -> {
@@ -125,8 +208,54 @@ class MainActivity : FlutterActivity() {
                         AirClipPrefs.applyExcludeFromRecents(this, enabled)
                         result.success(enabled)
                     }
+                    "outgoing" -> {
+                        val id=call.argument<String>("transfer_id")
+                        ioExecutor.execute {
+                            val cfg=prefs.loadConfig()
+                            val data=runCatching {Outgoing.fetch(cfg,id)}
+                            mainHandler.post {data.fold({result.success(it)},{result.error("pending", "暂存列表不可用，请检查服务器版本或网络",null)})}
+                        }
+                    }
+                    "routes" -> ioExecutor.execute {
+                        try {
+                            val before=prefs.loadConfig()
+                            call.argument<Boolean>("disconnect")?.let {prefs.saveConfig(mapOf("disconnected" to it))}
+                            call.argument<String>("id")?.let {Routes.update(prefs,it,call.argument<Int>("mask")?:0,call.argument<String>("address").orEmpty())}
+                            val localChange = call.hasArgument("id") || call.hasArgument("disconnect")
+                            val ok = localChange || Routes.sync(prefs)
+                            val cfg=prefs.loadConfig()
+                            if(cfg!=before) ForegroundReceiverManager.onConfigUpdated(this)
+                            val names=prefs.managedDevices().associate {it["device_id"] to (it["alias"]?.toString()?.takeIf{a->a.isNotBlank()} ?: it["name"])}
+                            val rows=(prefs.getCachedDevices().map {it.deviceId}+cfg.routes.keys).filter{it.isNotBlank()&&it!=cfg.deviceId}.distinct().associateWith {id ->
+                                val r=cfg.routes[id]?:PairRoute()
+                                val name = names[id] ?: "设备 …${id.takeLast(6)}"
+                                val source = when (r.policy?.source) {
+                                    cfg.deviceId -> "本机"
+                                    id -> name
+                                    else -> null
+                                }
+                                mapOf("name" to name, "mask" to cfg.configuredMask(id), "source" to source,
+                                    "conflict" to r.conflict?.mask, "address" to cfg.manual(id))
+                            }
+                            mainHandler.post {result.success(mapOf("rows" to rows,"ok" to ok,"disconnect" to cfg.disconnected))}
+                        } catch(e:Exception){mainHandler.post {result.error("routes",e.message,null)}}
+                    }
+                    "transferTasks" -> result.success(TransferTasks.snapshot())
+                    "controlTransfers" -> {
+                        TransferTasks.action(call.argument<List<String>>("ids").orEmpty(),call.argument<String>("state").orEmpty(),call.argument<Boolean>("whole")==true)
+                        result.success(true)
+                    }
+                    "managedDevices" -> result.success(prefs.managedDevices())
+                    "editDevice" -> {
+                        prefs.editDevice(call.argument<String>("id").orEmpty(),call.argument<String>("alias").orEmpty(),call.argument<Boolean>("keep")==true)
+                        AirClipReceiverSink.broadcastHistoryUpdated(this)
+                        result.success(true)
+                    }
                     "getCachedDevices" -> {
-                        result.success(prefs.getRemoteDevices().map { it.toMap() })
+                        ioExecutor.execute {
+                            val devices = prefs.getRemoteDevices().map { it.toMap() }
+                            mainHandler.post { result.success(devices) }
+                        }
                     }
                     "probeAndRefreshDevices" -> {
                         ioExecutor.execute {
@@ -137,11 +266,16 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "getHistory" -> {
-                        result.success(prefs.getHistory().map { it.toMap() })
+                        ioExecutor.execute {
+                            val history = prefs.getHistory().map { it.toMap() }
+                            mainHandler.post { result.success(history) }
+                        }
                     }
                     "clearHistory" -> {
-                        prefs.clearHistory()
-                        result.success(true)
+                        ioExecutor.execute {
+                            prefs.clearHistory()
+                            mainHandler.post { result.success(true) }
+                        }
                     }
                     "sendText" -> {
                         val text = call.argument<String>("text").orEmpty()
@@ -207,7 +341,7 @@ class MainActivity : FlutterActivity() {
                         val maxMb = (call.argument<Number>("max_offline_mb"))?.toLong() ?: 50L
                         ioExecutor.execute {
                             val cfg = prefs.loadConfig()
-                            val res = AirClipNet.updateServerConfig(cfg.normalizedServerUrl(), cfg.token, maxMb)
+                            val res = AirClipNet.updateServerConfig(cfg.normalizedServerUrl(), cfg.token, maxMb,ttl=call.argument<Number>("offline_ttl_seconds")?.toLong()?:0L)
                             mainHandler.post { result.success(res.toMap()) }
                         }
                     }
@@ -233,12 +367,24 @@ class MainActivity : FlutterActivity() {
                     "openUri" -> {
                         val rawUri = call.argument<String>("uri").orEmpty().trim()
                         val mimeType = call.argument<String>("mime_type")?.trim().orEmpty()
+                        val filename = call.argument<String>("filename")?.trim().orEmpty()
                         if (rawUri.isEmpty()) {
                             result.success(mapOf("ok" to false, "error" to "文件路径为空"))
                         } else {
-                            val opened = openSavedUri(rawUri, mimeType)
+                            val opened = openSavedUri(rawUri, mimeType, filename)
                             result.success(opened)
                         }
+                    }
+                    "canRequestPackageInstalls" -> {
+                        result.success(canInstallPackages())
+                    }
+                    "openInstallPermissionSettings" -> {
+                        result.success(openInstallPermissionSettings())
+                    }
+                    "consumePendingInstallPrompt" -> {
+                        val prompt = pendingInstallPrompt
+                        pendingInstallPrompt = null
+                        result.success(prompt)
                     }
                     "sendUris" -> {
                         val rawUris = call.argument<List<String>>("uris").orEmpty()
@@ -268,6 +414,85 @@ class MainActivity : FlutterActivity() {
                             targetId = targetId,
                             result = result
                         )
+                    }
+                    "getActiveTransferProgress" -> {
+                        result.success(TransferProgressBus.getCurrentSnapshotMap())
+                    }
+                    "checkMediaPermission" -> {
+                        result.success(AirClipMediaLibrary.checkPermission(this))
+                    }
+                    "requestMediaPermission" -> {
+                        val current = AirClipMediaLibrary.checkPermission(this)
+                        if (current["granted"] == true && current["partial"] != true) {
+                            result.success(current)
+                        } else {
+                            pendingMediaPermResult?.success(current)
+                            pendingMediaPermResult = result
+                            ActivityCompat.requestPermissions(
+                                this,
+                                AirClipMediaLibrary.requiredPermissions(),
+                                REQ_MEDIA_PERMISSION
+                            )
+                        }
+                    }
+                    "listMediaBuckets" -> {
+                        val filter = call.argument<String>("filter")?.trim().orEmpty().ifBlank { "all" }
+                        ioExecutor.execute {
+                            val list = runCatching {
+                                AirClipMediaLibrary.listBuckets(applicationContext, filter)
+                            }.getOrDefault(emptyList())
+                            mainHandler.post { result.success(list) }
+                        }
+                    }
+                    "listMediaItems" -> {
+                        val bucketId = call.argument<String>("bucket_id")?.trim().orEmpty()
+                            .ifBlank { AirClipMediaLibrary.ALL_BUCKET_ID }
+                        val filter = call.argument<String>("filter")?.trim().orEmpty().ifBlank { "all" }
+                        val offset = (call.argument<Number>("offset"))?.toInt() ?: 0
+                        val limit = (call.argument<Number>("limit"))?.toInt() ?: 80
+                        ioExecutor.execute {
+                            val list = runCatching {
+                                AirClipMediaLibrary.listMediaItems(
+                                    applicationContext,
+                                    bucketId,
+                                    filter,
+                                    offset,
+                                    limit
+                                )
+                            }.getOrDefault(emptyList())
+                            mainHandler.post { result.success(list) }
+                        }
+                    }
+                    "getMediaThumbnail" -> {
+                        val id = (call.argument<Number>("id"))?.toLong() ?: 0L
+                        val kind = call.argument<String>("kind")?.trim().orEmpty().ifBlank { "image" }
+                        val size = (call.argument<Number>("size"))?.toInt() ?: 256
+                        if (id <= 0L) {
+                            result.success(null)
+                        } else {
+                            ioExecutor.execute {
+                                val bytes = runCatching {
+                                    AirClipMediaLibrary.loadThumbnailBytes(
+                                        applicationContext,
+                                        id,
+                                        kind,
+                                        size
+                                    )
+                                }.getOrNull()
+                                mainHandler.post { result.success(bytes) }
+                            }
+                        }
+                    }
+                    "sendMediaUris" -> {
+                        val rawUris = call.argument<List<String>>("uris").orEmpty()
+                        val targetId = call.argument<String>("target_device_id")
+                        val uris = rawUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+                        if (uris.isEmpty()) {
+                            result.success(mapOf("ok" to false, "error" to "未选择有效媒体文件"))
+                        } else {
+                            UploadForegroundService.startForUris(this, uris, targetId)
+                            result.success(mapOf("ok" to true, "count" to uris.size))
+                        }
                     }
                     "hasNotificationPermission" -> {
                         result.success(hasNotifPermission())
@@ -373,6 +598,10 @@ class MainActivity : FlutterActivity() {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             pendingNotifResult?.success(granted)
             pendingNotifResult = null
+        } else if (requestCode == REQ_MEDIA_PERMISSION) {
+            val status = AirClipMediaLibrary.checkPermission(this)
+            pendingMediaPermResult?.success(status)
+            pendingMediaPermResult = null
         }
     }
 
@@ -428,12 +657,82 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun openSavedUri(rawUri: String, mimeType: String): Map<String, Any?> {
+    private fun canInstallPackages(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        return try {
+            packageManager.canRequestPackageInstalls()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openInstallPermissionSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        val attempts = listOf(
+            Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        for (intent in attempts) {
+            try {
+                startActivity(intent)
+                return true
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx).orEmpty().trim() else ""
+                } else {
+                    ""
+                }
+            }.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun openSavedUri(rawUri: String, mimeType: String, filenameHint: String = ""): Map<String, Any?> {
         return try {
             val uri = Uri.parse(rawUri)
-            val resolvedMime = mimeType.ifBlank {
-                runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty().ifBlank { "*/*" }
+            val queriedMime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty().trim()
+            val resolvedMime = mimeType.ifBlank { queriedMime.ifBlank { "*/*" } }
+            val displayName = filenameHint.ifBlank { queryDisplayName(uri) }
+            val isApk = resolvedMime.equals(APK_MIME_TYPE, ignoreCase = true) ||
+                queriedMime.equals(APK_MIME_TYPE, ignoreCase = true) ||
+                displayName.endsWith(".apk", ignoreCase = true) ||
+                rawUri.endsWith(".apk", ignoreCase = true)
+
+            if (isApk) {
+                if (!canInstallPackages()) {
+                    return mapOf(
+                        "ok" to false,
+                        "needs_install_permission" to true,
+                        "filename" to displayName.ifBlank { "安装包.apk" },
+                        "error" to "AirClip 尚未获得「安装未知应用」权限"
+                    )
+                }
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, APK_MIME_TYPE)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(installIntent)
+                return mapOf("ok" to true)
             }
+
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, resolvedMime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -474,6 +773,19 @@ class MainActivity : FlutterActivity() {
                             )
                         }
                     }
+                    TransferProgressBus.ACTION_TRANSFER_PROGRESS -> {
+                        val snap = TransferProgressBus.getCurrentSnapshotMap()
+                        if (snap != null) {
+                            mainHandler.post {
+                                eventSink?.success(
+                                    mapOf(
+                                        "type" to "transfer_progress",
+                                        "progress" to snap
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -481,6 +793,7 @@ class MainActivity : FlutterActivity() {
         val filter = IntentFilter().apply {
             addAction(UploadForegroundService.ACTION_HISTORY_UPDATED)
             addAction(ForegroundReceiverManager.ACTION_RECEIVER_STATE_CHANGED)
+            addAction(TransferProgressBus.ACTION_TRANSFER_PROGRESS)
         }
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
@@ -506,5 +819,9 @@ class MainActivity : FlutterActivity() {
         private const val EVENT_CHANNEL = "com.airclip/events"
         private const val REQ_PICK_DOCUMENTS = 9101
         private const val REQ_NOTIF_PERMISSION = 9102
+        private const val REQ_MEDIA_PERMISSION = 9103
+        const val APK_MIME_TYPE = "application/vnd.android.package-archive"
+        const val EXTRA_OPEN_APK_URI = "com.airclip.EXTRA_OPEN_APK_URI"
+        const val EXTRA_OPEN_APK_NAME = "com.airclip.EXTRA_OPEN_APK_NAME"
     }
 }

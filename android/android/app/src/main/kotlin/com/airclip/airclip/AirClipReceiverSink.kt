@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -35,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - text  -> UTF-8 (<= 1 MiB) -> EchoGuard -> ClipboardManager + notification with quick "复制" action
  */
 object AirClipReceiverSink {
-    private const val BUFFER_SIZE = 65536
+    private const val BUFFER_SIZE = 262_144 // 256 KiB
     private const val MAX_TEXT_BYTES = 1024 * 1024 // 1 MiB
     private const val MAX_HISTORY_TEXT_PREVIEW_CHARS = 4000
     private const val CHANNEL_RECEIVED = "airclip_received"
@@ -64,7 +65,8 @@ object AirClipReceiverSink {
         val kind: String,
         val savedUri: String? = null,
         val textPreview: String? = null,
-        val error: String? = null
+        val error: String? = null,
+        val skipped: Boolean = false
     )
 
     fun receiveStream(
@@ -83,14 +85,16 @@ object AirClipReceiverSink {
             "share"
         }
 
-        return try {
+        val job=TransferTasks.receive(context,meta)
+        val source=job.wrap(inputStream)
+        val outcome=try {
             when (normalizedKind) {
                 "text" -> handleTextStream(
                     appCtx,
                     prefs,
                     meta,
                     normalizedSyncSource,
-                    inputStream,
+                    source,
                     startMs,
                     postNotification
                 )
@@ -100,7 +104,7 @@ object AirClipReceiverSink {
                     meta,
                     normalizedKind,
                     normalizedSyncSource,
-                    inputStream,
+                    source,
                     startMs,
                     postNotification
                 )
@@ -112,6 +116,124 @@ object AirClipReceiverSink {
                 kind = normalizedKind,
                 error = e.message ?: "接收数据失败"
             )
+        }
+        job.finish(outcome.ok)
+        if(job.state=="cancelled" && meta.mode=="offline") runCatching {prefs.loadConfig().let {AirClipNet.ackRelayItem(it.normalizedServerUrl(),it.token,meta.transferId)}}
+        return outcome
+    }
+
+    /**
+     * Commits a pre-assembled local temp file (e.g., from parallel LAN multipart FileChannel writes)
+     * into Android MediaStore / external storage, publishes completion on TransferProgressBus,
+     * records history, posts notification, and deletes [sourceFile].
+     */
+    fun receivePreassembledFile(
+        context: Context,
+        prefs: AirClipPrefs,
+        meta: IncomingMeta,
+        sourceFile: File,
+        startedAtMs: Long = System.currentTimeMillis(),
+        postNotification: Boolean = true
+    ): ReceiveOutcome {
+        val appCtx = context.applicationContext
+        val normalizedKind = normalizeKind(meta.kind, meta.mimeType)
+        val normalizedSyncSource = if (meta.syncSource.equals("clipboard", ignoreCase = true)) {
+            "clipboard"
+        } else {
+            "share"
+        }
+        val safeName = sanitizeFilename(meta.filename, normalizedKind)
+        val mime = meta.mimeType.ifBlank { defaultMimeForKind(normalizedKind) }
+        val transferId = meta.transferId.ifBlank { "rx_${AirClipNet.randomHex(6)}" }
+        val fileIndex = (meta.batchIndex + 1).coerceAtLeast(1)
+        val fileTotal = meta.batchTotal.coerceAtLeast(fileIndex)
+        val route = meta.mode.ifBlank { "lan" }
+        val peerName = meta.fromDeviceName.ifBlank { "远端设备" }
+        val expectedTotal = if (meta.size > 0L) meta.size else sourceFile.length()
+
+        return try {
+            val (savedUri, bytesWritten) = FileInputStream(sourceFile).use { fis ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    saveViaMediaStoreQ(appCtx, normalizedKind, safeName, mime, fis)
+                } else {
+                    saveLegacyExternal(appCtx, normalizedKind, safeName, mime, fis)
+                }
+            }
+
+            TransferProgressBus.publishCompleted(
+                context = appCtx,
+                transferId = transferId,
+                direction = "receiving",
+                filename = safeName,
+                fileIndex = fileIndex,
+                fileTotal = fileTotal,
+                bytesTotal = if (bytesWritten > 0L) bytesWritten else expectedTotal.coerceAtLeast(0L),
+                route = route,
+                peerName = peerName,
+                error = null
+            )
+
+            val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+            val entry = TransferHistoryEntry(
+                id = transferId,
+                timestamp = System.currentTimeMillis(),
+                targetId = meta.fromDeviceId,
+                targetName = peerName,
+                route = route,
+                fileCount = 1,
+                totalBytes = bytesWritten,
+                primaryKind = normalizedKind,
+                summary = safeName,
+                error = null,
+                durationMs = durationMs,
+                direction = "received",
+                syncSource = normalizedSyncSource,
+                textPreview = null,
+                savedUri = savedUri.toString()
+            )
+            prefs.appendHistory(entry)
+            broadcastHistoryUpdated(appCtx)
+
+            if (postNotification) {
+                postFileReceivedNotification(
+                    context = appCtx,
+                    fromName = meta.fromDeviceName,
+                    filename = safeName,
+                    kind = normalizedKind,
+                    mime = mime,
+                    bytes = bytesWritten,
+                    mode = meta.mode,
+                    savedUri = savedUri
+                )
+            }
+
+            ReceiveOutcome(
+                ok = true,
+                bytesReceived = bytesWritten,
+                kind = normalizedKind,
+                savedUri = savedUri.toString()
+            )
+        } catch (e: Exception) {
+            TransferProgressBus.publishCompleted(
+                context = appCtx,
+                transferId = transferId,
+                direction = "receiving",
+                filename = safeName,
+                fileIndex = fileIndex,
+                fileTotal = fileTotal,
+                bytesTotal = expectedTotal.coerceAtLeast(0L),
+                route = route,
+                peerName = peerName,
+                error = e.message ?: "保存接收文件失败"
+            )
+            ReceiveOutcome(
+                ok = false,
+                bytesReceived = 0L,
+                kind = normalizedKind,
+                error = e.message ?: "保存接收文件失败"
+            )
+        } finally {
+            runCatching { sourceFile.delete() }
         }
     }
 
@@ -211,20 +333,111 @@ object AirClipReceiverSink {
     ): ReceiveOutcome {
         val safeName = sanitizeFilename(meta.filename, kind)
         val mime = meta.mimeType.ifBlank { defaultMimeForKind(kind) }
+        val transferId = meta.transferId.ifBlank { "rx_${AirClipNet.randomHex(6)}" }
+        val fileIndex = (meta.batchIndex + 1).coerceAtLeast(1)
+        val fileTotal = meta.batchTotal.coerceAtLeast(fileIndex)
+        val route = meta.mode.ifBlank { "offline" }
+        val peerName = meta.fromDeviceName.ifBlank { "远端设备" }
+        val expectedTotal = if (meta.size > 0L) meta.size else -1L
 
-        val (savedUri, bytesWritten) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveViaMediaStoreQ(context, kind, safeName, mime, inputStream)
-        } else {
-            saveLegacyExternal(context, kind, safeName, mime, inputStream)
+        TransferProgressBus.publishProgress(
+            context = context,
+            transferId = transferId,
+            direction = "receiving",
+            filename = safeName,
+            fileIndex = fileIndex,
+            fileTotal = fileTotal,
+            bytesDone = 0L,
+            bytesTotal = expectedTotal,
+            speedBps = 0L,
+            route = route,
+            peerName = peerName,
+            force = true
+        )
+
+        var lastBusTime = System.currentTimeMillis()
+        var lastSpeedTime = lastBusTime
+        var lastSpeedBytes = 0L
+        var smoothedBps = 0.0
+
+        val onReceiveProgress: (Long) -> Unit = { bytesDone ->
+            val now = System.currentTimeMillis()
+            if (now - lastBusTime >= 120L) {
+                val dtMs = now - lastSpeedTime
+                val deltaBytes = (bytesDone - lastSpeedBytes).coerceAtLeast(0L)
+                if (dtMs >= 200L) {
+                    val instantBps = (deltaBytes * 1000.0) / dtMs.toDouble()
+                    smoothedBps = if (smoothedBps <= 0.0) {
+                        instantBps
+                    } else {
+                        smoothedBps * 0.4 + instantBps * 0.6
+                    }
+                    lastSpeedTime = now
+                    lastSpeedBytes = bytesDone
+                } else if (smoothedBps <= 0.0 && bytesDone > 0L) {
+                    val elapsedMs = (now - startMs).coerceAtLeast(1L)
+                    smoothedBps = (bytesDone * 1000.0) / elapsedMs.toDouble()
+                }
+                lastBusTime = now
+                TransferProgressBus.publishProgress(
+                    context = context,
+                    transferId = transferId,
+                    direction = "receiving",
+                    filename = safeName,
+                    fileIndex = fileIndex,
+                    fileTotal = fileTotal,
+                    bytesDone = bytesDone,
+                    bytesTotal = expectedTotal,
+                    speedBps = smoothedBps.toLong().coerceAtLeast(0L),
+                    route = route,
+                    peerName = peerName,
+                    force = false
+                )
+            }
         }
+
+        val (savedUri, bytesWritten) = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveViaMediaStoreQ(context, kind, safeName, mime, inputStream, onReceiveProgress)
+            } else {
+                saveLegacyExternal(context, kind, safeName, mime, inputStream, onReceiveProgress)
+            }
+        } catch (e: Exception) {
+            TransferProgressBus.publishCompleted(
+                context = context,
+                transferId = transferId,
+                direction = "receiving",
+                filename = safeName,
+                fileIndex = fileIndex,
+                fileTotal = fileTotal,
+                bytesTotal = expectedTotal.coerceAtLeast(0L),
+                route = route,
+                peerName = peerName,
+                error = e.message ?: "接收文件失败"
+            )
+            throw e
+        }
+
+        TransferProgressBus.publishCompleted(
+            context = context,
+            transferId = transferId,
+            direction = "receiving",
+            filename = safeName,
+            fileIndex = fileIndex,
+            fileTotal = fileTotal,
+            bytesTotal = if (bytesWritten > 0L) bytesWritten else expectedTotal.coerceAtLeast(0L),
+            route = route,
+            peerName = peerName,
+            error = null
+        )
 
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         val entry = TransferHistoryEntry(
-            id = meta.transferId.ifBlank { "rx_${AirClipNet.randomHex(6)}" },
+            id = transferId,
             timestamp = System.currentTimeMillis(),
             targetId = meta.fromDeviceId,
-            targetName = meta.fromDeviceName.ifBlank { "远端设备" },
-            route = meta.mode.ifBlank { "offline" },
+            targetName = peerName,
+            route = route,
             fileCount = 1,
             totalBytes = bytesWritten,
             primaryKind = kind,
@@ -265,7 +478,8 @@ object AirClipReceiverSink {
         kind: String,
         filename: String,
         mimeType: String,
-        inputStream: InputStream
+        inputStream: InputStream,
+        onProgress: (Long) -> Unit = {}
     ): Pair<Uri, Long> {
         val resolver = context.contentResolver
         val (collection, relativePath) = when (kind) {
@@ -302,6 +516,7 @@ object AirClipReceiverSink {
                     if (read == -1) break
                     out.write(buf, 0, read)
                     total += read
+                    onProgress(total)
                 }
                 out.flush()
             } ?: throw IOException("无法打开媒体输出流")
@@ -326,7 +541,8 @@ object AirClipReceiverSink {
         kind: String,
         filename: String,
         mimeType: String,
-        inputStream: InputStream
+        inputStream: InputStream,
+        onProgress: (Long) -> Unit = {}
     ): Pair<Uri, Long> {
         val baseDirType = when (kind) {
             "image" -> Environment.DIRECTORY_PICTURES
@@ -351,6 +567,7 @@ object AirClipReceiverSink {
                     if (read == -1) break
                     out.write(buf, 0, read)
                     total += read
+                    onProgress(total)
                 }
                 out.flush()
             }
@@ -489,9 +706,19 @@ object AirClipReceiverSink {
         ensureReceivedChannel(nm)
 
         val notifId = NOTIF_BASE_ID + notifCounter.incrementAndGet() % 60
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(savedUri, mime.ifBlank { "*/*" })
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val isApk = filename.endsWith(".apk", ignoreCase = true) ||
+            mime.equals(MainActivity.APK_MIME_TYPE, ignoreCase = true)
+        val viewIntent = if (isApk) {
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(MainActivity.EXTRA_OPEN_APK_URI, savedUri.toString())
+                putExtra(MainActivity.EXTRA_OPEN_APK_NAME, filename)
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(savedUri, mime.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
         val contentPi = PendingIntent.getActivity(
             context,
