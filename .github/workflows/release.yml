@@ -28,7 +28,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        name: Keep existing manually published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' | grep -qx false; then
+            echo 'Already published. Use workflow_dispatch for an explicit rebuild.'
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+
   build-server:
+    needs: check-release
+    if: needs.check-release.outputs.build == 'true'
     name: Build Server (Linux amd64 & arm64)
     runs-on: ubuntu-latest
     defaults:
@@ -75,6 +95,8 @@ jobs:
           retention-days: 7
 
   build-windows:
+    needs: check-release
+    if: needs.check-release.outputs.build == 'true'
     name: Build Windows Client (AirClip.exe)
     runs-on: ubuntu-latest
     defaults:
@@ -119,6 +141,8 @@ jobs:
           retention-days: 7
 
   build-android:
+    needs: check-release
+    if: needs.check-release.outputs.build == 'true'
     name: Build Android Release APKs (Signed)
     runs-on: ubuntu-latest
     steps:
@@ -162,6 +186,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.32.8'
           cache: true
 
       - name: Cache Flutter pub packages

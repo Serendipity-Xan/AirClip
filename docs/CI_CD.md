@@ -20,6 +20,8 @@
 - `AirClip-armeabi-v7a.apk`：Android 32 位 ARM 正式签名安装包
 - `SHA256SUMS.txt`：全部发布产物的 SHA-256 校验和清单
 
+CI 和自动发布使用 Flutter `3.32.8`。若通过 GitHub Release 手动发布并同时创建标签，标签触发的工作流会保留已发布附件。需要重新构建时可手动运行 `workflow_dispatch`。
+
 ## Android 正式签名 GitHub Secrets 配置
 
 `release.yml` 强制要求配置以下 4 个 Repository Secrets（位于仓库 **Settings → Secrets and variables → Actions**），缺少任意一项将直接中止构建，避免静默发布 debug 签名 APK：
