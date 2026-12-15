@@ -24,6 +24,7 @@ const (
 	HeaderSyncSource = "X-AirClip-Sync-Source"
 	HeaderChunkSize  = "X-AirClip-Chunk-Size"
 	HeaderChunkCount = "X-AirClip-Chunk-Count"
+	HeaderMessage    = "X-AirClip-Message"
 
 	SyncSourceShare     = "share"
 	SyncSourceClipboard = "clipboard"
@@ -94,8 +95,34 @@ type WSServerMessage struct {
 	PendingItems []TransferMeta `json:"pending_items,omitempty"`
 	Transfer     *TransferMeta  `json:"transfer,omitempty"`
 	SessionID    string         `json:"session_id,omitempty"`
+	RequestID    string         `json:"request_id,omitempty"`
 	FromDeviceID string         `json:"from_device_id,omitempty"`
 	Candidates   []string       `json:"candidates,omitempty"`
+}
+
+// ClipboardSnapshot holds a live clipboard reading (text or PNG screenshot) for on-demand pull.
+type ClipboardSnapshot struct {
+	Kind     string // "text" | "image" | "files" | "empty" | "error"
+	MimeType string
+	Filename string
+	Message  string
+	Body     []byte
+}
+
+// ServerConfigResponse matches GET/PUT /api/v1/server/config.
+type ServerConfigResponse struct {
+	OK                   bool  `json:"ok"`
+	MaxOfflineMB         int64 `json:"max_offline_mb"`
+	MinOfflineMB         int64 `json:"min_offline_mb"`
+	MaxOfflineFileBytes  int64 `json:"max_offline_file_bytes"`
+	MaxOfflineTotalBytes int64 `json:"max_offline_total_bytes"`
+	OfflineTTLSeconds    int64 `json:"offline_ttl_seconds"`
+}
+
+// ServerConfigUpdateRequest matches PUT /api/v1/server/config.
+type ServerConfigUpdateRequest struct {
+	MaxOfflineMB      int64 `json:"max_offline_mb"`
+	MaxOfflineTotalMB int64 `json:"max_offline_total_mb,omitempty"`
 }
 
 // WSP2PAnswer is sent over WebSocket in response to a p2p_offer frame.
@@ -209,6 +236,11 @@ func ConstantTimeTokenEqual(a, b string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// EncodeHeaderValue percent-encodes a UTF-8 string so spaces encode as %20.
+func EncodeHeaderValue(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 // DecodeHeaderValue decodes UTF-8 URL-encoded header values (supporting both QueryEscape and PathEscape).

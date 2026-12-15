@@ -128,62 +128,91 @@ class NativeBridge {
     return ReceiverState.fromMap(res);
   }
 
-  static Future<ReceiverState> startLiveReceiver({
-    bool markBaseline = false,
+  static Future<ClipboardActionResult> pullClipboardFromPc({
+    String? targetDeviceId,
   }) async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'startLiveReceiver',
-      {'mark_baseline': markBaseline},
+      'pullClipboardFromPc',
+      {
+        if (targetDeviceId != null && targetDeviceId.isNotEmpty)
+          'target_device_id': targetDeviceId,
+      },
     );
-    if (res == null) return ReceiverState.stopped();
-    return ReceiverState.fromMap(res);
+    if (res == null) {
+      return const ClipboardActionResult(
+        ok: false,
+        direction: 'pull',
+        kind: 'error',
+        message: '获取电脑剪贴板失败',
+        error: '无法调用原生传输引擎',
+      );
+    }
+    return ClipboardActionResult.fromMap(res);
   }
 
-  static Future<ReceiverState> stopLiveReceiver() async {
-    final res =
-        await _method.invokeMethod<Map<Object?, Object?>>('stopLiveReceiver');
-    if (res == null) return ReceiverState.stopped();
-    return ReceiverState.fromMap(res);
-  }
-
-  static Future<bool> isIgnoringBatteryOptimizations() async {
-    final res = await _method
-        .invokeMethod<bool>('isIgnoringBatteryOptimizations');
-    return res ?? true;
-  }
-
-  static Future<bool> openBatteryOptimizationSettings() async {
-    final res = await _method
-        .invokeMethod<bool>('openBatteryOptimizationSettings');
-    return res ?? false;
-  }
-
-  static Future<ClipboardSyncResult> syncClipboardNow({
+  static Future<ClipboardActionResult> pushClipboardToPc({
     String? text,
     String? targetDeviceId,
-    bool autoResume = false,
   }) async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'syncClipboardNow',
+      'pushClipboardToPc',
       {
         if (text != null) 'text': text,
         if (targetDeviceId != null && targetDeviceId.isNotEmpty)
           'target_device_id': targetDeviceId,
-        'auto_resume': autoResume,
       },
     );
     if (res == null) {
-      return const ClipboardSyncResult(
+      return const ClipboardActionResult(
         ok: false,
-        pushed: false,
-        pulledCount: 0,
-        pulledTextCount: 0,
-        pulledFileCount: 0,
-        message: '剪贴板同步失败',
-        error: '无法调用原生同步引擎',
+        direction: 'push',
+        kind: 'error',
+        message: '发送手机剪贴板失败',
+        error: '无法调用原生传输引擎',
       );
     }
-    return ClipboardSyncResult.fromMap(res);
+    return ClipboardActionResult.fromMap(res);
+  }
+
+  static Future<bool> isPinShortcutSupported() async {
+    final res = await _method.invokeMethod<bool>('isPinShortcutSupported');
+    return res ?? false;
+  }
+
+  static Future<Map<Object?, Object?>> pinClipboardShortcut(String mode) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'pinClipboardShortcut',
+      {'mode': mode},
+    );
+    return res ?? const {'ok': false, 'error': '无法添加桌面快捷方式'};
+  }
+
+  static Future<ServerBufferConfig> getServerConfig() async {
+    final res =
+        await _method.invokeMethod<Map<Object?, Object?>>('getServerConfig');
+    if (res == null) {
+      return const ServerBufferConfig(
+        ok: false,
+        maxOfflineMb: 50,
+        error: '获取服务器配置失败',
+      );
+    }
+    return ServerBufferConfig.fromMap(res);
+  }
+
+  static Future<ServerBufferConfig> updateServerConfig(int maxOfflineMb) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'updateServerConfig',
+      {'max_offline_mb': maxOfflineMb},
+    );
+    if (res == null) {
+      return const ServerBufferConfig(
+        ok: false,
+        maxOfflineMb: 50,
+        error: '更新服务器配置失败',
+      );
+    }
+    return ServerBufferConfig.fromMap(res);
   }
 
   static Future<Map<Object?, Object?>> pullPendingItems() async {

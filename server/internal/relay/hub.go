@@ -16,6 +16,23 @@ import (
 // ErrP2PSessionExists is returned when a duplicate P2P session_id is already pending.
 var ErrP2PSessionExists = errors.New("p2p session already pending")
 
+// ErrClipboardRequestExists is returned when a duplicate clipboard pull request_id is already pending.
+var ErrClipboardRequestExists = errors.New("clipboard pull request already pending")
+
+// ClipboardPullPayload holds an on-demand clipboard response (text or PNG image) transferred in memory.
+type ClipboardPullPayload struct {
+	Kind     string
+	MimeType string
+	Filename string
+	Message  string
+	Body     []byte
+}
+
+type clipboardWaiter struct {
+	toDeviceID string
+	ch         chan ClipboardPullPayload
+}
+
 const (
 	DefaultPingInterval = 25 * time.Second
 	DefaultPongTimeout  = 60 * time.Second
@@ -131,24 +148,26 @@ type p2pWaiter struct {
 
 // Hub tracks active WebSocket clients, P2P signaling waiters, and live streaming relay sessions.
 type Hub struct {
-	mu           sync.RWMutex
-	clients      map[string]*Client
-	streams      map[string]*StreamSession
-	p2pWaiters   map[string]*p2pWaiter
-	pingInterval time.Duration
-	pongTimeout  time.Duration
-	writeTimeout time.Duration
+	mu               sync.RWMutex
+	clients          map[string]*Client
+	streams          map[string]*StreamSession
+	p2pWaiters       map[string]*p2pWaiter
+	clipboardWaiters map[string]*clipboardWaiter
+	pingInterval     time.Duration
+	pongTimeout      time.Duration
+	writeTimeout     time.Duration
 }
 
 // NewHub creates a Hub with default heartbeat settings (25s ping / 60s pong timeout).
 func NewHub() *Hub {
 	return &Hub{
-		clients:      make(map[string]*Client),
-		streams:      make(map[string]*StreamSession),
-		p2pWaiters:   make(map[string]*p2pWaiter),
-		pingInterval: DefaultPingInterval,
-		pongTimeout:  DefaultPongTimeout,
-		writeTimeout: DefaultWriteTimeout,
+		clients:          make(map[string]*Client),
+		streams:          make(map[string]*StreamSession),
+		p2pWaiters:       make(map[string]*p2pWaiter),
+		clipboardWaiters: make(map[string]*clipboardWaiter),
+		pingInterval:     DefaultPingInterval,
+		pongTimeout:      DefaultPongTimeout,
+		writeTimeout:     DefaultWriteTimeout,
 	}
 }
 
@@ -320,6 +339,46 @@ func (h *Hub) DeliverP2PAnswer(sessionID, fromDeviceID string, candidates []stri
 	return true
 }
 
+// RegisterClipboardPull registers a one-shot waiter for an on-demand remote clipboard pull.
+func (h *Hub) RegisterClipboardPull(requestID, toDeviceID string) (<-chan ClipboardPullPayload, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, exists := h.clipboardWaiters[requestID]; exists {
+		return nil, ErrClipboardRequestExists
+	}
+	ch := make(chan ClipboardPullPayload, 1)
+	h.clipboardWaiters[requestID] = &clipboardWaiter{
+		toDeviceID: toDeviceID,
+		ch:         ch,
+	}
+	return ch, nil
+}
+
+// CancelClipboardPull removes a pending clipboard pull waiter.
+func (h *Hub) CancelClipboardPull(requestID string) {
+	h.mu.Lock()
+	delete(h.clipboardWaiters, requestID)
+	h.mu.Unlock()
+}
+
+// DeliverClipboardPull delivers an in-memory clipboard payload to the waiting pull HTTP handler.
+func (h *Hub) DeliverClipboardPull(requestID string, payload ClipboardPullPayload) bool {
+	h.mu.Lock()
+	w, ok := h.clipboardWaiters[requestID]
+	if !ok {
+		h.mu.Unlock()
+		return false
+	}
+	delete(h.clipboardWaiters, requestID)
+	h.mu.Unlock()
+
+	select {
+	case w.ch <- payload:
+	default:
+	}
+	return true
+}
+
 // CreateStream registers a new unclaimed live stream session backed by a 4 MiB RingPipe.
 func (h *Hub) CreateStream(meta protocol.TransferMeta) *StreamSession {
 	sess := &StreamSession{
@@ -390,6 +449,9 @@ func (h *Hub) CloseAll() {
 	}
 	for id := range h.p2pWaiters {
 		delete(h.p2pWaiters, id)
+	}
+	for id := range h.clipboardWaiters {
+		delete(h.clipboardWaiters, id)
 	}
 	h.mu.Unlock()
 

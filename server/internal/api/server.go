@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,11 +25,13 @@ import (
 )
 
 const (
-	DefaultReceiverTimeout = 20 * time.Second
-	DefaultP2POfferTimeout = 2500 * time.Millisecond
-	DefaultCleanInterval   = 5 * time.Minute
-	streamCopyBufSize      = 64 * 1024
-	helloReadTimeout       = 15 * time.Second
+	DefaultReceiverTimeout      = 20 * time.Second
+	DefaultP2POfferTimeout      = 2500 * time.Millisecond
+	DefaultClipboardPullTimeout = 10 * time.Second
+	DefaultCleanInterval        = 5 * time.Minute
+	streamCopyBufSize           = 64 * 1024
+	helloReadTimeout            = 15 * time.Second
+	maxClipboardPullBodyBytes   = 25 * 1024 * 1024 // 25 MiB cap for live screenshot/text clipboard pull
 )
 
 var errReceiverTimeout = errors.New("receiver did not claim stream in time")
@@ -41,9 +45,10 @@ type Server struct {
 	logger           *slog.Logger
 	handler          http.Handler
 	upgrader         websocket.Upgrader
-	receiverTimeout  time.Duration
-	p2pOfferTimeout  time.Duration
-	cleanInterval    time.Duration
+	receiverTimeout      time.Duration
+	p2pOfferTimeout      time.Duration
+	clipboardPullTimeout time.Duration
+	cleanInterval        time.Duration
 	multipartMu      sync.Mutex
 	multipart        map[string]*multipartSession
 	multipartIdleTTL time.Duration
@@ -78,9 +83,10 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		offline:          offlineStore,
 		hub:              relay.NewHub(),
 		logger:           logger,
-		receiverTimeout:  DefaultReceiverTimeout,
-		p2pOfferTimeout:  DefaultP2POfferTimeout,
-		cleanInterval:    DefaultCleanInterval,
+		receiverTimeout:      DefaultReceiverTimeout,
+		p2pOfferTimeout:      DefaultP2POfferTimeout,
+		clipboardPullTimeout: DefaultClipboardPullTimeout,
+		cleanInterval:        DefaultCleanInterval,
 		multipart:        make(map[string]*multipartSession),
 		multipartIdleTTL: DefaultMultipartIdleTTL,
 		shutdownCh:       make(chan struct{}),
@@ -95,10 +101,14 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/server/config", s.requireAuth(s.handleGetServerConfig))
+	mux.HandleFunc("PUT /api/v1/server/config", s.requireAuth(s.handleUpdateServerConfig))
 	mux.HandleFunc("POST /api/v1/devices/register", s.requireAuth(s.handleRegisterDevice))
 	mux.HandleFunc("GET /api/v1/devices", s.requireAuth(s.handleListDevices))
 	mux.HandleFunc("GET /api/v1/ws", s.requireWSAuth(s.handleWS))
 	mux.HandleFunc("POST /api/v1/p2p/offer", s.requireAuth(s.handleP2POffer))
+	mux.HandleFunc("POST /api/v1/clipboard/pull", s.requireAuth(s.handleClipboardPull))
+	mux.HandleFunc("POST /api/v1/clipboard/pull/{request_id}", s.requireAuth(s.handleClipboardPullRespond))
 	mux.HandleFunc("POST /api/v1/relay/push", s.requireAuth(s.handleRelayPush))
 	mux.HandleFunc("POST /api/v1/relay/multipart/init", s.requireAuth(s.handleMultipartInit))
 	mux.HandleFunc("PUT /api/v1/relay/multipart/{transfer_id}/{chunk_index}", s.requireAuth(s.handleMultipartChunk))
@@ -107,6 +117,7 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/relay/pull/{transfer_id}", s.requireAuth(s.handleRelayPull))
 	mux.HandleFunc("DELETE /api/v1/relay/ack/{transfer_id}", s.requireAuth(s.handleRelayAck))
 
+	s.loadPersistedRuntimeConfig()
 	s.handler = s.stripBasePathMiddleware(mux)
 	s.startMultipartJanitor()
 	return s, nil
@@ -262,6 +273,225 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		OK:      true,
 		Version: protocol.Version,
 	})
+}
+
+type persistedRuntimeConfig struct {
+	MaxOfflineFileBytes  int64 `json:"max_offline_file_bytes"`
+	MaxOfflineTotalBytes int64 `json:"max_offline_total_bytes"`
+}
+
+func (s *Server) runtimeConfigPath() string {
+	return filepath.Join(s.cfg.DataDir, "server_config.json")
+}
+
+func (s *Server) loadPersistedRuntimeConfig() {
+	raw, err := os.ReadFile(s.runtimeConfigPath())
+	if err != nil {
+		return
+	}
+	var pc persistedRuntimeConfig
+	if err := json.Unmarshal(raw, &pc); err != nil {
+		return
+	}
+	if pc.MaxOfflineFileBytes < config.MinOfflineFileBytes {
+		return
+	}
+	total := pc.MaxOfflineTotalBytes
+	if total < pc.MaxOfflineFileBytes {
+		total = config.ComputeDefaultTotalBytes(pc.MaxOfflineFileBytes)
+	}
+	s.offline.SetLimits(pc.MaxOfflineFileBytes, total)
+}
+
+func (s *Server) savePersistedRuntimeConfig(maxFileBytes, maxTotalBytes int64) error {
+	data, err := json.MarshalIndent(persistedRuntimeConfig{
+		MaxOfflineFileBytes:  maxFileBytes,
+		MaxOfflineTotalBytes: maxTotalBytes,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := s.runtimeConfigPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.runtimeConfigPath())
+}
+
+func (s *Server) currentServerConfigResponse() protocol.ServerConfigResponse {
+	maxFile, maxTotal := s.offline.Limits()
+	maxMB := maxFile / (1024 * 1024)
+	if maxMB < 1 && maxFile > 0 {
+		maxMB = 1
+	}
+	return protocol.ServerConfigResponse{
+		OK:                   true,
+		MaxOfflineMB:         maxMB,
+		MinOfflineMB:         config.MinOfflineMB,
+		MaxOfflineFileBytes:  maxFile,
+		MaxOfflineTotalBytes: maxTotal,
+		OfflineTTLSeconds:    int64(s.cfg.OfflineTTL / time.Second),
+	}
+}
+
+func (s *Server) offlineLimitLabel() string {
+	maxFile := s.offline.MaxFileBytes()
+	if maxFile >= 1024*1024 {
+		return fmt.Sprintf("%dMB", maxFile/(1024*1024))
+	}
+	return fmt.Sprintf("%dB", maxFile)
+}
+
+func (s *Server) handleGetServerConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.currentServerConfigResponse())
+}
+
+func (s *Server) handleUpdateServerConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ServerConfigUpdateRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 16*1024))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid JSON body")
+		return
+	}
+	if req.MaxOfflineMB < config.MinOfflineMB {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, fmt.Sprintf("VPS 缓冲下限为 %d MB", config.MinOfflineMB))
+		return
+	}
+	const maxSafeMB = int64(^uint64(0)>>1) / (1024 * 1024)
+	if req.MaxOfflineMB > maxSafeMB {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "max_offline_mb out of int64 range")
+		return
+	}
+	maxFileBytes := req.MaxOfflineMB * 1024 * 1024
+	var maxTotalBytes int64
+	if req.MaxOfflineTotalMB >= req.MaxOfflineMB && req.MaxOfflineTotalMB <= maxSafeMB {
+		maxTotalBytes = req.MaxOfflineTotalMB * 1024 * 1024
+	} else {
+		maxTotalBytes = config.ComputeDefaultTotalBytes(maxFileBytes)
+	}
+
+	s.offline.SetLimits(maxFileBytes, maxTotalBytes)
+	if err := s.savePersistedRuntimeConfig(maxFileBytes, maxTotalBytes); err != nil {
+		s.logger.Error("failed to persist server_config.json", "err", err)
+		writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to save server config")
+		return
+	}
+	s.logger.Info("updated offline buffer config", "max_offline_mb", req.MaxOfflineMB, "max_total_mb", maxTotalBytes/(1024*1024))
+	writeJSON(w, http.StatusOK, s.currentServerConfigResponse())
+}
+
+func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ClipboardPullRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 32*1024))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid JSON body")
+		return
+	}
+	req.FromDeviceID = strings.TrimSpace(req.FromDeviceID)
+	req.ToDeviceID = strings.TrimSpace(req.ToDeviceID)
+	if !protocol.IsSafeID(req.ToDeviceID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid or missing to_device_id")
+		return
+	}
+	if !s.hub.IsOnline(req.ToDeviceID) {
+		writeError(w, http.StatusConflict, protocol.ErrCodeTargetOffline, "target device offline")
+		return
+	}
+
+	requestID := protocol.NewID("cp_")
+	respCh, err := s.hub.RegisterClipboardPull(requestID, req.ToDeviceID)
+	if err != nil {
+		writeError(w, http.StatusConflict, protocol.ErrCodeBadRequest, "duplicate clipboard pull request")
+		return
+	}
+	defer s.hub.CancelClipboardPull(requestID)
+
+	pushed := s.hub.SendJSON(req.ToDeviceID, protocol.WSClipboardPullRequestMessage{
+		Type:         "clipboard_pull_request",
+		RequestID:    requestID,
+		FromDeviceID: req.FromDeviceID,
+	})
+	if !pushed {
+		writeError(w, http.StatusConflict, protocol.ErrCodeTargetOffline, "target device offline")
+		return
+	}
+
+	timer := time.NewTimer(s.clipboardPullTimeout)
+	defer timer.Stop()
+
+	select {
+	case payload := <-respCh:
+		targetName := req.ToDeviceID
+		if dev, ok := s.devices.Get(req.ToDeviceID); ok && dev.Name != "" {
+			targetName = dev.Name
+		}
+		mimeType := payload.MimeType
+		if mimeType == "" {
+			if payload.Kind == protocol.KindImage {
+				mimeType = "image/png"
+			} else {
+				mimeType = "text/plain; charset=utf-8"
+			}
+		}
+		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(protocol.HeaderKind, payload.Kind)
+		w.Header().Set(protocol.HeaderMime, mimeType)
+		w.Header().Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(payload.Filename))
+		if payload.Message != "" {
+			w.Header().Set(protocol.HeaderMessage, protocol.EncodeHeaderValue(payload.Message))
+		}
+		w.Header().Set(protocol.HeaderFromID, req.ToDeviceID)
+		w.Header().Set(protocol.HeaderFromName, protocol.EncodeHeaderValue(targetName))
+		w.Header().Set(protocol.HeaderMode, protocol.ModeStream)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload.Body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload.Body)
+	case <-timer.C:
+		writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeClipboardTimeout, "目标设备读取剪贴板超时")
+	case <-r.Context().Done():
+		return
+	}
+}
+
+func (s *Server) handleClipboardPullRespond(w http.ResponseWriter, r *http.Request) {
+	requestID := strings.TrimSpace(r.PathValue("request_id"))
+	if !protocol.IsSafeID(requestID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid request_id")
+		return
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderKind)))
+	if kind == "" {
+		kind = "empty"
+	}
+	mimeType := strings.TrimSpace(r.Header.Get(protocol.HeaderMime))
+	filename := protocol.DecodeHeaderValue(strings.TrimSpace(r.Header.Get(protocol.HeaderFilename)))
+	msg := protocol.DecodeHeaderValue(strings.TrimSpace(r.Header.Get(protocol.HeaderMessage)))
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxClipboardPullBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "failed to read clipboard payload")
+		return
+	}
+	if int64(len(body)) > maxClipboardPullBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, protocol.ErrCodeBadRequest, "剪贴板内容超过 25MB 实时拉取上限")
+		return
+	}
+
+	delivered := s.hub.DeliverClipboardPull(requestID, relay.ClipboardPullPayload{
+		Kind:     kind,
+		MimeType: mimeType,
+		Filename: filename,
+		Message:  msg,
+		Body:     body,
+	})
+	if !delivered {
+		writeError(w, http.StatusNotFound, protocol.ErrCodeTransferNotFound, "clipboard pull request expired or not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.AckResponse{OK: true})
 }
 
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
@@ -597,7 +827,7 @@ func (s *Server) serveOfflinePush(w http.ResponseWriter, r *http.Request, meta p
 				w,
 				http.StatusConflict,
 				protocol.ErrCodeTargetOfflineTooLarge,
-				"目标设备离线，超过 50MB 的文件不暂存服务器",
+				fmt.Sprintf("目标设备离线，超过 %s 的文件不暂存服务器", s.offlineLimitLabel()),
 			)
 		case errors.Is(err, store.ErrOfflineQuotaFull):
 			writeError(

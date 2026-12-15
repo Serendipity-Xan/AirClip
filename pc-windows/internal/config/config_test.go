@@ -137,8 +137,8 @@ func TestLegacyConfigBackwardCompatDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFromPath legacy failed: %v", err)
 	}
-	if !cfg.AutoSyncClipboardText {
-		t.Fatal("expected AutoSyncClipboardText default true for legacy config")
+	if cfg.AutoSyncClipboardText {
+		t.Fatal("expected AutoSyncClipboardText default false in v1.3 on-demand clipboard mode")
 	}
 	if cfg.AutoSyncClipboardImage {
 		t.Fatal("expected AutoSyncClipboardImage default false for legacy config")
@@ -146,8 +146,34 @@ func TestLegacyConfigBackwardCompatDefaults(t *testing.T) {
 	if !cfg.HotkeyEnabled {
 		t.Fatal("expected HotkeyEnabled default true for legacy config")
 	}
+	if cfg.QuickSendHotkey != DefaultQuickSendHotkey {
+		t.Fatalf("expected QuickSendHotkey default %q, got %q", DefaultQuickSendHotkey, cfg.QuickSendHotkey)
+	}
 	if cfg.RelayMaxThreads != DefaultRelayMaxThreads {
 		t.Fatalf("expected RelayMaxThreads default %d for legacy config, got %d", DefaultRelayMaxThreads, cfg.RelayMaxThreads)
+	}
+
+	// Verify custom hotkey parsing (mouse L/M/R + keyboard)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"ctrl+shift+left", "Ctrl+Shift+MouseLeft"},
+		{"Alt+MouseRight", "Alt+MouseRight"},
+		{"ctrl+shift+鼠标中键", "Ctrl+Shift+MouseMiddle"},
+		{"ctrl+alt+s", "Ctrl+Alt+S"},
+		{"F9", "F9"},
+	} {
+		spec, err := ParseHotkey(tc.in)
+		if err != nil {
+			t.Fatalf("ParseHotkey(%q) failed: %v", tc.in, err)
+		}
+		if spec.Canonical() != tc.want {
+			t.Fatalf("ParseHotkey(%q) = %q, want %q", tc.in, spec.Canonical(), tc.want)
+		}
+	}
+	if _, err := ParseHotkey("MouseLeft"); err == nil {
+		t.Fatal("expected bare MouseLeft without modifier to be rejected")
 	}
 
 	// Verify clamping into [1..12]

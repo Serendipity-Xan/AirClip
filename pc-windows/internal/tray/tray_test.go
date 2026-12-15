@@ -27,6 +27,18 @@ func TestWin32StructABISizes(t *testing.T) {
 	if got := unsafe.Sizeof(openFileNameW{}); got != 152 {
 		t.Fatalf("sizeof(OPENFILENAMEW) = %d, want 152", got)
 	}
+	if got := unsafe.Sizeof(rect{}); got != 16 {
+		t.Fatalf("sizeof(RECT) = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(monitorInfo{}); got != 40 {
+		t.Fatalf("sizeof(MONITORINFO) = %d, want 40", got)
+	}
+	if got := unsafe.Sizeof(msllHookStruct{}); got != 32 {
+		t.Fatalf("sizeof(MSLLHOOKSTRUCT) = %d, want 32", got)
+	}
+	if got := unsafe.Sizeof(paintStruct{}); got != 72 {
+		t.Fatalf("sizeof(PAINTSTRUCT) = %d, want 72", got)
+	}
 }
 
 func TestParseOpenFileNames(t *testing.T) {

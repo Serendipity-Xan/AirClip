@@ -10,31 +10,33 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"airclip/pc-windows/internal/config"
 )
 
 const (
-	wmApp       = 0x8000
-	wmTrayEvent = wmApp + 1
-	wmInvokeUI  = wmApp + 2
+	wmApp                 = 0x8000
+	wmTrayEvent           = wmApp + 1
+	wmInvokeUI            = wmApp + 2
+	wmShowDropZone        = wmApp + 3
+	wmHideDropZoneDelayed = wmApp + 4
+	wmQuickSendHotkey     = wmApp + 5
 
-	wmDestroy         = 0x0002
-	wmCommand         = 0x0111
-	wmTimer           = 0x0113
-	wmHotKey          = 0x0312
-	wmClipboardUpdate = 0x031D
-	wmNull            = 0x0000
-	wmLButtonUp       = 0x0202
-	wmRButtonUp       = 0x0205
-	wmContextM        = 0x007B
+	wmDestroy   = 0x0002
+	wmCommand   = 0x0111
+	wmTimer     = 0x0113
+	wmHotKey    = 0x0312
+	wmNull      = 0x0000
+	wmLButtonUp = 0x0202
+	wmRButtonUp = 0x0205
+	wmContextM  = 0x007B
 
 	modAlt      = 0x0001
 	modControl  = 0x0002
+	modShift    = 0x0004
 	modNoRepeat = 0x4000
-	vkS         = 0x53
 
-	hotkeyIDPushClipboard    = 1
-	timerIDClipboardDebounce = 1
-	clipboardDebounceMs      = 250
+	hotkeyIDPushClipboard = 1
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -59,20 +61,19 @@ const (
 
 	swShowNormal = 1
 
-	cmdStatus          = 1001
-	cmdPushClipboard   = 1002
-	cmdPickFiles       = 1003
-	cmdShowQR          = 1004
-	cmdOpenConfig      = 1005
-	cmdToggleAutoText  = 1006
-	cmdToggleAutoImage = 1007
-	cmdToggleBatch     = 1008
-	cmdToggleImage     = 1009
-	cmdToggleAuto      = 1010
-	cmdToggleSendTo    = 1011
-	cmdOpenCache       = 1012
-	cmdClearCache      = 1013
-	cmdQuit            = 1014
+	cmdStatus        = 1001
+	cmdPushClipboard = 1002
+	cmdPickFiles     = 1003
+	cmdShowDropZone  = 1004
+	cmdShowQR        = 1005
+	cmdOpenConfig    = 1006
+	cmdToggleBatch   = 1007
+	cmdToggleImage   = 1008
+	cmdToggleAuto    = 1009
+	cmdToggleSendTo  = 1010
+	cmdOpenCache     = 1011
+	cmdClearCache    = 1012
+	cmdQuit          = 1013
 
 	cmdTargetBase = 2000
 	cmdTargetMax  = 2199
@@ -100,13 +101,11 @@ var (
 	procSetForegroundWindow           = modUser32.NewProc("SetForegroundWindow")
 	procCreateIconFromResourceEx      = modUser32.NewProc("CreateIconFromResourceEx")
 	procDestroyIcon                   = modUser32.NewProc("DestroyIcon")
-	procRegisterWindowMessageW        = modUser32.NewProc("RegisterWindowMessageW")
-	procAddClipboardFormatListener    = modUser32.NewProc("AddClipboardFormatListener")
-	procRemoveClipboardFormatListener = modUser32.NewProc("RemoveClipboardFormatListener")
-	procSetTimer                      = modUser32.NewProc("SetTimer")
-	procKillTimer                     = modUser32.NewProc("KillTimer")
-	procRegisterHotKey                = modUser32.NewProc("RegisterHotKey")
-	procUnregisterHotKey              = modUser32.NewProc("UnregisterHotKey")
+	procRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
+	procSetTimer               = modUser32.NewProc("SetTimer")
+	procKillTimer              = modUser32.NewProc("KillTimer")
+	procRegisterHotKey         = modUser32.NewProc("RegisterHotKey")
+	procUnregisterHotKey       = modUser32.NewProc("UnregisterHotKey")
 	procShellNotifyIconW              = modShell32.NewProc("Shell_NotifyIconW")
 	procShellExecuteW                 = modShell32.NewProc("ShellExecuteW")
 	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
@@ -176,48 +175,47 @@ type MenuState struct {
 	Tooltip         string
 	ActiveTarget    string
 	Targets         []TargetOption
-	AutoSyncText    bool
-	AutoSyncImage   bool
 	HotkeyEnabled   bool
+	QuickSendHotkey string
 	BatchAtomic     bool
 	SingleImgBitmap bool
 	AutoStart       bool
 	SendToEnabled   bool
 }
 
-// Callbacks connects tray menu actions, clipboard listener, and global hotkey to application handlers.
+// Callbacks connects tray menu actions, floating drop-zone, and custom global hotkeys to application handlers.
 type Callbacks struct {
-	GetMenuState       func() MenuState
-	OnPushClipboard    func()
-	OnPickFiles        func()
-	OnSelectTarget     func(deviceID string)
-	OnClipboardChanged func()
-	OnToggleAutoText   func()
-	OnToggleAutoImage  func()
-	OnShowQR           func()
-	OnOpenConfig       func()
-	OnToggleBatch      func()
-	OnToggleImage      func()
-	OnToggleAuto       func()
-	OnToggleSendTo     func()
-	OnOpenCacheDir     func()
-	OnClearCache       func()
-	OnQuit             func()
+	GetMenuState    func() MenuState
+	OnPushClipboard func()
+	OnPickFiles     func()
+	OnDropFiles     func(targetDeviceID string, paths []string)
+	OnSelectTarget  func(deviceID string)
+	OnShowQR        func()
+	OnOpenConfig    func()
+	OnToggleBatch   func()
+	OnToggleImage   func()
+	OnToggleAuto    func()
+	OnToggleSendTo  func()
+	OnOpenCacheDir  func()
+	OnClearCache    func()
+	OnQuit          func()
 }
 
 // App manages the native Windows system tray icon, popup menu, balloon notifications,
-// WM_CLIPBOARDUPDATE listener, and global Ctrl+Alt+S hotkey.
+// floating drag drop-zone overlay, and customizable keyboard/mouse global hotkey.
 type App struct {
 	cb Callbacks
 
 	mu                sync.Mutex
 	hWnd              uintptr
+	hInst             uintptr
 	iconConnected     uintptr
 	iconDisconnected  uintptr
 	currentConnected  bool
 	currentTooltip    string
 	hotkeyRegistered  bool
-	clipListenerAdded bool
+	mouseHook         mouseHookState
+	dropZone          *dropZoneOverlay
 	menuTargetIDs     []string
 	taskbarCreatedMsg uint32
 	pendingActions    []func()
@@ -338,9 +336,15 @@ func (a *App) Run() error {
 
 	a.mu.Lock()
 	a.hWnd = hWnd
+	a.hInst = hInst
 	a.mu.Unlock()
 
+	if dz, dzErr := newDropZoneOverlay(a, hInst); dzErr == nil {
+		a.dropZone = dz
+	}
+
 	hotkeyEnabled := false
+	hotkeySpec := config.DefaultQuickSendHotkey
 	if a.cb.GetMenuState != nil {
 		st := a.cb.GetMenuState()
 		a.currentConnected = st.Connected
@@ -348,14 +352,12 @@ func (a *App) Run() error {
 			a.currentTooltip = st.Tooltip
 		}
 		hotkeyEnabled = st.HotkeyEnabled
+		if st.QuickSendHotkey != "" {
+			hotkeySpec = st.QuickSendHotkey
+		}
 	}
 
-	if r, _, _ := procAddClipboardFormatListener.Call(hWnd); r != 0 {
-		a.clipListenerAdded = true
-	}
-	if hotkeyEnabled {
-		a.applyHotkeyOnUIThread(true)
-	}
+	a.applyHotkeyOnUIThread(hotkeyEnabled, hotkeySpec)
 
 	a.addNotifyIcon()
 	a.readyOnce.Do(func() { close(a.ready) })
@@ -375,36 +377,82 @@ func (a *App) Run() error {
 	return nil
 }
 
-// SetHotkeyEnabled dynamically registers or unregisters the global Ctrl+Alt+S hotkey from any goroutine.
-func (a *App) SetHotkeyEnabled(enabled bool) {
+// SetHotkeyConfig dynamically updates the global keyboard/mouse quick-send hotkey from any goroutine.
+func (a *App) SetHotkeyConfig(enabled bool, specStr string) {
 	a.postUI(func() {
-		a.applyHotkeyOnUIThread(enabled)
+		a.applyHotkeyOnUIThread(enabled, specStr)
 	})
 }
 
-func (a *App) applyHotkeyOnUIThread(enabled bool) {
+// ShowDropZone opens the floating "发送至 AirClip" drop-zone window safely from any goroutine.
+func (a *App) ShowDropZone() {
+	a.postUI(func() {
+		if a.dropZone != nil {
+			a.dropZone.show(false)
+		}
+	})
+}
+
+func (a *App) applyHotkeyOnUIThread(enabled bool, specStr string) {
 	if a.hWnd == 0 {
 		return
 	}
-	if enabled {
-		if a.hotkeyRegistered {
-			return
+	// Always clear previous keyboard hotkey and mouse hook before re-applying.
+	if a.hotkeyRegistered {
+		procUnregisterHotKey.Call(a.hWnd, hotkeyIDPushClipboard)
+		a.hotkeyRegistered = false
+	}
+	if a.mouseHook.hookHandle != 0 {
+		procUnhookWindowsHookEx.Call(a.mouseHook.hookHandle)
+		a.mouseHook = mouseHookState{}
+	}
+	if a.dropZone != nil && a.dropZone.visible && a.dropZone.dragDriven {
+		a.dropZone.hide()
+	}
+
+	if !enabled {
+		return
+	}
+
+	spec, err := config.ParseHotkey(specStr)
+	if err != nil {
+		spec, _ = config.ParseHotkey(config.DefaultQuickSendHotkey)
+	}
+
+	if spec.IsMouse() {
+		a.mouseHook = mouseHookState{spec: spec}
+		hHook, _, _ := procSetWindowsHookExW.Call(
+			whMouseLL,
+			lowLevelMouseProcCallback,
+			a.hInst,
+			0,
+		)
+		if hHook != 0 {
+			a.mouseHook.hookHandle = hHook
 		}
-		// Gracefully ignore conflict if another application already owns Ctrl+Alt+S.
+		return
+	}
+
+	var mods uintptr = modNoRepeat
+	if spec.Ctrl {
+		mods |= modControl
+	}
+	if spec.Shift {
+		mods |= modShift
+	}
+	if spec.Alt {
+		mods |= modAlt
+	}
+	if spec.VKCode != 0 {
 		r, _, _ := procRegisterHotKey.Call(
 			a.hWnd,
 			hotkeyIDPushClipboard,
-			uintptr(modControl|modAlt|modNoRepeat),
-			uintptr(vkS),
+			mods,
+			uintptr(spec.VKCode),
 		)
 		if r != 0 {
 			a.hotkeyRegistered = true
 		}
-		return
-	}
-	if a.hotkeyRegistered {
-		procUnregisterHotKey.Call(a.hWnd, hotkeyIDPushClipboard)
-		a.hotkeyRegistered = false
 	}
 }
 
@@ -412,10 +460,13 @@ func (a *App) cleanupWindowHooksOnUIThread() {
 	if a.hWnd == 0 {
 		return
 	}
-	procKillTimer.Call(a.hWnd, timerIDClipboardDebounce)
-	if a.clipListenerAdded {
-		procRemoveClipboardFormatListener.Call(a.hWnd)
-		a.clipListenerAdded = false
+	if a.mouseHook.hookHandle != 0 {
+		procUnhookWindowsHookEx.Call(a.mouseHook.hookHandle)
+		a.mouseHook = mouseHookState{}
+	}
+	if a.dropZone != nil {
+		a.dropZone.destroy()
+		a.dropZone = nil
 	}
 	if a.hotkeyRegistered {
 		procUnregisterHotKey.Call(a.hWnd, hotkeyIDPushClipboard)
@@ -545,12 +596,19 @@ func (a *App) showContextMenu() {
 
 	targetLabel := st.ActiveTarget
 	if targetLabel != "" {
-		appendMenuItem(hMenu, mfString, cmdPushClipboard, fmt.Sprintf("发送当前剪贴板到 %s (Ctrl+Alt+S)", targetLabel))
+		appendMenuItem(hMenu, mfString, cmdPushClipboard, fmt.Sprintf("发送当前剪贴板到 %s", targetLabel))
 		appendMenuItem(hMenu, mfString, cmdPickFiles, fmt.Sprintf("选择文件发送到 %s...", targetLabel))
 	} else {
-		appendMenuItem(hMenu, mfString, cmdPushClipboard, "发送当前剪贴板 (Ctrl+Alt+S)")
+		appendMenuItem(hMenu, mfString, cmdPushClipboard, "发送当前剪贴板")
 		appendMenuItem(hMenu, mfString, cmdPickFiles, "选择文件发送...")
 	}
+	dropLabel := "打开拖拽投递浮窗"
+	if st.HotkeyEnabled && st.QuickSendHotkey != "" {
+		if sp, err := config.ParseHotkey(st.QuickSendHotkey); err == nil {
+			dropLabel = fmt.Sprintf("打开拖拽投递浮窗 (%s)", sp.DisplayLabel())
+		}
+	}
+	appendMenuItem(hMenu, mfString, cmdShowDropZone, dropLabel)
 
 	// Submenu: 默认发送目标
 	a.menuTargetIDs = nil
@@ -586,18 +644,6 @@ func (a *App) showContextMenu() {
 	}
 
 	appendMenuSeparator(hMenu)
-
-	autoTextFlags := uintptr(mfString)
-	if st.AutoSyncText {
-		autoTextFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, autoTextFlags, cmdToggleAutoText, "剪贴板自动同步：文本")
-
-	autoImgFlags := uintptr(mfString)
-	if st.AutoSyncImage {
-		autoImgFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, autoImgFlags, cmdToggleAutoImage, "剪贴板自动同步：单张截图")
 
 	batchFlags := uintptr(mfString)
 	if st.BatchAtomic {
@@ -664,14 +710,14 @@ func (a *App) handleCommand(id uint16) {
 		runAsync(a.cb.OnPushClipboard)
 	case cmdPickFiles:
 		runAsync(a.cb.OnPickFiles)
+	case cmdShowDropZone:
+		if a.dropZone != nil {
+			a.dropZone.show(false)
+		}
 	case cmdShowQR:
 		runAsync(a.cb.OnShowQR)
 	case cmdOpenConfig:
 		runAsync(a.cb.OnOpenConfig)
-	case cmdToggleAutoText:
-		runAsync(a.cb.OnToggleAutoText)
-	case cmdToggleAutoImage:
-		runAsync(a.cb.OnToggleAutoImage)
 	case cmdToggleBatch:
 		runAsync(a.cb.OnToggleBatch)
 	case cmdToggleImage:
@@ -721,18 +767,21 @@ func wndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			cmdID := uint16(wParam & 0xFFFF)
 			app.handleCommand(cmdID)
 			return 0
-		case wmClipboardUpdate:
-			// Reset 250ms debounce timer on the UI thread before notifying clipboard listener.
-			procSetTimer.Call(hWnd, timerIDClipboardDebounce, clipboardDebounceMs, 0)
-			return 0
-		case wmTimer:
-			if wParam == timerIDClipboardDebounce {
-				procKillTimer.Call(hWnd, timerIDClipboardDebounce)
-				if app.cb.OnClipboardChanged != nil {
-					go app.cb.OnClipboardChanged()
-				}
-				return 0
+		case wmShowDropZone:
+			if app.dropZone != nil {
+				app.dropZone.show(wParam != 0)
 			}
+			return 0
+		case wmHideDropZoneDelayed:
+			if app.dropZone != nil && app.dropZone.visible && app.dropZone.dragDriven {
+				app.dropZone.scheduleAutoHide(220)
+			}
+			return 0
+		case wmQuickSendHotkey:
+			if app.cb.OnPushClipboard != nil {
+				go app.cb.OnPushClipboard()
+			}
+			return 0
 		case wmHotKey:
 			if wParam == hotkeyIDPushClipboard && app.cb.OnPushClipboard != nil {
 				go app.cb.OnPushClipboard()

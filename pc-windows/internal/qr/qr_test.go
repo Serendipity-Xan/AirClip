@@ -94,16 +94,19 @@ func TestWebUISecretProtection(t *testing.T) {
 	}
 
 	form := url.Values{
-		"server_url":                {"https://clip.example.com/airclip"},
-		"token":                     {"secret-token-12345678901234567890123456"},
-		"device_name":               {"My-Desktop"},
-		"default_target_id":         {"and-11223344"},
-		"auto_sync_clipboard_image": {"on"},
-		"batch_mode":                {"atomic"},
-		"single_image_mode":         {"bitmap"},
-		"lan_port":                  {"18443"},
-		"cache_retention_days":      {"7"},
-		"cache_max_mb":              {"2048"},
+		"server_url":         {"https://clip.example.com/airclip"},
+		"token":              {"secret-token-12345678901234567890123456"},
+		"device_name":        {"My-Desktop"},
+		"default_target_id":  {"and-11223344"},
+		"hotkey_enabled":     {"on"},
+		"hk_ctrl":            {"on"},
+		"hk_alt":             {"on"},
+		"hk_trigger":         {"MouseRight"},
+		"batch_mode":         {"atomic"},
+		"single_image_mode":  {"bitmap"},
+		"lan_port":           {"18443"},
+		"cache_retention_days": {"7"},
+		"cache_max_mb":       {"2048"},
 	}
 	postResp, err := http.PostForm(cfgURL, form)
 	if err != nil {
@@ -114,7 +117,7 @@ func TestWebUISecretProtection(t *testing.T) {
 		t.Fatalf("expected 200 for POST config, got %d", postResp.StatusCode)
 	}
 	saved := store.Get()
-	if saved.DefaultTargetID != "and-11223344" || saved.AutoSyncClipboardText || !saved.AutoSyncClipboardImage || saved.HotkeyEnabled {
-		t.Fatalf("unexpected saved v1.1 fields: %+v", saved)
+	if saved.DefaultTargetID != "and-11223344" || !saved.HotkeyEnabled || saved.QuickSendHotkey != "Ctrl+Alt+MouseRight" {
+		t.Fatalf("unexpected saved v1.3 fields: %+v", saved)
 	}
 }

@@ -29,15 +29,15 @@
   | :---: | :--- | :--- | :--- |
   | **Tier 1** | **局域网 HTTPS 直连** | 同一 Wi-Fi / 局域网 | `300ms` 并发探测、自签 ECDSA TLS 证书指纹固定（防公共 Wi-Fi 窃听）、UDP `18444` 离线局域网发现，跑满 50–100 MB/s |
   | **Tier 2** | **公网 P2P UDP 直连** | 手机 4G/5G ↔ 电脑宽带 | 服务端仅做 <1 KB 信令协调，STUN + UDP 双边打洞直连，AES-256-GCM 硬件加密 + 256 包 SACK 滑动窗口可靠传输，彻底绕开慢速跨境中转 |
-  | **Tier 3** | **自建 VPS 自适应多路中转** | 双对称 NAT / 目标离线兜底 | 服务端 **4 MiB 环形内存缓冲（`RingPipe`）** 零落盘流式直通；支持 **1–12 线程可选（默认 6）** 与 `>2 MiB` 体积阶梯并发（小中文件直走复用单流，免额外 RTT）；目标离线时 ≤50 MB 暂存且剪贴板自动合并仅留最新 |
+  | **Tier 3** | **自建 VPS 自适应多路中转** | 双对称 NAT / 目标离线兜底 | 服务端 **4 MiB 环形内存缓冲（`RingPipe`）** 零落盘流式直通；支持 **1–12 线程可选（默认 6）** 与 `>2 MiB` 体积阶梯并发（小中文件直走复用单流，免额外 RTT）；目标离线时自动暂存（单文件上限可自定义，下限 50 MB 无上限） |
 
 - **智能剪贴板与按平台自适应落盘**
   - **Windows 接收端**：单张图片自动写入位图 `CF_DIB`（可直接 `Ctrl+V` 贴进微信/飞书/文档，同时本地保留原图）；批量多图 / 视频 / 任意文件流式落盘后合并写入文件列表 `CF_HDROP`（支持 **批次原子写入** 与 **逐个到达写入** 一键切换）；纯文本写入 `CF_UNICODETEXT`。内置 `OpenClipboard` 短重试与 7 天缓存保留，完美兼容 **DeskBox** 等第三方剪贴板管理器。
   - **Android 接收端**：图片/视频零拷贝流式写入系统相册（`MediaStore` `Pictures/AirClip`、`Movies/AirClip`），普通文件保存至 `Download/AirClip`，纯文本自动写入剪贴板并弹通知。
-- **可选双向增量剪贴板同步（防回声死循环 + 深度省电）**
-  - 两端内置持久化 **SHA-256 EchoGuard**（自动统一换行符），仅同步新增变化，服务端与客户端双层合并离线积压剪贴板（只保留最新一条，绝不全量回放历史，文件/分享全部保留）；
-  - **Windows 端**：监听系统剪贴板（可分别开关自动同步文本 ≤64 KB / 单张截图 ≤10 MB）、全局快捷键 **`Ctrl+Alt+S`** 一键发送当前剪贴板、资源管理器一键安装 **右键「发送到 → AirClip」**；
-  - **Android 端**：**剪贴板同步默认关闭（零后台耗电）**，与「实时接收」捆绑并在开启时弹出明确耗电警示；开启后启用最大程度省电优化（熄屏/切移动网络自动释放 Wi-Fi 组播锁、纯阻塞零轮询监听、断网静默挂起零重连、50 秒精简心跳），支持常驻后台 / 15 / 30 分钟自动休眠、电池优化白名单入口以及下拉控制中心 **快捷设置磁贴（「AirClip 剪贴板」）**。
+- **零后台手动剪贴板（文本 + 电脑截图）与桌面快捷方式**
+  - 彻底告别 Android 后台保活耗电与 ROM 墓碑断连，手机端真正做到 **0 后台常驻、0 闲置耗电**；打开手机 App 首页即自动开启前台局域网/公网接收（无需点任何额外按钮），退出即停；
+  - **双向手动按需同步**：手机端提供「**← 取电脑剪贴板**」（支持实时拉取电脑最新文本或截图 PNG，同 Wi-Fi 局域网直读，跨网经 VPS 纯内存直转不落盘，电脑截图自动存入相册）与「**发手机剪贴板 →**」，支持长按应用图标菜单与一键固定到手机桌面快捷方式；
+  - **Windows 端拖拽悬浮投递区 & 自定义键鼠热键**：默认 **`Ctrl + Shift + 鼠标左键`** 按住文件拖动自动弹出置顶浮窗「**发送至 AirClip**」，多设备时并排显示各设备卡片、拖到哪台发到哪台；支持在本地设置页自定义 `Ctrl/Shift/Alt` + 鼠标左/中/右键或键盘按键，并支持右键 **「发送到 → AirClip」** 与 15 秒自动等待手机打开首页开传。
 - **多端平等节点模型**：协议不写死角色，2 台设备时零弹窗静默直发，≥3 台设备时支持设为默认目标或每次分享弹出轻量设备选择器。
 - **极轻量 & 高颜值**：
   - **Go 服务端**：单二进制 ~6 MB，常驻内存仅 **~6 MB**；
@@ -58,7 +58,7 @@ flowchart LR
 
 #### 方式 A：纯局域网直连（无需自建服务器，2 步开箱即用）
 1. 前往 [Releases](https://github.com/Serendipity-Xan/AirClip/releases) 下载 `AirClip-windows-amd64.exe` 和 `AirClip-android-arm64-v8a.apk`。
-2. 电脑双击运行 `AirClip-windows-amd64.exe`（首次启动会自动生成 32 位局域网安全密钥），右键系统托盘 → **显示配对二维码**；手机打开 AirClip 点 **扫码直连电脑** 扫一下即可同一 Wi-Fi 满速互传！（支持 UDP `18444` 自动发现，换 IP 也能自动重连；手机开启「实时接收」即可双向互传）
+2. 电脑双击运行 `AirClip-windows-amd64.exe`（首次启动会自动生成 32 位局域网安全密钥），右键系统托盘 → **显示配对二维码**；手机打开 AirClip 点 **扫码配对电脑** 扫一下即可同一 Wi-Fi 满速互传！（支持 UDP `18444` 自动发现，换 IP 也能自动重连；电脑传文件时打开手机首页无需点其他按钮即自动开传）
 
 #### 方式 B：局域网 + 公网 P2P / 自建中转（跨网可用）
 1. 下载服务端 `airclip-server-linux-amd64`（或使用 [deploy/](deploy/) 中的 Docker Compose / Systemd / Nginx 模板，务必在 Nginx 中设置 `client_max_body_size 0; proxy_request_buffering off; proxy_buffering off;`，完整配置见 [deploy/nginx-airclip-location.conf](deploy/nginx-airclip-location.conf)）：
@@ -106,14 +106,13 @@ flutter build apk --release --split-per-abi
 - **3-Tier Automatic Smart Routing**
   - **Tier 1 — LAN Direct HTTPS (50–100 MB/s)**: `300ms` concurrent LAN probe with pinned self-signed ECDSA TLS SHA-256 fingerprints (safe on shared Wi-Fi) + authenticated UDP `18444` offline-LAN discovery.
   - **Tier 2 — Direct P2P UDP Hole Punching (WAN)**: Self-hosted server handles only <1 KB signaling; peers discover public mappings via STUN, perform simultaneous HMAC-authenticated UDP hole punching, and stream batches over an **AES-256-GCM encrypted, 256-packet SACK sliding-window** tunnel — bypassing slow/congested relay hops completely.
-  - **Tier 3 — Adaptive Multi-Stream Self-Hosted Relay**: Backed by an in-memory **4 MiB `RingPipe`** (zero VPS disk usage when online), configurable **1–12 parallel TCP threads (default 6)** with smart volume tiering (`≤ 2 MiB` stays on single keep-alive stream; `> 2 MiB` scales by size), and automatic ≤ 50 MiB offline store-and-forward with incremental clipboard coalescing.
+  - **Tier 3 — Adaptive Multi-Stream Self-Hosted Relay**: Backed by an in-memory **4 MiB `RingPipe`** (zero VPS disk usage when online), configurable **1–12 parallel TCP threads (default 6)** with smart volume tiering (`≤ 2 MiB` stays on single keep-alive stream; `> 2 MiB` scales by size), and customizable offline buffer size (minimum 50 MiB, no upper cap).
 - **Smart Platform-Adaptive Delivery**
   - **Windows**: Single images write as `CF_DIB` bitmaps (while preserving originals in local cache) for instant `Ctrl+V` into chats/docs; multi-photo batches, videos, and arbitrary files stream to disk and write as `CF_HDROP` (toggleable between **atomic batch write** and **per-file immediate write**). Includes `OpenClipboard` retry logic and rolling cache retention for seamless **DeskBox** clipboard history compatibility.
   - **Android**: Zero-copy streaming directly into `MediaStore` (`Pictures/AirClip`, `Movies/AirClip`) for instant Gallery visibility, `Download/AirClip` for documents, and `ClipboardManager` for text.
-- **Opt-In Incremental Bidirectional Clipboard Sync (Echo-Safe & Power-Optimized)**
-  - Persisted CRLF-normalized SHA-256 **EchoGuard** prevents feedback loops and only syncs genuine incremental changes; both server and client coalesce offline clipboard backlogs to the latest item only while preserving all files/shares.
-  - **Windows**: `WM_CLIPBOARDUPDATE` listener with independent text/screenshot toggles, global hotkey **`Ctrl+Alt+S`**, native multi-file picker, and 1-click Explorer **Send To → AirClip** integration.
-  - **Android**: Strictly **OFF by default (0% idle battery)** and bundled with **Live Receiver** behind an explicit battery-impact confirmation dialog; when enabled, applies deep power optimizations (zero-polling blocking UDP socket, automatic `MulticastLock` release on screen-off / cellular, offline reconnect suspension, 50s keepalive), configurable always-on / 15 / 30 min auto-sleep, battery-whitelist shortcut, and native **Quick Settings Tile (`AirClip 剪贴板`)**.
+- **Zero-Background Manual Clipboard (Text + PC Screenshots) & Windows Drag Drop-Zone**
+  - **Android**: Zero idle background daemon (`0%` idle battery drain). Opening the app homepage automatically enables foreground LAN/WAN receiving with zero extra toggles, and shuts down cleanly on exit. Dedicated **Pull PC Clipboard** (fetches live Windows text or PNG screenshots via LAN or zero-disk VPS handoff) and **Push Phone Clipboard** buttons, plus launcher App Shortcuts & 1-tap pinned Home Screen shortcuts.
+  - **Windows**: Customizable keyboard/mouse global hotkey (default **`Ctrl + Shift + Left Mouse Button`**) that pops up a floating topmost **"Send to AirClip"** multi-device drop-zone overlay while dragging files—drop onto any device card to send immediately. Automatically waits up to 15s for the Android app to open in pure-LAN mode or prompts when using VPS offline buffering.
 - **Ultra-Lightweight Footprint & FlClash-Inspired UI**
   - **Go Server**: ~6 MB static binary, ~6 MB RSS RAM.
   - **Windows Client**: Pure Go (`CGO_ENABLED=0`) single-file tray binary (~10 MB, no Electron/WebView).

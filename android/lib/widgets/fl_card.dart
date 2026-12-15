@@ -134,17 +134,23 @@ class SectionHeader extends StatelessWidget {
       padding: const EdgeInsets.only(left: 4, right: 2, bottom: 10),
       child: Row(
         children: [
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.2,
-              color: scheme.onSurfaceVariant,
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.2,
+                color: scheme.onSurfaceVariant,
+              ),
             ),
           ),
-          const Spacer(),
-          if (trailing != null) trailing!,
+          if (trailing != null) ...[
+            const SizedBox(width: 8),
+            trailing!,
+          ],
         ],
       ),
     );

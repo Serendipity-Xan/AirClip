@@ -8,46 +8,44 @@ class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
     required this.config,
-    required this.receiverRunning,
     required this.hasNotificationPermission,
-    required this.ignoringBatteryOptimizations,
+    required this.serverBufferConfig,
+    required this.savingServerBuffer,
     required this.onSaveServerSettings,
+    required this.onSaveVpsBufferMb,
     required this.onScanQr,
     required this.onPastePairingUri,
+    required this.onPinShortcut,
     required this.onChangeThemeMode,
     required this.onChangeSeedColor,
-    required this.onSetBundledLiveSync,
-    required this.onToggleAutoSyncClipboardOnResume,
-    required this.onChangeReceiverAutoSleepMinutes,
+    required this.onToggleAskWhenMultiple,
     required this.onToggleExcludeFromRecents,
     required this.onChangeLanTimeout,
     required this.onChangeRelayMaxThreads,
     required this.onRequestNotificationPermission,
-    required this.onOpenBatteryOptimizationSettings,
   });
 
   final AirClipConfig config;
-  final bool receiverRunning;
   final bool hasNotificationPermission;
-  final bool ignoringBatteryOptimizations;
+  final ServerBufferConfig? serverBufferConfig;
+  final bool savingServerBuffer;
   final Future<void> Function({
     required String serverUrl,
     required String token,
     required String deviceName,
     required String manualLanAddr,
   }) onSaveServerSettings;
+  final Future<void> Function(int maxOfflineMb) onSaveVpsBufferMb;
   final VoidCallback onScanQr;
   final VoidCallback onPastePairingUri;
+  final ValueChanged<String> onPinShortcut; // "pull" | "push"
   final ValueChanged<ThemeMode> onChangeThemeMode;
   final ValueChanged<Color> onChangeSeedColor;
-  final ValueChanged<bool> onSetBundledLiveSync;
-  final ValueChanged<bool> onToggleAutoSyncClipboardOnResume;
-  final ValueChanged<int> onChangeReceiverAutoSleepMinutes;
+  final ValueChanged<bool> onToggleAskWhenMultiple;
   final ValueChanged<bool> onToggleExcludeFromRecents;
   final ValueChanged<int> onChangeLanTimeout;
   final ValueChanged<int> onChangeRelayMaxThreads;
   final VoidCallback onRequestNotificationPermission;
-  final VoidCallback onOpenBatteryOptimizationSettings;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -58,6 +56,7 @@ class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _tokenCtrl;
   late final TextEditingController _nameCtrl;
   late final TextEditingController _lanCtrl;
+  late final TextEditingController _vpsBufferCtrl;
   bool _obscureToken = true;
   bool _saving = false;
   late double _lanTimeoutSlider;
@@ -70,8 +69,13 @@ class _SettingsPageState extends State<SettingsPage> {
     _tokenCtrl = TextEditingController(text: widget.config.token);
     _nameCtrl = TextEditingController(text: widget.config.deviceName);
     _lanCtrl = TextEditingController(text: widget.config.manualLanAddr);
-    _lanTimeoutSlider = widget.config.lanProbeTimeoutMs.toDouble().clamp(150, 1000);
-    _relayThreadsSlider = widget.config.relayMaxThreads.toDouble().clamp(1, 12);
+    _vpsBufferCtrl = TextEditingController(
+      text: (widget.serverBufferConfig?.maxOfflineMb ?? 50).toString(),
+    );
+    _lanTimeoutSlider =
+        widget.config.lanProbeTimeoutMs.toDouble().clamp(150, 1000);
+    _relayThreadsSlider =
+        widget.config.relayMaxThreads.toDouble().clamp(1, 12);
   }
 
   @override
@@ -101,6 +105,12 @@ class _SettingsPageState extends State<SettingsPage> {
       _relayThreadsSlider =
           widget.config.relayMaxThreads.toDouble().clamp(1, 12);
     }
+    if (oldWidget.serverBufferConfig?.maxOfflineMb !=
+            widget.serverBufferConfig?.maxOfflineMb &&
+        widget.serverBufferConfig != null &&
+        widget.serverBufferConfig!.ok) {
+      _vpsBufferCtrl.text = widget.serverBufferConfig!.maxOfflineMb.toString();
+    }
   }
 
   @override
@@ -109,6 +119,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _tokenCtrl.dispose();
     _nameCtrl.dispose();
     _lanCtrl.dispose();
+    _vpsBufferCtrl.dispose();
     super.dispose();
   }
 
@@ -126,10 +137,21 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _handleSaveVpsBuffer() async {
+    final parsed = int.tryParse(_vpsBufferCtrl.text.trim());
+    if (parsed == null || parsed < 50) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('VPS 缓冲上限最低为 50 MB（无上限）')),
+      );
+      return;
+    }
+    await widget.onSaveVpsBufferMb(parsed);
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final hasServer = widget.config.serverUrl.trim().isNotEmpty;
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -137,8 +159,8 @@ class _SettingsPageState extends State<SettingsPage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
         children: [
-          // 1. Server & Pairing
-          const SectionHeader(title: '服务器与配对'),
+          // 1. Connection & Pairing
+          const SectionHeader(title: '连接与配对'),
           FlCard(
             padding: const EdgeInsets.all(16),
             child: Column(
@@ -149,7 +171,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     Expanded(
                       child: FilledButton.icon(
                         onPressed: widget.onScanQr,
-                        icon: const Icon(Icons.qr_code_scanner_rounded, size: 19),
+                        icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
                         label: const Text('扫码配对'),
                       ),
                     ),
@@ -157,18 +179,18 @@ class _SettingsPageState extends State<SettingsPage> {
                     Expanded(
                       child: OutlinedButton.icon(
                         onPressed: widget.onPastePairingUri,
-                        icon: const Icon(Icons.link_rounded, size: 19),
-                        label: const Text('粘贴配对链接'),
+                        icon: const Icon(Icons.link_rounded, size: 18),
+                        label: const Text('粘贴链接'),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 TextField(
                   controller: _serverCtrl,
                   keyboardType: TextInputType.url,
                   decoration: const InputDecoration(
-                    labelText: '服务器地址（可选，留空为纯局域网直连）',
+                    labelText: '服务器地址（留空即纯局域网直连）',
                     hintText: 'https://clip.example.com/airclip',
                     prefixIcon: Icon(Icons.cloud_outlined),
                   ),
@@ -178,8 +200,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _tokenCtrl,
                   obscureText: _obscureToken,
                   decoration: InputDecoration(
-                    labelText: '共享密钥 (Token · 扫码自动填入)',
-                    hintText: '32 位以上共享密钥',
+                    labelText: '共享密钥 (Token)',
+                    hintText: '扫码自动填入',
                     prefixIcon: const Icon(Icons.key_rounded),
                     suffixIcon: IconButton(
                       tooltip: _obscureToken ? '显示密钥' : '隐藏密钥',
@@ -197,8 +219,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 TextField(
                   controller: _nameCtrl,
                   decoration: InputDecoration(
-                    labelText: '本机设备名称',
-                    hintText: '例如 Xiaomi 14',
+                    labelText: '本机名称',
                     prefixIcon: const Icon(Icons.smartphone_rounded),
                     helperText: widget.config.deviceId.isNotEmpty
                         ? '设备 ID: ${widget.config.deviceId}'
@@ -214,7 +235,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     prefixIcon: Icon(Icons.lan_outlined),
                   ),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.tonalIcon(
@@ -225,32 +246,227 @@ class _SettingsPageState extends State<SettingsPage> {
                             height: 16,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.save_rounded, size: 19),
-                    label: Text(_saving ? '保存并探测中...' : '保存配置并测试连接'),
+                        : const Icon(Icons.save_rounded, size: 18),
+                    label: Text(_saving ? '保存并探测中...' : '保存并测试连接'),
                   ),
                 ),
               ],
             ),
           ),
 
-          const SizedBox(height: 22),
+          const SizedBox(height: 20),
 
-          // 2. Appearance (FlClash Style)
-          const SectionHeader(title: '外观风格'),
+          // 2. Desktop Shortcuts (Zero background)
+          const SectionHeader(title: '剪贴板桌面快捷方式（零后台耗电）'),
           FlCard(
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '主题模式',
+                  '添加到手机桌面后，点击即可直接同步最新剪贴板（支持文本与电脑截图），无需打开 App 或常驻后台；也可长按桌面 AirClip 图标直接触发。',
                   style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: scheme.onSurface,
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        onPressed: () => widget.onPinShortcut('pull'),
+                        icon: const Icon(Icons.download_rounded, size: 18),
+                        label: const Text('取电脑剪贴板'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        onPressed: () => widget.onPinShortcut('push'),
+                        icon: const Icon(Icons.upload_rounded, size: 18),
+                        label: const Text('发手机剪贴板'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          // 3. Transfer & VPS Buffer
+          const SectionHeader(title: '传输与缓冲'),
+          FlCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (hasServer) ...[
+                  Text(
+                    'VPS 离线缓冲单文件上限（下限 50 MB，无上限）',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '手机离线时，不超过此大小的文件会先暂存在 VPS，打开 App 首页即自动拉取。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _vpsBufferCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: '缓冲大小 (MB)',
+                            hintText: '最低 50',
+                            suffixText: 'MB',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      FilledButton.tonal(
+                        onPressed: widget.savingServerBuffer
+                            ? null
+                            : _handleSaveVpsBuffer,
+                        child: widget.savingServerBuffer
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Text('应用到 VPS'),
+                      ),
+                    ],
+                  ),
+                  Divider(
+                    height: 26,
+                    color: scheme.outlineVariant.withValues(alpha: 0.45),
+                  ),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '≥3 台设备时分享前询问目标',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '关闭后系统分享直接发往默认设备',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      value: widget.config.askWhenMultiple,
+                      onChanged: widget.onToggleAskWhenMultiple,
+                    ),
+                  ],
+                ),
+                Divider(
+                  height: 24,
+                  color: scheme.outlineVariant.withValues(alpha: 0.45),
+                ),
+                Row(
+                  children: [
+                    Text(
+                      '局域网探测超时',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    const Spacer(),
+                    StatusPill(
+                      label: '${_lanTimeoutSlider.round()} ms',
+                      color: scheme.primary,
+                      showDot: false,
+                      compact: true,
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: _lanTimeoutSlider,
+                  min: 150,
+                  max: 1000,
+                  divisions: 17,
+                  label: '${_lanTimeoutSlider.round()} ms',
+                  onChanged: (v) => setState(() => _lanTimeoutSlider = v),
+                  onChangeEnd: (v) => widget.onChangeLanTimeout(v.round()),
+                ),
+                Divider(
+                  height: 20,
+                  color: scheme.outlineVariant.withValues(alpha: 0.45),
+                ),
+                Row(
+                  children: [
+                    Text(
+                      '公网大文件并发线程',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    const Spacer(),
+                    StatusPill(
+                      label: '${_relayThreadsSlider.round()} 线程',
+                      color: _relayThreadsSlider.round() > 8
+                          ? AirClipTheme.offlineAmber
+                          : scheme.primary,
+                      showDot: false,
+                      compact: true,
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: _relayThreadsSlider,
+                  min: 1,
+                  max: 12,
+                  divisions: 11,
+                  label: '${_relayThreadsSlider.round()} 线程',
+                  onChanged: (v) => setState(() => _relayThreadsSlider = v),
+                  onChangeEnd: (v) =>
+                      widget.onChangeRelayMaxThreads(v.round()),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          // 4. Appearance & System
+          const SectionHeader(title: '外观与系统'),
+          FlCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 SizedBox(
                   width: double.infinity,
                   child: SegmentedButton<ThemeMode>(
@@ -278,390 +494,64 @@ class _SettingsPageState extends State<SettingsPage> {
                     },
                   ),
                 ),
-                const SizedBox(height: 18),
-                Text(
-                  '主题强调色',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: scheme.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 16),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: AirClipTheme.accentPresets.map((preset) {
                     final selected =
                         preset.color.toARGB32() == widget.config.seedColorValue;
-                    return Tooltip(
-                      message: preset.name,
-                      child: GestureDetector(
-                        onTap: () => widget.onChangeSeedColor(preset.color),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            AnimatedContainer(
-                              duration: const Duration(milliseconds: 220),
-                              width: 42,
-                              height: 42,
-                              padding: const EdgeInsets.all(3),
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: selected
-                                      ? preset.color
-                                      : Colors.transparent,
-                                  width: 2.2,
-                                ),
-                              ),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  color: preset.color,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: AnimatedScale(
-                                  scale: selected ? 1 : 0,
-                                  duration: const Duration(milliseconds: 180),
-                                  child: const Icon(
-                                    Icons.check_rounded,
-                                    color: Colors.white,
-                                    size: 18,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 5),
-                            Text(
-                              preset.name,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: selected
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: selected
-                                    ? scheme.primary
-                                    : scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+                    return GestureDetector(
+                      onTap: () => widget.onChangeSeedColor(preset.color),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 200),
+                        width: 40,
+                        height: 40,
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: selected ? preset.color : Colors.transparent,
+                            width: 2.2,
+                          ),
+                        ),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: preset.color,
+                            shape: BoxShape.circle,
+                          ),
+                          child: selected
+                              ? const Icon(
+                                  Icons.check_rounded,
+                                  color: Colors.white,
+                                  size: 18,
+                                )
+                              : null,
                         ),
                       ),
                     );
                   }).toList(),
                 ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 22),
-
-          // 3. Opt-in Live Receiver & Incremental Clipboard Sync
-          const SectionHeader(title: '实时接收与剪贴板同步（可选）'),
-          FlCard(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: ((widget.config.clipboardSyncEnabled ||
-                                    widget.receiverRunning)
-                                ? AirClipTheme.lanGreen
-                                : AirClipTheme.clipboardPurple)
-                            .withValues(alpha: isDark ? 0.22 : 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Icon(
-                        (widget.config.clipboardSyncEnabled ||
-                                widget.receiverRunning)
-                            ? Icons.sensors_rounded
-                            : Icons.sync_disabled_rounded,
-                        size: 20,
-                        color: (widget.config.clipboardSyncEnabled ||
-                                widget.receiverRunning)
-                            ? AirClipTheme.lanGreen
-                            : AirClipTheme.clipboardPurple,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '开启实时接收与剪贴板同步',
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '默认关闭以保持零耗电；开启后常驻后台实时接收并增量同步剪贴板（会明显增加耗电）',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Switch(
-                      value: widget.config.clipboardSyncEnabled ||
-                          widget.receiverRunning,
-                      onChanged: widget.onSetBundledLiveSync,
-                    ),
-                  ],
-                ),
-                if (widget.config.clipboardSyncEnabled ||
-                    widget.receiverRunning) ...[
-                  Divider(
-                    height: 26,
-                    color: scheme.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                  Row(
-                    children: [
-                      Container(
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: AirClipTheme.clipboardPurple
-                              .withValues(alpha: isDark ? 0.22 : 0.12),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Icon(
-                          Icons.sync_rounded,
-                          size: 20,
-                          color: AirClipTheme.clipboardPurple,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '回到前台时自动增量同步剪贴板',
-                              style: TextStyle(
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w600,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '仅当内容发生新增变化时才推送，不重复同步历史剪贴板',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Switch(
-                        value: widget.config.autoSyncClipboardOnResume,
-                        onChanged: widget.onToggleAutoSyncClipboardOnResume,
-                      ),
-                    ],
-                  ),
-                  Divider(
-                    height: 26,
-                    color: scheme.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                  Text(
-                    '实时接收自动休眠',
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600,
-                      color: scheme.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '默认常驻后台不自动断开；也可按需设置无传输自动休眠以进一步省电',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: SegmentedButton<int>(
-                      showSelectedIcon: false,
-                      segments: const [
-                        ButtonSegment<int>(
-                          value: 0,
-                          label: Text('常驻后台'),
-                        ),
-                        ButtonSegment<int>(
-                          value: 15,
-                          label: Text('15 分钟'),
-                        ),
-                        ButtonSegment<int>(
-                          value: 30,
-                          label: Text('30 分钟'),
-                        ),
-                      ],
-                      selected: {widget.config.receiverAutoSleepMinutes},
-                      onSelectionChanged: (set) {
-                        if (set.isNotEmpty) {
-                          widget.onChangeReceiverAutoSleepMinutes(set.first);
-                        }
-                      },
-                    ),
-                  ),
-                  Divider(
-                    height: 26,
-                    color: scheme.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                  Row(
-                    children: [
-                      Icon(
-                        widget.ignoringBatteryOptimizations
-                            ? Icons.verified_user_rounded
-                            : Icons.battery_saver_rounded,
-                        color: widget.ignoringBatteryOptimizations
-                            ? AirClipTheme.lanGreen
-                            : AirClipTheme.offlineAmber,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              widget.ignoringBatteryOptimizations
-                                  ? '后台防杀：已忽略电池优化'
-                                  : '后台防杀：建议设为「无限制」',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              widget.ignoringBatteryOptimizations
-                                  ? '系统不会轻易在后台终止实时接收服务'
-                                  : '若熄屏后后台收不到同步，请在电池优化中将 AirClip 设为无限制',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: widget.onOpenBatteryOptimizationSettings,
-                        child: Text(
-                          widget.ignoringBatteryOptimizations ? '查看' : '去设置',
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
                 Divider(
                   height: 26,
                   color: scheme.outlineVariant.withValues(alpha: 0.45),
                 ),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest
-                        .withValues(alpha: isDark ? 0.4 : 0.55),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        Icons.dashboard_customize_rounded,
-                        size: 19,
-                        color: scheme.primary,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '快捷磁贴：在任意应用一键增量同步',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              '开启同步后，可将系统控制中心的「AirClip 剪贴板」磁贴拖入面板，在任意应用下拉一键推送新剪贴板（受 Android 10+ 限制，后台无法静默读取本机剪贴板）。',
-                              style: TextStyle(
-                                fontSize: 12,
-                                height: 1.4,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 22),
-
-          // 4. System & Power
-          const SectionHeader(title: '系统与低功耗'),
-          FlCard(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // excludeFromRecents toggle
                 Row(
                   children: [
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: scheme.primaryContainer.withValues(alpha: 0.75),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Icon(
-                        Icons.visibility_off_rounded,
-                        size: 20,
-                        color: scheme.onPrimaryContainer,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '隐藏后台任务',
+                            '从最近任务列表隐藏',
                             style: TextStyle(
-                              fontSize: 14.5,
+                              fontSize: 14,
                               fontWeight: FontWeight.w600,
                               color: scheme.onSurface,
                             ),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '开启后从系统最近任务列表隐藏（excludeFromRecents）',
+                            '开启后系统多任务界面不显示 AirClip 卡片',
                             style: TextStyle(
                               fontSize: 12,
                               color: scheme.onSurfaceVariant,
@@ -676,101 +566,6 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                   ],
                 ),
-
-                Divider(
-                  height: 26,
-                  color: scheme.outlineVariant.withValues(alpha: 0.45),
-                ),
-
-                // LAN probe timeout slider
-                Row(
-                  children: [
-                    Text(
-                      '局域网探测超时',
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    const Spacer(),
-                    StatusPill(
-                      label: '${_lanTimeoutSlider.round()} ms',
-                      color: scheme.primary,
-                      showDot: false,
-                      compact: true,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '局域网并发 Ping 超时后自动无缝切换公网流式中转（推荐 300ms）',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-                Slider(
-                  value: _lanTimeoutSlider,
-                  min: 150,
-                  max: 1000,
-                  divisions: 17,
-                  label: '${_lanTimeoutSlider.round()} ms',
-                  onChanged: (v) => setState(() => _lanTimeoutSlider = v),
-                  onChangeEnd: (v) => widget.onChangeLanTimeout(v.round()),
-                ),
-
-                Divider(
-                  height: 24,
-                  color: scheme.outlineVariant.withValues(alpha: 0.45),
-                ),
-
-                // Public relay large-file multipart threads slider (1..12, default 6)
-                Row(
-                  children: [
-                    Text(
-                      '公网大文件并发线程数',
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    const Spacer(),
-                    StatusPill(
-                      label: _relayThreadsSlider.round() == 6
-                          ? '6 线程（默认推荐）'
-                          : _relayThreadsSlider.round() == 1
-                              ? '1 线程（纯单流）'
-                              : '${_relayThreadsSlider.round()} 线程',
-                      color: _relayThreadsSlider.round() > 8
-                          ? AirClipTheme.offlineAmber
-                          : scheme.primary,
-                      showDot: false,
-                      compact: true,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '默认 6 线程，最高 12 线程。并非越高越好：过高会增加握手开销、拥塞丢包与手机发热耗电，反而可能降速。底层已智能优化：≤2 MB 小中文件直接走单流，>2 MB 才按体积阶梯并发（2–5 MB 最多 4 线程，5–15 MB 最多 6 线程，>15 MB 按设定上限并发）。',
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.42,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-                Slider(
-                  value: _relayThreadsSlider,
-                  min: 1,
-                  max: 12,
-                  divisions: 11,
-                  label: '${_relayThreadsSlider.round()} 线程',
-                  onChanged: (v) => setState(() => _relayThreadsSlider = v),
-                  onChangeEnd: (v) =>
-                      widget.onChangeRelayMaxThreads(v.round()),
-                ),
-
                 if (!widget.hasNotificationPermission) ...[
                   Divider(
                     height: 20,
@@ -786,7 +581,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       const SizedBox(width: 10),
                       const Expanded(
                         child: Text(
-                          '建议授予通知权限以显示传输进度与速度',
+                          '建议授予通知权限以显示传输进度与接收提醒',
                           style: TextStyle(fontSize: 12.5),
                         ),
                       ),
@@ -797,72 +592,6 @@ class _SettingsPageState extends State<SettingsPage> {
                     ],
                   ),
                 ],
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 12),
-
-          // Low-power architectural badge
-          FlCard(
-            padding: const EdgeInsets.all(16),
-            color: ((widget.config.clipboardSyncEnabled ||
-                        widget.receiverRunning)
-                    ? AirClipTheme.p2pTeal
-                    : AirClipTheme.lanGreen)
-                .withValues(alpha: isDark ? 0.13 : 0.08),
-            borderColor: ((widget.config.clipboardSyncEnabled ||
-                        widget.receiverRunning)
-                    ? AirClipTheme.p2pTeal
-                    : AirClipTheme.lanGreen)
-                .withValues(alpha: isDark ? 0.35 : 0.25),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(
-                  (widget.config.clipboardSyncEnabled || widget.receiverRunning)
-                      ? Icons.bolt_rounded
-                      : Icons.eco_rounded,
-                  color: (widget.config.clipboardSyncEnabled ||
-                          widget.receiverRunning)
-                      ? AirClipTheme.p2pTeal
-                      : AirClipTheme.lanGreen,
-                  size: 22,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        (widget.config.clipboardSyncEnabled ||
-                                widget.receiverRunning)
-                            ? '后台深度省电优化已启用'
-                            : '零后台功耗模式',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                          color: (widget.config.clipboardSyncEnabled ||
-                                  widget.receiverRunning)
-                              ? AirClipTheme.p2pTeal
-                              : AirClipTheme.lanGreen,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        (widget.config.clipboardSyncEnabled ||
-                                widget.receiverRunning)
-                            ? '已启用熄屏释放组播锁、纯阻塞零轮询、断网静默挂起、50 秒精简心跳与剪贴板增量去重；关闭开关即刻恢复零后台耗电'
-                            : '未开启实时接收与剪贴板同步，零后台常驻心跳 · 仅在发送文件时按需启动极轻原生服务，传完即刻退出',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          height: 1.45,
-                          color: scheme.onSurface.withValues(alpha: 0.82),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
               ],
             ),
           ),

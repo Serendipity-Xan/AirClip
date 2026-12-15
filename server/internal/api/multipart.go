@@ -381,7 +381,7 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Non-final chunks are full chunkSize bytes; reject impossible chunk counts early.
-	if chunkCount > 1 && int64(chunkCount-1)*chunkSize > s.cfg.MaxOfflineFileBytes {
+	if chunkCount > 1 && int64(chunkCount-1)*chunkSize > s.offline.MaxFileBytes() {
 		s.writeOfflineStoreError(w, store.ErrOfflineTooLarge)
 		return
 	}
@@ -597,7 +597,8 @@ func (s *Server) handleMultipartChunkOffline(w http.ResponseWriter, r *http.Requ
 	if !alreadyReceived {
 		newTotal += int64(len(data))
 	}
-	if endPos > s.cfg.MaxOfflineFileBytes || newTotal > s.cfg.MaxOfflineFileBytes {
+	maxOfflineBytes := s.offline.MaxFileBytes()
+	if endPos > maxOfflineBytes || newTotal > maxOfflineBytes {
 		ms.mu.Unlock()
 		s.removeMultipart(ms.meta.TransferID, ms)
 		ms.abort(store.ErrOfflineTooLarge)
@@ -788,7 +789,7 @@ func (s *Server) writeOfflineStoreError(w http.ResponseWriter, err error) {
 			w,
 			http.StatusConflict,
 			protocol.ErrCodeTargetOfflineTooLarge,
-			"目标设备离线，超过 50MB 的文件不暂存服务器",
+			fmt.Sprintf("目标设备离线，超过 %s 的文件不暂存服务器", s.offlineLimitLabel()),
 		)
 	case errors.Is(err, store.ErrOfflineQuotaFull):
 		writeError(

@@ -37,6 +37,9 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="airclip" android:host="pair" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- Pure native Kotlin Share receiver: zero Flutter engine wakeup on share -->
@@ -85,38 +88,29 @@
             </intent-filter>
         </activity>
 
-        <!-- Invisible 1-frame native Activity for Quick Settings Tile clipboard sync (Android 10+ focus requirement) -->
+        <!-- Invisible 1-frame native Activity for Home Screen & App Shortcuts clipboard pull/push (zero background) -->
         <activity
             android:name=".ClipboardQuickSyncActivity"
-            android:exported="false"
+            android:exported="true"
             android:theme="@style/Theme.AirClip.Translucent"
             android:excludeFromRecents="true"
             android:taskAffinity=""
-            android:noHistory="true" />
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="com.airclip.ACTION_SHORTCUT_PULL_CLIPBOARD" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.airclip.ACTION_SHORTCUT_PUSH_CLIPBOARD" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
 
         <!-- On-demand low-power native streaming upload service; stops itself immediately after queue drains -->
         <service
             android:name=".UploadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-
-        <!-- On-demand Live Receiver Foreground Service (OFF by default -> 0% idle battery) -->
-        <service
-            android:name=".ReceiverForegroundService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
-        <!-- Zero-power Quick Settings Tile for 1-tap clipboard sync from any app -->
-        <service
-            android:name=".ClipboardSyncTileService"
-            android:label="AirClip 剪贴板"
-            android:icon="@drawable/ic_qs_clipboard_sync"
-            android:exported="true"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
-            <intent-filter>
-                <action android:name="android.service.quicksettings.action.QS_TILE" />
-            </intent-filter>
-        </service>
 
         <!-- Notification quick "复制" action receiver for incoming clipboard text -->
         <receiver

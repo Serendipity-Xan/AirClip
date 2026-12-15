@@ -240,3 +240,18 @@ airclip://pair?url=<url_encoded_server_url>&token=<token>&target_id=<device_id>&
 4. **DeskBox 防抢锁与缓存保留**：
    - `OpenClipboard` 失败时重试最多 10 次（间隔 30ms）。
    - 缓存目录保留最近 7 天且总容量不超过 2 GiB（启动时及每次写入后异步清理过期批次），防止从 DeskBox 历史回填旧文件时路径失效。
+
+---
+
+## 8. v1.3 新增接口：动态 VPS 缓冲配置与按需剪贴板拉取
+
+### 8.1 动态 VPS 离线缓冲配置
+- `GET /api/v1/server/config`（需 Bearer 鉴权）：返回当前服务端单文件/总池离线缓冲限制（`max_offline_mb`、`min_offline_mb`、`max_offline_file_bytes`、`max_offline_total_bytes`）。
+- `PUT /api/v1/server/config`（需 Bearer 鉴权）：请求体 `{"max_offline_mb": 200}`，下限强制 `>= 50` MB，无上限；服务端立即热更新并持久化到 `data/server_config.json`，总缓存池同步自适应扩容。
+
+### 8.2 按需实时剪贴板拉取（零后台、零落盘）
+- **局域网直连**：`GET https://<peer-lan>/api/v1/lan/clipboard`（需 Bearer 鉴权 + 证书指纹校验），对端实时读取当前剪贴板（UTF-8 文本或 PNG 截图），通过响应头 `X-AirClip-Kind` / `X-AirClip-Mime` / `X-AirClip-Filename` / `X-AirClip-Message` + 原始响应体直接返回。
+- **跨公网内存直转**：
+  1. 发起方调用 `POST /api/v1/clipboard/pull`（JSON `{"from_device_id":"...","to_device_id":"..."}`）。
+  2. 服务端向在线目标设备下发 WS 帧 `{"type":"clipboard_pull_request","request_id":"cp_...","from_device_id":"..."}`。
+  3. 目标设备读取当前剪贴板后回调 `POST /api/v1/clipboard/pull/{request_id}`（相同 `X-AirClip-*` 响应头 + 原始体，≤25 MiB），服务端纯内存转交给等待中的发起方响应。

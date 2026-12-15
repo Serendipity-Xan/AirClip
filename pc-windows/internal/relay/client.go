@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,7 @@ type Options struct {
 	GetLANAddrs        func() []string
 	CertFP             string
 	Ingestor           TransferIngestor
+	GetClipboard       func() protocol.ClipboardSnapshot
 	OnStatusChange     func(Status)
 	Logf               func(format string, args ...any)
 	P2PSTUNServers     []string      // nil uses p2p.DefaultSTUNServers; empty non-nil skips STUN (tests)
@@ -420,6 +422,12 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 					}
 				}()
 			}
+
+		case "clipboard_pull_request":
+			if msg.RequestID != "" {
+				reqID := msg.RequestID
+				go c.handleClipboardPullRequest(clientCtx, cfg, reqID)
+			}
 		}
 	}
 }
@@ -539,5 +547,46 @@ func (c *Client) ackOfflineTransfer(cfg config.Config, transferID string) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		c.logf("ack transfer %s unexpected status %d", transferID, resp.StatusCode)
+	}
+}
+
+func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Config, requestID string) {
+	snap := protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
+	if c.opts.GetClipboard != nil {
+		snap = c.opts.GetClipboard()
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	postURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/clipboard/pull/" + url.PathEscape(requestID)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, postURL, bytes.NewReader(snap.Body))
+	if err != nil {
+		c.logf("build clipboard pull response %s: %v", requestID, err)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	req.Header.Set(protocol.HeaderKind, snap.Kind)
+	if snap.MimeType != "" {
+		req.Header.Set(protocol.HeaderMime, snap.MimeType)
+		req.Header.Set("Content-Type", snap.MimeType)
+	}
+	if snap.Filename != "" {
+		req.Header.Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(snap.Filename))
+	}
+	if snap.Message != "" {
+		req.Header.Set(protocol.HeaderMessage, protocol.EncodeHeaderValue(snap.Message))
+	}
+	req.ContentLength = int64(len(snap.Body))
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		c.logf("post clipboard pull response %s failed: %v", requestID, err)
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		c.logf("post clipboard pull response %s status %d", requestID, resp.StatusCode)
 	}
 }

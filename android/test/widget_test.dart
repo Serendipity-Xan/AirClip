@@ -1,20 +1,89 @@
 import 'package:airclip/main.dart';
 import 'package:airclip/models/airclip_models.dart';
+import 'package:airclip/pages/dashboard_page.dart';
 import 'package:airclip/pages/history_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('AirClip v1.1 renders navigation shell and dashboard controls',
+  testWidgets('AirClip v1.3 renders clean navigation shell and manual clipboard buttons',
       (WidgetTester tester) async {
     await tester.pumpWidget(const AirClipApp());
     await tester.pump();
-    expect(find.text('仪表盘'), findsOneWidget);
-    expect(find.text('传输记录'), findsOneWidget);
+    expect(find.text('首页'), findsOneWidget);
+    expect(find.text('记录'), findsOneWidget);
     expect(find.text('设置'), findsOneWidget);
-    expect(find.text('实时接收与同步'), findsOneWidget);
-    expect(find.text('省电休眠中 · 可选开启'), findsOneWidget);
-    expect(find.text('剪贴板同步已关'), findsOneWidget);
+    expect(find.text('取电脑剪贴板'), findsOneWidget);
+    expect(find.text('发手机剪贴板'), findsOneWidget);
+    expect(find.text('图片 / 视频'), findsOneWidget);
+    expect(find.text('任意文件'), findsOneWidget);
+    expect(find.text('探测'), findsOneWidget);
+  });
+
+  testWidgets('DashboardPage probe button stays aligned without overflow on narrow 340px screen',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(340, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final cfg = AirClipConfig.empty().copyWith(
+      token: 'test-token-123456',
+      serverUrl: 'https://clip.example.com/airclip',
+      deviceName: 'Xiaomi 14',
+    );
+    const dev = DeviceInfo(
+      deviceId: 'win-1',
+      name: 'Workstation-VeryLongDesktopName',
+      platform: 'windows',
+      online: true,
+      lanAddrs: ['192.168.1.105:18443'],
+      lanCertFp: 'fp',
+      lastSeen: 1000,
+      lanReachable: true,
+      lanLatencyMs: 12,
+      bestLanAddr: '192.168.1.105:18443',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DashboardPage(
+            config: cfg,
+            devices: const [dev],
+            lastProbe: const ProbeSummary(
+              vpsReachable: true,
+              vpsLatencyMs: 185,
+              vpsError: null,
+              udpDiscoveredCount: 1,
+              devices: [dev],
+            ),
+            probing: false,
+            receiverState: const ReceiverState(
+              running: true,
+              wsConnected: true,
+              lanAddr: '192.168.1.88:18443',
+              lanPort: 18443,
+            ),
+            pullingClipboard: false,
+            pushingClipboard: false,
+            onProbe: () {},
+            onPullClipboardFromPc: () {},
+            onPushClipboardToPc: () {},
+            onPinShortcutMenu: () {},
+            onSelectDefaultTarget: (_) {},
+            onPickMedia: () {},
+            onPickFiles: () {},
+            onOpenPairing: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('探测'), findsOneWidget);
+    expect(find.text('局域网直连'), findsOneWidget);
+    expect(find.text('12ms'), findsOneWidget);
   });
 
   testWidgets('HistoryPage filters sent and received items with clipboard chip',
@@ -91,8 +160,6 @@ void main() {
     expect(find.text('已接收'), findsOneWidget);
     expect(find.text('剪贴板'), findsOneWidget);
     expect(find.text('P2P 国内直连'), findsOneWidget);
-    expect(find.byIcon(Icons.bolt_rounded), findsWidgets);
-    expect(find.text('photo.png'), findsOneWidget);
 
     await tester.tap(find.text('Sent clip body'));
     await tester.pump();

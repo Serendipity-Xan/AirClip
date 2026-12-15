@@ -14,10 +14,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
-import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -44,9 +45,20 @@ class MainActivity : FlutterActivity() {
         capturePairingDeepLink(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        ForegroundReceiverManager.onAppForeground(this)
+    }
+
     override fun onResume() {
         super.onResume()
         AirClipPrefs.applyExcludeFromRecents(this, prefs.isExcludeFromRecents())
+        ForegroundReceiverManager.onAppForeground(this)
+    }
+
+    override fun onStop() {
+        ForegroundReceiverManager.onAppBackground()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -84,6 +96,9 @@ class MainActivity : FlutterActivity() {
                         if (map.containsKey("exclude_from_recents")) {
                             AirClipPrefs.applyExcludeFromRecents(this, updated.excludeFromRecents)
                         }
+                        if (map.containsKey("server_url") || map.containsKey("token") || map.containsKey("device_name")) {
+                            ForegroundReceiverManager.onConfigUpdated(this)
+                        }
                         result.success(updated.toMap())
                     }
                     "parseAndApplyPairingUri" -> {
@@ -93,6 +108,7 @@ class MainActivity : FlutterActivity() {
                             result.success(mapOf("ok" to false, "error" to "无效的配对二维码链接（需以 airclip://pair 开头并包含 token）"))
                         } else {
                             val updated = prefs.applyPairing(parsed)
+                            ForegroundReceiverManager.onConfigUpdated(this)
                             result.success(
                                 mapOf(
                                     "ok" to true,
@@ -139,45 +155,60 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "getReceiverState" -> {
-                        result.success(ReceiverForegroundService.currentState.toMap())
+                        result.success(ForegroundReceiverManager.currentState.toMap())
                     }
-                    "startLiveReceiver" -> {
-                        val markBaseline = call.argument<Boolean>("mark_baseline") ?: false
-                        if (markBaseline) {
-                            EchoGuard.markBaseline(readNativeClipboardText(), prefs)
-                        }
-                        prefs.setClipboardSyncEnabled(true)
-                        ReceiverForegroundService.start(this)
-                        result.success(ReceiverForegroundService.currentState.toMap())
-                    }
-                    "stopLiveReceiver" -> {
-                        prefs.setClipboardSyncEnabled(false)
-                        ReceiverForegroundService.stop(this)
-                        result.success(ReceiverForegroundService.currentState.toMap())
-                    }
-                    "isIgnoringBatteryOptimizations" -> {
-                        result.success(isIgnoringBatteryOptimizations())
-                    }
-                    "openBatteryOptimizationSettings" -> {
-                        result.success(openBatteryOptimizationSettings())
-                    }
-                    "syncClipboardNow" -> {
-                        val suppliedText = call.argument<String>("text")
+                    "pullClipboardFromPc" -> {
                         val targetId = call.argument<String>("target_device_id")
-                        val autoResume = call.argument<Boolean>("auto_resume") ?: false
-                        val clipText = suppliedText ?: readNativeClipboardText()
                         ioExecutor.execute {
-                            val outcome = AirClipClipboardSync.performSync(
+                            val outcome = AirClipClipboardSync.pullFromComputer(
                                 context = applicationContext,
                                 prefs = prefs,
-                                localClipboardText = clipText,
                                 preferredTargetId = targetId,
-                                isAutoResume = autoResume,
-                                postReceiveNotifications = !autoResume
+                                postNotification = false
                             )
                             mainHandler.post {
                                 result.success(outcome.toMap())
                             }
+                        }
+                    }
+                    "pushClipboardToPc" -> {
+                        val suppliedText = call.argument<String>("text")
+                        val targetId = call.argument<String>("target_device_id")
+                        val (nativeText, nativeUri) = readNativeClipboardItem()
+                        val finalText = suppliedText?.takeIf { it.isNotEmpty() } ?: nativeText
+                        ioExecutor.execute {
+                            val outcome = AirClipClipboardSync.pushToComputer(
+                                context = applicationContext,
+                                prefs = prefs,
+                                localClipboardText = finalText,
+                                localClipboardUri = nativeUri,
+                                preferredTargetId = targetId
+                            )
+                            mainHandler.post {
+                                result.success(outcome.toMap())
+                            }
+                        }
+                    }
+                    "isPinShortcutSupported" -> {
+                        result.success(ShortcutManagerCompat.isRequestPinShortcutSupported(this))
+                    }
+                    "pinClipboardShortcut" -> {
+                        val mode = call.argument<String>("mode")?.trim().orEmpty()
+                        result.success(requestPinClipboardShortcut(mode))
+                    }
+                    "getServerConfig" -> {
+                        ioExecutor.execute {
+                            val cfg = prefs.loadConfig()
+                            val res = AirClipNet.getServerConfig(cfg.normalizedServerUrl(), cfg.token)
+                            mainHandler.post { result.success(res.toMap()) }
+                        }
+                    }
+                    "updateServerConfig" -> {
+                        val maxMb = (call.argument<Number>("max_offline_mb"))?.toLong() ?: 50L
+                        ioExecutor.execute {
+                            val cfg = prefs.loadConfig()
+                            val res = AirClipNet.updateServerConfig(cfg.normalizedServerUrl(), cfg.token, maxMb)
+                            mainHandler.post { result.success(res.toMap()) }
                         }
                     }
                     "pullPendingItems" -> {
@@ -353,44 +384,47 @@ class MainActivity : FlutterActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun isIgnoringBatteryOptimizations(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
-        return pm.isIgnoringBatteryOptimizations(packageName)
-    }
-
-    private fun openBatteryOptimizationSettings(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+    private fun requestPinClipboardShortcut(mode: String): Map<String, Any?> {
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
+            return mapOf("ok" to false, "error" to "当前桌面启动器不支持固定快捷方式，请长按桌面 AirClip 图标使用")
+        }
+        val isPush = mode.equals("push", ignoreCase = true)
+        val id = if (isPush) "pin_push_phone_clipboard" else "pin_pull_pc_clipboard"
+        val label = if (isPush) "发手机剪贴板" else "取电脑剪贴板"
+        val iconRes = if (isPush) R.drawable.ic_shortcut_push_clip else R.drawable.ic_shortcut_pull_clip
+        val action = if (isPush) {
+            ClipboardQuickSyncActivity.ACTION_SHORTCUT_PUSH_CLIPBOARD
+        } else {
+            ClipboardQuickSyncActivity.ACTION_SHORTCUT_PULL_CLIPBOARD
+        }
+        val shortcutIntent = Intent(this, ClipboardQuickSyncActivity::class.java).apply {
+            this.action = action
+        }
+        val info = ShortcutInfoCompat.Builder(this, id)
+            .setShortLabel(label)
+            .setLongLabel(if (isPush) "将手机剪贴板发给电脑" else "从电脑拉取最新剪贴板")
+            .setIcon(IconCompat.createWithResource(this, iconRes))
+            .setIntent(shortcutIntent)
+            .build()
         return try {
-            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-            true
-        } catch (_: Exception) {
-            try {
-                val fallback = Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", packageName, null)
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(fallback)
-                true
-            } catch (_: Exception) {
-                false
-            }
+            val ok = ShortcutManagerCompat.requestPinShortcut(this, info, null)
+            mapOf("ok" to ok, "label" to label)
+        } catch (e: Exception) {
+            mapOf("ok" to false, "error" to (e.message ?: "添加桌面快捷方式失败"))
         }
     }
 
-    private fun readNativeClipboardText(): String? {
+    private fun readNativeClipboardItem(): Pair<String?, Uri?> {
         return try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
-            val clip = cm.primaryClip ?: return null
-            if (clip.itemCount <= 0) return null
-            clip.getItemAt(0)?.coerceToText(this)?.toString()
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return Pair(null, null)
+            val clip = cm.primaryClip ?: return Pair(null, null)
+            if (clip.itemCount <= 0) return Pair(null, null)
+            val item = clip.getItemAt(0) ?: return Pair(null, null)
+            val uri = item.uri
+            val text = item.coerceToText(this)?.toString()
+            Pair(text, uri)
         } catch (_: Exception) {
-            null
+            Pair(null, null)
         }
     }
 
@@ -430,12 +464,12 @@ class MainActivity : FlutterActivity() {
                             eventSink?.success(mapOf("type" to "history_updated"))
                         }
                     }
-                    ReceiverForegroundService.ACTION_RECEIVER_STATE_CHANGED -> {
+                    ForegroundReceiverManager.ACTION_RECEIVER_STATE_CHANGED -> {
                         mainHandler.post {
                             eventSink?.success(
                                 mapOf(
                                     "type" to "receiver_state_changed",
-                                    "state" to ReceiverForegroundService.currentState.toMap()
+                                    "state" to ForegroundReceiverManager.currentState.toMap()
                                 )
                             )
                         }
@@ -446,7 +480,7 @@ class MainActivity : FlutterActivity() {
         historyReceiver = receiver
         val filter = IntentFilter().apply {
             addAction(UploadForegroundService.ACTION_HISTORY_UPDATED)
-            addAction(ReceiverForegroundService.ACTION_RECEIVER_STATE_CHANGED)
+            addAction(ForegroundReceiverManager.ACTION_RECEIVER_STATE_CHANGED)
         }
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }

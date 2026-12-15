@@ -1674,6 +1674,228 @@ object AirClipNet {
         )
     }
 
+    data class ClipboardPullHttpResult(
+        val ok: Boolean,
+        val kind: String = "empty", // "text" | "image" | "files" | "empty" | "error"
+        val mimeType: String = "",
+        val filename: String = "",
+        val fromDeviceId: String = "",
+        val fromDeviceName: String = "",
+        val mode: String = "lan",
+        val message: String? = null,
+        val body: ByteArray = ByteArray(0),
+        val targetOffline: Boolean = false,
+        val error: String? = null
+    )
+
+    data class ServerConfigInfo(
+        val ok: Boolean,
+        val maxOfflineMb: Long = 50L,
+        val minOfflineMb: Long = 50L,
+        val maxOfflineTotalMb: Long = 200L,
+        val error: String? = null
+    ) {
+        fun toMap(): Map<String, Any?> = mapOf(
+            "ok" to ok,
+            "max_offline_mb" to maxOfflineMb,
+            "min_offline_mb" to minOfflineMb,
+            "max_offline_total_mb" to maxOfflineTotalMb,
+            "error" to error
+        )
+    }
+
+    fun getServerConfig(serverUrl: String, token: String, timeoutMs: Int = 6000): ServerConfigInfo {
+        val base = serverUrl.trim().trimEnd('/')
+        if (base.isEmpty() || token.isBlank()) {
+            return ServerConfigInfo(ok = false, error = "未配置公网服务器")
+        }
+        return try {
+            val conn = (URL("$base/api/v1/server/config").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            val code = conn.responseCode
+            val raw = readResponseBody(conn)
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = JSONObject(raw)
+                ServerConfigInfo(
+                    ok = true,
+                    maxOfflineMb = obj.optLong("max_offline_mb", 50L),
+                    minOfflineMb = obj.optLong("min_offline_mb", 50L),
+                    maxOfflineTotalMb = obj.optLong("max_offline_total_bytes", 200L * 1024L * 1024L) / (1024L * 1024L)
+                )
+            } else {
+                ServerConfigInfo(ok = false, error = extractErrorMessage(raw) ?: "获取服务器配置失败 (HTTP $code)")
+            }
+        } catch (e: Exception) {
+            ServerConfigInfo(ok = false, error = e.message ?: "连接服务器失败")
+        }
+    }
+
+    fun updateServerConfig(serverUrl: String, token: String, maxOfflineMb: Long, timeoutMs: Int = 8000): ServerConfigInfo {
+        val base = serverUrl.trim().trimEnd('/')
+        if (base.isEmpty() || token.isBlank()) {
+            return ServerConfigInfo(ok = false, error = "未配置公网服务器")
+        }
+        if (maxOfflineMb < 50L) {
+            return ServerConfigInfo(ok = false, error = "VPS 缓冲下限为 50 MB")
+        }
+        return try {
+            val payload = JSONObject().apply { put("max_offline_mb", maxOfflineMb) }.toString().toByteArray(Charsets.UTF_8)
+            val conn = (URL("$base/api/v1/server/config").openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                doOutput = true
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setFixedLengthStreamingMode(payload.size)
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val raw = readResponseBody(conn)
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = JSONObject(raw)
+                ServerConfigInfo(
+                    ok = true,
+                    maxOfflineMb = obj.optLong("max_offline_mb", maxOfflineMb),
+                    minOfflineMb = obj.optLong("min_offline_mb", 50L),
+                    maxOfflineTotalMb = obj.optLong("max_offline_total_bytes", 200L * 1024L * 1024L) / (1024L * 1024L)
+                )
+            } else {
+                ServerConfigInfo(ok = false, error = extractErrorMessage(raw) ?: "更新服务器缓冲失败 (HTTP $code)")
+            }
+        } catch (e: Exception) {
+            ServerConfigInfo(ok = false, error = e.message ?: "连接服务器失败")
+        }
+    }
+
+    fun pullClipboardLan(
+        lanAddr: String,
+        certFp: String,
+        token: String,
+        timeoutMs: Int = 8000
+    ): ClipboardPullHttpResult {
+        var conn: HttpsURLConnection? = null
+        return try {
+            val pinned = createPinnedTls(certFp)
+            conn = (URL("https://$lanAddr/api/v1/lan/clipboard").openConnection() as HttpsURLConnection).apply {
+                sslSocketFactory = pinned.socketFactory
+                hostnameVerifier = pinned.hostnameVerifier
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = timeoutMs
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val raw = readResponseBody(conn)
+                return ClipboardPullHttpResult(
+                    ok = false,
+                    mode = "lan",
+                    error = extractErrorMessage(raw) ?: "局域网读取剪贴板失败 (HTTP $code)"
+                )
+            }
+            val kind = conn.getHeaderField("X-AirClip-Kind")?.trim()?.lowercase().orEmpty().ifBlank { "empty" }
+            val mime = conn.getHeaderField("X-AirClip-Mime")?.trim().orEmpty()
+            val filename = urlDecodeHeader(conn.getHeaderField("X-AirClip-Filename").orEmpty())
+            val msg = urlDecodeHeader(conn.getHeaderField("X-AirClip-Message").orEmpty()).ifBlank { null }
+            val fromId = conn.getHeaderField("X-AirClip-From-Id")?.trim().orEmpty()
+            val fromName = urlDecodeHeader(conn.getHeaderField("X-AirClip-From-Name").orEmpty())
+            val body = conn.inputStream.use { it.readBytes() }
+            ClipboardPullHttpResult(
+                ok = true,
+                kind = kind,
+                mimeType = mime,
+                filename = filename,
+                fromDeviceId = fromId,
+                fromDeviceName = fromName,
+                mode = "lan",
+                message = msg,
+                body = body
+            )
+        } catch (e: Exception) {
+            ClipboardPullHttpResult(
+                ok = false,
+                mode = "lan",
+                error = e.message ?: "局域网连接失败"
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun pullClipboardRelay(
+        serverUrl: String,
+        token: String,
+        fromDeviceId: String,
+        toDeviceId: String,
+        timeoutMs: Int = 12000
+    ): ClipboardPullHttpResult {
+        val base = serverUrl.trim().trimEnd('/')
+        if (base.isEmpty() || token.isBlank()) {
+            return ClipboardPullHttpResult(ok = false, mode = "stream", error = "未配置公网服务器")
+        }
+        var conn: HttpURLConnection? = null
+        return try {
+            val payload = JSONObject().apply {
+                put("from_device_id", fromDeviceId)
+                put("to_device_id", toDeviceId)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn = (URL("$base/api/v1/clipboard/pull").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 5000
+                readTimeout = timeoutMs
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setFixedLengthStreamingMode(payload.size)
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val raw = readResponseBody(conn)
+                val errCode = runCatching { JSONObject(raw).optString("code", "") }.getOrDefault("")
+                return ClipboardPullHttpResult(
+                    ok = false,
+                    mode = "stream",
+                    targetOffline = code == 409 && errCode == "TARGET_OFFLINE",
+                    error = extractErrorMessage(raw) ?: "拉取电脑剪贴板失败 (HTTP $code)"
+                )
+            }
+            val kind = conn.getHeaderField("X-AirClip-Kind")?.trim()?.lowercase().orEmpty().ifBlank { "empty" }
+            val mime = conn.getHeaderField("X-AirClip-Mime")?.trim().orEmpty()
+            val filename = urlDecodeHeader(conn.getHeaderField("X-AirClip-Filename").orEmpty())
+            val msg = urlDecodeHeader(conn.getHeaderField("X-AirClip-Message").orEmpty()).ifBlank { null }
+            val fromId = conn.getHeaderField("X-AirClip-From-Id")?.trim().orEmpty()
+            val fromName = urlDecodeHeader(conn.getHeaderField("X-AirClip-From-Name").orEmpty())
+            val body = conn.inputStream.use { it.readBytes() }
+            ClipboardPullHttpResult(
+                ok = true,
+                kind = kind,
+                mimeType = mime,
+                filename = filename,
+                fromDeviceId = fromId,
+                fromDeviceName = fromName,
+                mode = "stream",
+                message = msg,
+                body = body
+            )
+        } catch (e: Exception) {
+            ClipboardPullHttpResult(
+                ok = false,
+                mode = "stream",
+                error = e.message ?: "请求服务器失败"
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     private fun readResponseBody(conn: HttpURLConnection): String {
         val stream = try {
             if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream

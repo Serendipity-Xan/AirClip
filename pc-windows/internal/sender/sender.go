@@ -293,6 +293,62 @@ func (s *Sender) FetchDevices(ctx context.Context) ([]protocol.DeviceInfo, error
 	return parsed.Devices, nil
 }
 
+// GetServerConfig fetches GET <server_url>/api/v1/server/config (VPS offline buffer configuration).
+func (s *Sender) GetServerConfig(ctx context.Context) (protocol.ServerConfigResponse, error) {
+	cfg := s.getConfig()
+	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
+		return protocol.ServerConfigResponse{}, errors.New("未配置服务器地址或共享密钥")
+	}
+	reqURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/server/config"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return protocol.ServerConfigResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	resp, err := s.relayClient.Do(req)
+	if err != nil {
+		return protocol.ServerConfigResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return protocol.ServerConfigResponse{}, parseAPIError(resp)
+	}
+	var out protocol.ServerConfigResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
+		return protocol.ServerConfigResponse{}, err
+	}
+	return out, nil
+}
+
+// UpdateServerConfig updates PUT <server_url>/api/v1/server/config (min 50 MB, no upper cap).
+func (s *Sender) UpdateServerConfig(ctx context.Context, maxOfflineMB int64) (protocol.ServerConfigResponse, error) {
+	cfg := s.getConfig()
+	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
+		return protocol.ServerConfigResponse{}, errors.New("未配置服务器地址或共享密钥")
+	}
+	bodyBytes, _ := json.Marshal(protocol.ServerConfigUpdateRequest{MaxOfflineMB: maxOfflineMB})
+	reqURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/server/config"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return protocol.ServerConfigResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.relayClient.Do(req)
+	if err != nil {
+		return protocol.ServerConfigResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return protocol.ServerConfigResponse{}, parseAPIError(resp)
+	}
+	var out protocol.ServerConfigResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
+		return protocol.ServerConfigResponse{}, err
+	}
+	return out, nil
+}
+
 // SendText sends UTF-8 text to target using 3-tier routing (LAN -> P2P -> Relay).
 func (s *Sender) SendText(ctx context.Context, target protocol.DeviceInfo, text string, syncSource string) (PushResult, error) {
 	if text == "" {

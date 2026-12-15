@@ -58,48 +58,68 @@ class UploadForegroundService : Service() {
         val targetDeviceId = intent.getStringExtra(EXTRA_TARGET_DEVICE_ID)?.trim().orEmpty().ifBlank { null }
         val syncSource = intent.getStringExtra(EXTRA_SYNC_SOURCE)?.trim().orEmpty().ifBlank { "share" }
 
-        if (intent.action == ACTION_CLIPBOARD_SYNC) {
-            val clipText = intent.getStringExtra(EXTRA_TEXT)
+        if (intent.action == ACTION_CLIPBOARD_PULL) {
             pendingJobs.incrementAndGet()
             worker.execute {
                 try {
                     updateProgressNotification(
-                        title = "AirClip 剪贴板同步",
-                        subtitle = "正在同步手机与电脑剪贴板...",
+                        title = "AirClip 获取电脑剪贴板",
+                        subtitle = "正在读取电脑最新剪贴板...",
                         progress = 0,
                         max = 100,
                         indeterminate = true
                     )
-                    val outcome = AirClipClipboardSync.performSync(
+                    val outcome = AirClipClipboardSync.pullFromComputer(
                         context = applicationContext,
                         prefs = prefs,
-                        localClipboardText = clipText,
                         preferredTargetId = targetDeviceId,
-                        isAutoResume = false,
-                        postReceiveNotifications = true
+                        postNotification = true
                     )
-                    val toastText = if (outcome.ok) {
-                        when {
-                            outcome.pushed && outcome.pulledCount > 0 ->
-                                "已同步剪贴板（拉取 ${outcome.pulledCount} 项）"
-                            outcome.pushed -> "已同步剪贴板"
-                            outcome.pulledTextCount > 0 -> "已拉取 PC 剪贴板"
-                            outcome.pulledFileCount > 0 -> "已接收 ${outcome.pulledFileCount} 个离线文件"
-                            else -> outcome.message
-                        }
-                    } else {
-                        outcome.error ?: "同步剪贴板失败"
-                    }
+                    val toastText = if (outcome.ok) outcome.message else (outcome.error ?: outcome.message)
                     mainHandler.post {
                         Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
                     }
                 } catch (e: Exception) {
                     mainHandler.post {
-                        Toast.makeText(
-                            applicationContext,
-                            e.message ?: "同步剪贴板失败",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        Toast.makeText(applicationContext, e.message ?: "获取电脑剪贴板失败", Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    if (pendingJobs.decrementAndGet() <= 0) {
+                        finishService()
+                    }
+                }
+            }
+            return START_NOT_STICKY
+        }
+
+        if (intent.action == ACTION_CLIPBOARD_PUSH) {
+            val clipText = intent.getStringExtra(EXTRA_TEXT)
+            val clipUris = extractUrisFromIntent(intent)
+            val clipUri = clipUris.firstOrNull()
+            pendingJobs.incrementAndGet()
+            worker.execute {
+                try {
+                    updateProgressNotification(
+                        title = "AirClip 发送手机剪贴板",
+                        subtitle = "正在发送到电脑剪贴板...",
+                        progress = 0,
+                        max = 100,
+                        indeterminate = true
+                    )
+                    val outcome = AirClipClipboardSync.pushToComputer(
+                        context = applicationContext,
+                        prefs = prefs,
+                        localClipboardText = clipText,
+                        localClipboardUri = clipUri,
+                        preferredTargetId = targetDeviceId
+                    )
+                    val toastText = if (outcome.ok) outcome.message else (outcome.error ?: outcome.message)
+                    mainHandler.post {
+                        Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        Toast.makeText(applicationContext, e.message ?: "发送手机剪贴板失败", Toast.LENGTH_SHORT).show()
                     }
                 } finally {
                     if (pendingJobs.decrementAndGet() <= 0) {
@@ -1133,7 +1153,8 @@ class UploadForegroundService : Service() {
 
     companion object {
         const val ACTION_HISTORY_UPDATED = "com.airclip.ACTION_HISTORY_UPDATED"
-        const val ACTION_CLIPBOARD_SYNC = "com.airclip.ACTION_CLIPBOARD_SYNC"
+        const val ACTION_CLIPBOARD_PULL = "com.airclip.ACTION_CLIPBOARD_PULL"
+        const val ACTION_CLIPBOARD_PUSH = "com.airclip.ACTION_CLIPBOARD_PUSH"
         private const val EXTRA_URIS = "extra_uris"
         private const val EXTRA_TEXT = "extra_text"
         private const val EXTRA_TARGET_DEVICE_ID = "extra_target_device_id"
@@ -1179,15 +1200,34 @@ class UploadForegroundService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun startForClipboardSync(
+        fun startForClipboardPull(
             context: Context,
-            clipText: String?,
             targetDeviceId: String?
         ) {
             val intent = Intent(context, UploadForegroundService::class.java).apply {
-                action = ACTION_CLIPBOARD_SYNC
+                action = ACTION_CLIPBOARD_PULL
+                if (!targetDeviceId.isNullOrBlank()) {
+                    putExtra(EXTRA_TARGET_DEVICE_ID, targetDeviceId)
+                }
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startForClipboardPush(
+            context: Context,
+            clipText: String?,
+            clipUri: Uri?,
+            targetDeviceId: String?
+        ) {
+            val intent = Intent(context, UploadForegroundService::class.java).apply {
+                action = ACTION_CLIPBOARD_PUSH
                 if (clipText != null) {
                     putExtra(EXTRA_TEXT, clipText)
+                }
+                if (clipUri != null) {
+                    putParcelableArrayListExtra(EXTRA_URIS, arrayListOf(clipUri))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    clipData = ClipData.newRawUri("AirClipClipboard", clipUri)
                 }
                 putExtra(EXTRA_SYNC_SOURCE, "clipboard")
                 if (!targetDeviceId.isNullOrBlank()) {

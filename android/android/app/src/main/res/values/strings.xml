@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_pull_short">取电脑剪贴板</string>
+    <string name="shortcut_pull_long">从电脑拉取最新剪贴板</string>
+    <string name="shortcut_push_short">发手机剪贴板</string>
+    <string name="shortcut_push_long">将手机剪贴板发给电脑</string>
+</resources>

@@ -22,10 +22,12 @@ import (
 // WebUI serves on-demand local-only (127.0.0.1) HTML pages for Pairing QR and Settings.
 // The listener is started lazily on first use and protected by a per-process random secret token.
 type WebUI struct {
-	store       *config.Store
-	getLANAddrs func() []string
-	getDevices  func() []protocol.DeviceInfo
-	certFP      string
+	store           *config.Store
+	getLANAddrs     func() []string
+	getDevices      func() []protocol.DeviceInfo
+	getServerCfg    func(context.Context) (protocol.ServerConfigResponse, error)
+	updateServerCfg func(context.Context, int64) (protocol.ServerConfigResponse, error)
+	certFP          string
 
 	mu      sync.Mutex
 	server  *http.Server
@@ -50,6 +52,17 @@ func (u *WebUI) SetDevicesProvider(fn func() []protocol.DeviceInfo) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.getDevices = fn
+}
+
+// SetServerConfigClient registers callbacks to fetch and update VPS offline buffer size (min 50 MB, no upper cap).
+func (u *WebUI) SetServerConfigClient(
+	getFn func(context.Context) (protocol.ServerConfigResponse, error),
+	updateFn func(context.Context, int64) (protocol.ServerConfigResponse, error),
+) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.getServerCfg = getFn
+	u.updateServerCfg = updateFn
 }
 
 func (u *WebUI) ensureStarted() (string, error) {
@@ -185,19 +198,29 @@ func (u *WebUI) handlePair(w http.ResponseWriter, r *http.Request) {
 }
 
 type configPageData struct {
-	Config        config.Config
-	RemoteDevices []protocol.DeviceInfo
-	Secret        string
-	ConfigPath    string
-	PairLink      string
-	Saved         bool
-	ErrorMsg      string
+	Config          config.Config
+	RemoteDevices   []protocol.DeviceInfo
+	Secret          string
+	ConfigPath      string
+	PairLink        string
+	Saved           bool
+	ErrorMsg        string
+	HotkeyCtrl      bool
+	HotkeyShift     bool
+	HotkeyAlt       bool
+	HotkeyTrigger   string
+	HotkeyDisplay   string
+	VPSMaxOfflineMB int64
+	VPSConfigLoaded bool
+	VPSConfigErr    string
 }
 
 func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := u.store.Get()
 	u.mu.Lock()
 	getDevices := u.getDevices
+	getServerCfg := u.getServerCfg
+	updateServerCfg := u.updateServerCfg
 	u.mu.Unlock()
 
 	var remotes []protocol.DeviceInfo
@@ -209,6 +232,22 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	fillHotkeyFields := func(d *configPageData, raw string) {
+		spec, err := config.ParseHotkey(raw)
+		if err != nil {
+			spec, _ = config.ParseHotkey(config.DefaultQuickSendHotkey)
+		}
+		d.HotkeyCtrl = spec.Ctrl
+		d.HotkeyShift = spec.Shift
+		d.HotkeyAlt = spec.Alt
+		if spec.MouseButton != "" {
+			d.HotkeyTrigger = spec.MouseButton
+		} else {
+			d.HotkeyTrigger = spec.KeyName
+		}
+		d.HotkeyDisplay = spec.DisplayLabel()
+	}
+
 	data := configPageData{
 		Config:        cfg,
 		RemoteDevices: remotes,
@@ -216,6 +255,7 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 		ConfigPath:    u.store.Path(),
 		PairLink:      "/pair?k=" + u.secret,
 	}
+	fillHotkeyFields(&data, cfg.QuickSendHotkey)
 
 	if r.Method == http.MethodPost {
 		if err := r.ParseForm(); err != nil {
@@ -231,45 +271,100 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 			retDays, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_retention_days")))
 			maxMB, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_max_mb")))
 			relayThreads, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("relay_max_threads")))
-			autoSyncText := r.FormValue("auto_sync_clipboard_text") == "on" || r.FormValue("auto_sync_clipboard_text") == "true"
-			autoSyncImage := r.FormValue("auto_sync_clipboard_image") == "on" || r.FormValue("auto_sync_clipboard_image") == "true"
 			hotkeyEnabled := r.FormValue("hotkey_enabled") == "on" || r.FormValue("hotkey_enabled") == "true"
 
-			updated, err := u.store.Update(func(c *config.Config) {
-				c.ServerURL = serverURL
-				c.Token = token
-				c.DefaultTargetID = defaultTargetID
-				c.AutoSyncClipboardText = autoSyncText
-				c.AutoSyncClipboardImage = autoSyncImage
-				c.HotkeyEnabled = hotkeyEnabled
-				if deviceName != "" {
-					c.DeviceName = deviceName
-				}
-				if lanPort > 0 && lanPort <= 65535 {
-					c.LANPort = lanPort
-				}
-				if batchMode == config.BatchModeAtomic || batchMode == config.BatchModeImmediate {
-					c.BatchMode = batchMode
-				}
-				if singleImg == config.SingleImageBitmap || singleImg == config.SingleImageFile {
-					c.SingleImageMode = singleImg
-				}
-				if retDays > 0 {
-					c.CacheRetentionDays = retDays
-				}
-				if maxMB > 0 {
-					c.CacheMaxMB = maxMB
-				}
-				if relayThreads >= config.MinRelayMaxThreads && relayThreads <= config.MaxRelayMaxThreads {
-					c.RelayMaxThreads = relayThreads
-				}
-			})
-			if err != nil {
-				data.ErrorMsg = "保存配置失败: " + err.Error()
-			} else {
-				data.Config = updated
-				data.Saved = true
+			// Compose custom hotkey from modifier checkboxes + trigger dropdown
+			var hkParts []string
+			if r.FormValue("hk_ctrl") == "on" {
+				hkParts = append(hkParts, "Ctrl")
 			}
+			if r.FormValue("hk_shift") == "on" {
+				hkParts = append(hkParts, "Shift")
+			}
+			if r.FormValue("hk_alt") == "on" {
+				hkParts = append(hkParts, "Alt")
+			}
+			if trig := strings.TrimSpace(r.FormValue("hk_trigger")); trig != "" {
+				hkParts = append(hkParts, trig)
+			}
+			composedHotkey := strings.Join(hkParts, "+")
+			if composedHotkey == "" {
+				composedHotkey = config.DefaultQuickSendHotkey
+			}
+			if _, hkErr := config.ParseHotkey(composedHotkey); hkErr != nil && hotkeyEnabled {
+				data.ErrorMsg = "热键配置无效：" + hkErr.Error()
+			} else {
+				updated, err := u.store.Update(func(c *config.Config) {
+					c.ServerURL = serverURL
+					c.Token = token
+					c.DefaultTargetID = defaultTargetID
+					c.AutoSyncClipboardText = false
+					c.AutoSyncClipboardImage = false
+					c.HotkeyEnabled = hotkeyEnabled
+					if composedHotkey != "" {
+						c.QuickSendHotkey = config.NormalizeHotkey(composedHotkey)
+					}
+					if deviceName != "" {
+						c.DeviceName = deviceName
+					}
+					if lanPort > 0 && lanPort <= 65535 {
+						c.LANPort = lanPort
+					}
+					if batchMode == config.BatchModeAtomic || batchMode == config.BatchModeImmediate {
+						c.BatchMode = batchMode
+					}
+					if singleImg == config.SingleImageBitmap || singleImg == config.SingleImageFile {
+						c.SingleImageMode = singleImg
+					}
+					if retDays > 0 {
+						c.CacheRetentionDays = retDays
+					}
+					if maxMB > 0 {
+						c.CacheMaxMB = maxMB
+					}
+					if relayThreads >= config.MinRelayMaxThreads && relayThreads <= config.MaxRelayMaxThreads {
+						c.RelayMaxThreads = relayThreads
+					}
+				})
+				if err != nil {
+					data.ErrorMsg = "保存配置失败: " + err.Error()
+				} else {
+					data.Config = updated
+					fillHotkeyFields(&data, updated.QuickSendHotkey)
+					data.Saved = true
+
+					// Optionally update VPS buffer size if user entered one (>= 50 MB, no upper cap)
+					if rawVPSMB := strings.TrimSpace(r.FormValue("vps_max_offline_mb")); rawVPSMB != "" && updateServerCfg != nil && updated.ServerURL != "" && updated.Token != "" {
+						if mb, parseErr := strconv.ParseInt(rawVPSMB, 10, 64); parseErr != nil || mb < 50 {
+							data.ErrorMsg = "VPS 缓冲大小无效：下限为 50 MB（无上限）"
+							data.Saved = false
+						} else {
+							ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+							srvCfg, srvErr := updateServerCfg(ctx, mb)
+							cancel()
+							if srvErr != nil {
+								data.VPSConfigErr = "同步 VPS 缓冲大小失败：" + srvErr.Error()
+							} else {
+								data.VPSMaxOfflineMB = srvCfg.MaxOfflineMB
+								data.VPSConfigLoaded = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fetch live VPS buffer config when server is configured and not already loaded
+	if !data.VPSConfigLoaded && getServerCfg != nil && data.Config.ServerURL != "" && data.Config.Token != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		srvCfg, err := getServerCfg(ctx)
+		cancel()
+		if err == nil && srvCfg.MaxOfflineMB > 0 {
+			data.VPSMaxOfflineMB = srvCfg.MaxOfflineMB
+			data.VPSConfigLoaded = true
+		} else if err != nil && data.VPSConfigErr == "" {
+			data.VPSConfigErr = "暂未获取到 VPS 缓冲配置（服务器未升级或离线）"
 		}
 	}
 
@@ -469,21 +564,57 @@ var configTmpl = template.Must(template.New("config").Parse(`<!doctype html>
         {{else}}
         <input name="default_target_id" type="text" placeholder="留空则自动选择已配对设备" value="{{.Config.DefaultTargetID}}">
         {{end}}
-        <div class="hint">用于剪贴板同步、快捷键 Ctrl+Alt+S、选择文件发送以及资源管理器「发送到 → AirClip」</div>
+        <div class="hint">用于选择文件发送、快捷键发送剪贴板以及资源管理器「发送到 → AirClip」</div>
       </div>
+      {{if .Config.ServerURL}}
+      <div class="field">
+        <label>VPS 离线缓冲单文件上限 (MB · 下限 50 MB，无上限)</label>
+        <input name="vps_max_offline_mb" type="number" min="50" step="1" placeholder="50" value="{{if .VPSConfigLoaded}}{{.VPSMaxOfflineMB}}{{end}}">
+        <div class="hint">{{if .VPSConfigErr}}{{.VPSConfigErr}}{{else}}手机离线时小于此上限的文件将暂存在 VPS，打开手机 App 自动拉取（总缓存池会自动同步扩容）。{{end}}</div>
+      </div>
+      {{end}}
       <div class="checks">
         <label class="check-item">
-          <input type="checkbox" name="auto_sync_clipboard_text" {{if .Config.AutoSyncClipboardText}}checked{{end}}>
-          <span>剪贴板自动同步：文本（单条 ≤ 64 KiB，Ctrl+C 自动同步到目标设备）</span>
-        </label>
-        <label class="check-item">
-          <input type="checkbox" name="auto_sync_clipboard_image" {{if .Config.AutoSyncClipboardImage}}checked{{end}}>
-          <span>剪贴板自动同步：单张截图（≤ 10 MiB，自动压缩为 PNG 同步）</span>
-        </label>
-        <label class="check-item">
           <input type="checkbox" name="hotkey_enabled" {{if .Config.HotkeyEnabled}}checked{{end}}>
-          <span>启用全局快捷键 Ctrl+Alt+S 立即推送当前剪贴板（文本 / 截图 / 复制的文件）</span>
+          <span><strong>启用自定义快速发送热键</strong>（当前：{{.HotkeyDisplay}}）</span>
         </label>
+        <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding-left:24px;">
+          <label class="check-item"><input type="checkbox" name="hk_ctrl" {{if .HotkeyCtrl}}checked{{end}}><span>Ctrl</span></label>
+          <label class="check-item"><input type="checkbox" name="hk_shift" {{if .HotkeyShift}}checked{{end}}><span>Shift</span></label>
+          <label class="check-item"><input type="checkbox" name="hk_alt" {{if .HotkeyAlt}}checked{{end}}><span>Alt</span></label>
+          <select name="hk_trigger" style="width:auto;min-width:210px;padding:7px 10px;">
+            <optgroup label="鼠标按键（左/右键支持按住拖文件弹出投递浮窗）">
+              <option value="MouseLeft" {{if eq .HotkeyTrigger "MouseLeft"}}selected{{end}}>鼠标左键（默认 · 拖文件弹出「发送至 AirClip」）</option>
+              <option value="MouseRight" {{if eq .HotkeyTrigger "MouseRight"}}selected{{end}}>鼠标右键（拖文件弹出「发送至 AirClip」）</option>
+              <option value="MouseMiddle" {{if eq .HotkeyTrigger "MouseMiddle"}}selected{{end}}>鼠标中键（快速发送当前剪贴板）</option>
+            </optgroup>
+            <optgroup label="键盘按键（快速发送当前剪贴板）">
+              <option value="S" {{if eq .HotkeyTrigger "S"}}selected{{end}}>S</option>
+              <option value="A" {{if eq .HotkeyTrigger "A"}}selected{{end}}>A</option>
+              <option value="C" {{if eq .HotkeyTrigger "C"}}selected{{end}}>C</option>
+              <option value="D" {{if eq .HotkeyTrigger "D"}}selected{{end}}>D</option>
+              <option value="E" {{if eq .HotkeyTrigger "E"}}selected{{end}}>E</option>
+              <option value="F" {{if eq .HotkeyTrigger "F"}}selected{{end}}>F</option>
+              <option value="Q" {{if eq .HotkeyTrigger "Q"}}selected{{end}}>Q</option>
+              <option value="V" {{if eq .HotkeyTrigger "V"}}selected{{end}}>V</option>
+              <option value="W" {{if eq .HotkeyTrigger "W"}}selected{{end}}>W</option>
+              <option value="X" {{if eq .HotkeyTrigger "X"}}selected{{end}}>X</option>
+              <option value="Z" {{if eq .HotkeyTrigger "Z"}}selected{{end}}>Z</option>
+              <option value="F1" {{if eq .HotkeyTrigger "F1"}}selected{{end}}>F1</option>
+              <option value="F2" {{if eq .HotkeyTrigger "F2"}}selected{{end}}>F2</option>
+              <option value="F3" {{if eq .HotkeyTrigger "F3"}}selected{{end}}>F3</option>
+              <option value="F4" {{if eq .HotkeyTrigger "F4"}}selected{{end}}>F4</option>
+              <option value="F6" {{if eq .HotkeyTrigger "F6"}}selected{{end}}>F6</option>
+              <option value="F7" {{if eq .HotkeyTrigger "F7"}}selected{{end}}>F7</option>
+              <option value="F8" {{if eq .HotkeyTrigger "F8"}}selected{{end}}>F8</option>
+              <option value="F9" {{if eq .HotkeyTrigger "F9"}}selected{{end}}>F9</option>
+              <option value="F10" {{if eq .HotkeyTrigger "F10"}}selected{{end}}>F10</option>
+              <option value="F11" {{if eq .HotkeyTrigger "F11"}}selected{{end}}>F11</option>
+              <option value="F12" {{if eq .HotkeyTrigger "F12"}}selected{{end}}>F12</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="hint" style="padding-left:24px;">默认 <strong>Ctrl+Shift+鼠标左键</strong>：按住文件拖动时自动出现「发送至 AirClip」悬浮框，多设备时并排显示，拖到哪台设备松手即发送。</div>
       </div>
       <div class="actions">
         <a class="link" href="{{.PairLink}}">&larr; 返回配对二维码</a>

@@ -161,8 +161,8 @@ func TestHealthAndAuthRejection(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode health: %v", err)
 	}
-	if protocol.Version != "1.2.2" {
-		t.Fatalf("protocol.Version = %q, want 1.2.2", protocol.Version)
+	if protocol.Version != "1.3.0" {
+		t.Fatalf("protocol.Version = %q, want 1.3.0", protocol.Version)
 	}
 	if !health.OK || health.Version != protocol.Version {
 		t.Fatalf("unexpected health response: %+v", health)
@@ -1904,4 +1904,148 @@ type httpError struct {
 
 func (e *httpError) Error() string {
 	return "HTTP " + strconv.Itoa(e.status) + ": " + e.body
+}
+
+func TestServerConfigDynamicBufferLimits(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	// 1. Default GET /api/v1/server/config
+	getReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/server/config", nil)
+	getReq.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := env.client.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/server/config: %v", err)
+	}
+	var cfgResp protocol.ServerConfigResponse
+	_ = json.NewDecoder(resp.Body).Decode(&cfgResp)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || cfgResp.MaxOfflineMB != 50 || cfgResp.MinOfflineMB != 50 {
+		t.Fatalf("unexpected default server config: status=%d resp=%+v", resp.StatusCode, cfgResp)
+	}
+
+	// 2. Reject < 50 MB
+	putSmall, _ := http.NewRequest(http.MethodPut, env.ts.URL+"/api/v1/server/config", strings.NewReader(`{"max_offline_mb":49}`))
+	putSmall.Header.Set("Authorization", "Bearer "+testToken)
+	respSmall, err := env.client.Do(putSmall)
+	if err != nil {
+		t.Fatalf("PUT small: %v", err)
+	}
+	_ = respSmall.Body.Close()
+	if respSmall.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 49MB, got %d", respSmall.StatusCode)
+	}
+
+	// 3. Accept large custom size with no upper cap (e.g. 2048 MB)
+	putBig, _ := http.NewRequest(http.MethodPut, env.ts.URL+"/api/v1/server/config", strings.NewReader(`{"max_offline_mb":2048}`))
+	putBig.Header.Set("Authorization", "Bearer "+testToken)
+	respBig, err := env.client.Do(putBig)
+	if err != nil {
+		t.Fatalf("PUT 2048MB: %v", err)
+	}
+	var updated protocol.ServerConfigResponse
+	_ = json.NewDecoder(respBig.Body).Decode(&updated)
+	_ = respBig.Body.Close()
+	if respBig.StatusCode != http.StatusOK || updated.MaxOfflineMB != 2048 || updated.MaxOfflineFileBytes != 2048*1024*1024 {
+		t.Fatalf("unexpected updated server config: status=%d resp=%+v", respBig.StatusCode, updated)
+	}
+	if updated.MaxOfflineTotalBytes < updated.MaxOfflineFileBytes {
+		t.Fatalf("total pool bytes %d < file limit %d", updated.MaxOfflineTotalBytes, updated.MaxOfflineFileBytes)
+	}
+
+	// 4. Reloading server from same DataDir restores persisted 2048 MB limit
+	srv2, err := api.NewServer(env.cfg, nil)
+	if err != nil {
+		t.Fatalf("reload server: %v", err)
+	}
+	defer srv2.Shutdown()
+	if got := srv2.OfflineStore().MaxFileBytes(); got != 2048*1024*1024 {
+		t.Fatalf("reloaded MaxFileBytes = %d, want %d", got, int64(2048*1024*1024))
+	}
+}
+
+func TestClipboardPullLiveTextAndImage(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	// 1. Offline target returns 409 TARGET_OFFLINE
+	offReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/clipboard/pull", strings.NewReader(`{"from_device_id":"and-1","to_device_id":"win-clip-pull"}`))
+	offReq.Header.Set("Authorization", "Bearer "+testToken)
+	offResp, err := env.client.Do(offReq)
+	if err != nil {
+		t.Fatalf("offline pull: %v", err)
+	}
+	_ = offResp.Body.Close()
+	if offResp.StatusCode != http.StatusConflict {
+		t.Fatalf("offline pull status = %d, want 409", offResp.StatusCode)
+	}
+
+	// 2. Online PC responds to clipboard_pull_request with text and then PNG screenshot bytes
+	pcConn, _ := env.connectDeviceWS("win-clip-pull", "Workstation", "windows", nil, "")
+
+	runPullRound := func(kind, mime, filename string, payload []byte) {
+		t.Helper()
+		type res struct {
+			status   int
+			kind     string
+			filename string
+			fromName string
+			body     []byte
+			err      error
+		}
+		doneCh := make(chan res, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/clipboard/pull", strings.NewReader(`{"from_device_id":"and-1","to_device_id":"win-clip-pull"}`))
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			r, err := env.client.Do(req)
+			if err != nil {
+				doneCh <- res{err: err}
+				return
+			}
+			defer r.Body.Close()
+			b, _ := io.ReadAll(r.Body)
+			doneCh <- res{
+				status:   r.StatusCode,
+				kind:     r.Header.Get(protocol.HeaderKind),
+				filename: protocol.DecodeHeaderValue(r.Header.Get(protocol.HeaderFilename)),
+				fromName: protocol.DecodeHeaderValue(r.Header.Get(protocol.HeaderFromName)),
+				body:     b,
+			}
+		}()
+
+		_ = pcConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var wsReq protocol.WSClipboardPullRequestMessage
+		if err := pcConn.ReadJSON(&wsReq); err != nil {
+			t.Fatalf("read clipboard_pull_request: %v", err)
+		}
+		if wsReq.Type != "clipboard_pull_request" || wsReq.RequestID == "" {
+			t.Fatalf("unexpected ws message: %+v", wsReq)
+		}
+
+		postRespReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/clipboard/pull/"+wsReq.RequestID, bytes.NewReader(payload))
+		postRespReq.Header.Set("Authorization", "Bearer "+testToken)
+		postRespReq.Header.Set(protocol.HeaderKind, kind)
+		postRespReq.Header.Set(protocol.HeaderMime, mime)
+		postRespReq.Header.Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(filename))
+		postResp, err := env.client.Do(postRespReq)
+		if err != nil {
+			t.Fatalf("POST clipboard response: %v", err)
+		}
+		_ = postResp.Body.Close()
+		if postResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST clipboard response status = %d, want 200", postResp.StatusCode)
+		}
+
+		got := <-doneCh
+		if got.err != nil {
+			t.Fatalf("clipboard pull failed: %v", got.err)
+		}
+		if got.status != http.StatusOK || got.kind != kind || got.filename != filename || got.fromName != "Workstation" {
+			t.Fatalf("unexpected pull result: status=%d kind=%q filename=%q fromName=%q", got.status, got.kind, got.filename, got.fromName)
+		}
+		if !bytes.Equal(got.body, payload) {
+			t.Fatalf("clipboard pull payload mismatch: got %d bytes, want %d", len(got.body), len(payload))
+		}
+	}
+
+	runPullRound("text", "text/plain; charset=utf-8", "clipboard.txt", []byte("hello from Windows 剪贴板"))
+	runPullRound("image", "image/png", "screenshot.png", []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4})
 }

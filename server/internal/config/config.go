@@ -15,8 +15,10 @@ import (
 const (
 	DefaultListen               = "127.0.0.1:18080"
 	DefaultDataDir              = "./data"
-	DefaultMaxOfflineFileBytes  = int64(50 * 1024 * 1024)  // 50 MiB
-	DefaultMaxOfflineTotalBytes = int64(200 * 1024 * 1024) // 200 MiB
+	MinOfflineMB                = int64(50)
+	MinOfflineFileBytes         = MinOfflineMB * 1024 * 1024 // 50 MiB minimum user-configurable buffer
+	DefaultMaxOfflineFileBytes  = int64(50 * 1024 * 1024)    // 50 MiB
+	DefaultMaxOfflineTotalBytes = int64(200 * 1024 * 1024)   // 200 MiB
 	DefaultOfflineTTL           = 24 * time.Hour
 )
 
@@ -42,6 +44,15 @@ func Load(args []string) (*Config, error) {
 		MaxOfflineTotalBytes: DefaultMaxOfflineTotalBytes,
 		OfflineTTL:           DefaultOfflineTTL,
 		BasePath:             strings.TrimSpace(os.Getenv("AIRCLIP_BASE_PATH")),
+	}
+
+	var maxOfflineMB int64
+	if v := strings.TrimSpace(os.Getenv("AIRCLIP_MAX_OFFLINE_MB")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AIRCLIP_MAX_OFFLINE_MB %q: %w", v, err)
+		}
+		maxOfflineMB = n
 	}
 
 	if v := strings.TrimSpace(os.Getenv("AIRCLIP_MAX_OFFLINE_FILE_BYTES")); v != "" {
@@ -72,6 +83,7 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "HTTP listen address (env: AIRCLIP_LISTEN)")
 	fs.StringVar(&cfg.Token, "token", cfg.Token, "Shared cluster bearer token (env: AIRCLIP_TOKEN)")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Directory for device registry and offline spool (env: AIRCLIP_DATA_DIR)")
+	fs.Int64Var(&maxOfflineMB, "max-offline-mb", maxOfflineMB, "Max single offline file size in MiB, min 50, no upper cap (env: AIRCLIP_MAX_OFFLINE_MB)")
 	fs.Int64Var(&cfg.MaxOfflineFileBytes, "max-offline-file-bytes", cfg.MaxOfflineFileBytes, "Max single offline file size in bytes (env: AIRCLIP_MAX_OFFLINE_FILE_BYTES)")
 	fs.Int64Var(&cfg.MaxOfflineTotalBytes, "max-offline-total-bytes", cfg.MaxOfflineTotalBytes, "Max total offline pool size in bytes (env: AIRCLIP_MAX_OFFLINE_TOTAL_BYTES)")
 	fs.DurationVar(&cfg.OfflineTTL, "offline-ttl", cfg.OfflineTTL, "TTL for offline spooled files (env: AIRCLIP_OFFLINE_TTL)")
@@ -79,6 +91,18 @@ func Load(args []string) (*Config, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+
+	if maxOfflineMB > 0 {
+		if maxOfflineMB < MinOfflineMB {
+			maxOfflineMB = MinOfflineMB
+		}
+		cfg.MaxOfflineFileBytes = maxOfflineMB * 1024 * 1024
+		if cfg.MaxOfflineTotalBytes < cfg.MaxOfflineFileBytes {
+			cfg.MaxOfflineTotalBytes = ComputeDefaultTotalBytes(cfg.MaxOfflineFileBytes)
+		}
+	} else if cfg.MaxOfflineTotalBytes < cfg.MaxOfflineFileBytes {
+		cfg.MaxOfflineTotalBytes = ComputeDefaultTotalBytes(cfg.MaxOfflineFileBytes)
 	}
 
 	cfg.Listen = strings.TrimSpace(cfg.Listen)
@@ -112,6 +136,25 @@ func Load(args []string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// ComputeDefaultTotalBytes returns an appropriate offline pool cap (>= 4x single-file limit, min 200 MiB)
+// without overflowing int64 for arbitrarily large user-configured buffer sizes.
+func ComputeDefaultTotalBytes(maxFileBytes int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	var total int64
+	if maxFileBytes > maxInt64/4 {
+		total = maxInt64
+	} else {
+		total = maxFileBytes * 4
+	}
+	if total < DefaultMaxOfflineTotalBytes {
+		total = DefaultMaxOfflineTotalBytes
+	}
+	if total < maxFileBytes {
+		total = maxFileBytes
+	}
+	return total
 }
 
 // NormalizeBasePath normalizes a URL base path prefix (e.g. "airclip/" -> "/airclip", "/" -> "").

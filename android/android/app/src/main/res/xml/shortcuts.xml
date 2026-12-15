@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="pull_pc_clipboard"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_pull_clip"
+        android:shortcutShortLabel="@string/shortcut_pull_short"
+        android:shortcutLongLabel="@string/shortcut_pull_long">
+        <intent
+            android:action="com.airclip.ACTION_SHORTCUT_PULL_CLIPBOARD"
+            android:targetPackage="com.airclip.airclip"
+            android:targetClass="com.airclip.airclip.ClipboardQuickSyncActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="push_phone_clipboard"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_push_clip"
+        android:shortcutShortLabel="@string/shortcut_push_short"
+        android:shortcutLongLabel="@string/shortcut_push_long">
+        <intent
+            android:action="com.airclip.ACTION_SHORTCUT_PUSH_CLIPBOARD"
+            android:targetPackage="com.airclip.airclip"
+            android:targetClass="com.airclip.airclip.ClipboardQuickSyncActivity" />
+    </shortcut>
+</shortcuts>

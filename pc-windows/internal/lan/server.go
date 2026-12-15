@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"sync"
 	"time"
 
 	"airclip/pc-windows/internal/config"
@@ -20,14 +22,16 @@ type TransferIngestor interface {
 	Ingest(meta protocol.TransferMeta, r io.Reader) (int64, error)
 }
 
-// Server is the embedded LAN HTTPS receiver (GET /api/v1/lan/ping, POST /api/v1/lan/push).
+// Server is the embedded LAN HTTPS receiver (GET /api/v1/lan/ping, POST /api/v1/lan/push, GET /api/v1/lan/clipboard).
 type Server struct {
-	httpServer *http.Server
-	listener   net.Listener
-	port       int
-	cert       *CertBundle
-	getConfig  func() config.Config
-	ingestor   TransferIngestor
+	httpServer   *http.Server
+	listener     net.Listener
+	port         int
+	cert         *CertBundle
+	getConfig    func() config.Config
+	ingestor     TransferIngestor
+	clipMu       sync.RWMutex
+	getClipboard func() protocol.ClipboardSnapshot
 }
 
 // StartServer starts the embedded HTTPS receiver on preferredPort (falling back to any free port if busy).
@@ -66,6 +70,7 @@ func StartServer(preferredPort int, cert *CertBundle, getConfig func() config.Co
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/lan/ping", s.handlePing)
 	mux.HandleFunc("/api/v1/lan/push", s.handlePush)
+	mux.HandleFunc("/api/v1/lan/clipboard", s.handleClipboardPull)
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -88,6 +93,13 @@ func (s *Server) Port() int {
 // CertFingerprint returns the 64-char lowercase hex SHA-256 leaf cert fingerprint.
 func (s *Server) CertFingerprint() string {
 	return s.cert.Fingerprint
+}
+
+// SetClipboardProvider sets the on-demand local clipboard reader used by GET /api/v1/lan/clipboard.
+func (s *Server) SetClipboardProvider(fn func() protocol.ClipboardSnapshot) {
+	s.clipMu.Lock()
+	defer s.clipMu.Unlock()
+	s.getClipboard = fn
 }
 
 // Close gracefully shuts down the LAN HTTPS server.
@@ -150,6 +162,50 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		Mode:  protocol.ModeLAN,
 		Bytes: written,
 	})
+}
+
+func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "GET required"})
+		return
+	}
+	cfg, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{OK: false, Code: "UNAUTHORIZED", Error: "invalid or missing bearer token"})
+		return
+	}
+	s.clipMu.RLock()
+	provider := s.getClipboard
+	s.clipMu.RUnlock()
+
+	snap := protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
+	if provider != nil {
+		snap = provider()
+	}
+	mimeType := snap.MimeType
+	if mimeType == "" {
+		if snap.Kind == protocol.KindImage {
+			mimeType = "image/png"
+		} else {
+			mimeType = "text/plain; charset=utf-8"
+		}
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(protocol.HeaderKind, snap.Kind)
+	w.Header().Set(protocol.HeaderMime, mimeType)
+	if snap.Filename != "" {
+		w.Header().Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(snap.Filename))
+	}
+	if snap.Message != "" {
+		w.Header().Set(protocol.HeaderMessage, protocol.EncodeHeaderValue(snap.Message))
+	}
+	w.Header().Set(protocol.HeaderFromID, cfg.DeviceID)
+	w.Header().Set(protocol.HeaderFromName, protocol.EncodeHeaderValue(cfg.DeviceName))
+	w.Header().Set("X-AirClip-Mode", protocol.ModeLAN)
+	w.Header().Set("Content-Length", strconv.Itoa(len(snap.Body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(snap.Body)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

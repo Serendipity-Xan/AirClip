@@ -1,138 +1,317 @@
 package com.airclip.airclip
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 
-data class ClipboardSyncOutcome(
+data class ClipboardActionOutcome(
     val ok: Boolean,
-    val pushed: Boolean,
-    val pushedMode: String? = null,
-    val pushedTargetName: String? = null,
-    val pulledCount: Int = 0,
-    val pulledTextCount: Int = 0,
-    val pulledFileCount: Int = 0,
-    val skippedReason: String? = null,
+    val direction: String, // "pull" | "push"
+    val kind: String = "empty", // "text" | "image" | "empty" | "files" | "error"
+    val mode: String? = null,
+    val targetName: String? = null,
+    val textPreview: String? = null,
+    val savedUri: String? = null,
     val message: String,
     val error: String? = null
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "ok" to ok,
-        "pushed" to pushed,
-        "pushed_mode" to pushedMode,
-        "pushed_target_name" to pushedTargetName,
-        "pulled_count" to pulledCount,
-        "pulled_text_count" to pulledTextCount,
-        "pulled_file_count" to pulledFileCount,
-        "skipped_reason" to skippedReason,
+        "direction" to direction,
+        "kind" to kind,
+        "mode" to mode,
+        "target_name" to targetName,
+        "text_preview" to textPreview,
+        "saved_uri" to savedUri,
         "message" to message,
         "error" to error
     )
 }
 
 /**
- * Shared low-power bidirectional clipboard sync logic used by:
- *  - Quick Settings Tile -> ClipboardQuickSyncActivity -> UploadForegroundService
- *  - Dashboard 1-tap "同步剪贴板" button
- *  - App foreground resume auto-sync (`autoSyncClipboardOnResume`)
+ * Zero-background on-demand bidirectional clipboard engine (v1.3):
+ *  - pullFromComputer: Phone explicitly fetches latest PC clipboard (text OR screenshot PNG)
+ *    via LAN direct GET /api/v1/lan/clipboard -> WAN live POST /api/v1/clipboard/pull -> offline fallback.
+ *  - pushToComputer: Phone explicitly pushes its current clipboard (text OR image URI)
+ *    directly to Windows clipboard via LAN direct -> WAN relay.
  */
 object AirClipClipboardSync {
 
-    fun performSync(
+    fun pullFromComputer(
         context: Context,
         prefs: AirClipPrefs,
-        localClipboardText: String?,
         preferredTargetId: String?,
-        isAutoResume: Boolean,
-        postReceiveNotifications: Boolean = true
-    ): ClipboardSyncOutcome {
+        postNotification: Boolean = false
+    ): ClipboardActionOutcome {
         val config = prefs.loadConfig()
         if (!config.isConfigured) {
-            return ClipboardSyncOutcome(
+            return ClipboardActionOutcome(
                 ok = false,
-                pushed = false,
+                direction = "pull",
+                kind = "error",
                 message = "请先打开 AirClip 完成配对配置",
-                error = "未配置服务器或密钥"
-            )
-        }
-        if (!config.clipboardSyncEnabled) {
-            return ClipboardSyncOutcome(
-                ok = false,
-                pushed = false,
-                skippedReason = "disabled",
-                message = "实时接收与剪贴板同步未开启",
-                error = "请先开启「实时接收与剪贴板同步」"
+                error = "未配置配对信息"
             )
         }
 
-        EchoGuard.ensureHydrated(prefs)
-
-        // 1. Pull pending offline items from VPS first (coalesced so only latest clipboard item applies)
-        val pullSummary = if (config.normalizedServerUrl().isNotEmpty()) {
-            AirClipNet.pullPendingItems(
-                context = context,
-                prefs = prefs,
-                postNotification = postReceiveNotifications
-            )
-        } else {
-            PullPendingSummary(ok = true, pulledCount = 0, textCount = 0, fileCount = 0)
-        }
-
-        val text = localClipboardText.orEmpty()
-        // Strictly incremental sync: push ONLY if clipboard text genuinely changed since last synced state
-        val shouldPush = when {
-            text.isBlank() -> false
-            pullSummary.textCount > 0 -> false // PC just delivered newer clipboard text
-            else -> EchoGuard.shouldPushIncremental(text, prefs = prefs)
-        }
-
-        if (!shouldPush) {
-            val msg = when {
-                pullSummary.pulledCount > 0 && pullSummary.textCount > 0 && pullSummary.fileCount > 0 ->
-                    "已增量同步 ${pullSummary.textCount} 条最新剪贴板与 ${pullSummary.fileCount} 个文件"
-                pullSummary.textCount > 0 ->
-                    "已同步 PC 最新剪贴板到本机"
-                pullSummary.fileCount > 0 ->
-                    "已接收 ${pullSummary.fileCount} 个离线文件"
-                text.isNotBlank() && EchoGuard.isRemoteEcho(text, prefs = prefs) ->
-                    "剪贴板已是最新（防回声跳过）"
-                text.isNotBlank() && EchoGuard.isAlreadySynced(text, prefs = prefs) ->
-                    "剪贴板无新增变化（已跳过）"
-                else ->
-                    "剪贴板已是最新"
-            }
-            return ClipboardSyncOutcome(
-                ok = pullSummary.ok || pullSummary.pulledCount > 0,
-                pushed = false,
-                pulledCount = pullSummary.pulledCount,
-                pulledTextCount = pullSummary.textCount,
-                pulledFileCount = pullSummary.fileCount,
-                skippedReason = if (text.isBlank()) "empty" else "unchanged_or_echo",
-                message = msg,
-                error = if (pullSummary.pulledCount == 0 && !pullSummary.ok) pullSummary.error else null
-            )
-        }
-
-        // 2. Push changed local clipboard text to target PC (LAN-first -> Relay fallback)
-        val startMs = System.currentTimeMillis()
-        val batchId = "b_${AirClipNet.randomHex(8)}"
         val resolved = resolveTargetAndRoute(config, prefs, preferredTargetId)
+        val serverBase = config.normalizedServerUrl()
+
         if (resolved == null) {
-            val msg = if (pullSummary.pulledCount > 0) {
-                "已拉取 ${pullSummary.pulledCount} 项，但未找到可推送的电脑设备"
-            } else {
-                "未找到可用的目标电脑设备"
+            if (serverBase.isNotEmpty()) {
+                val pending = AirClipNet.pullPendingItems(context, prefs, postNotification = postNotification)
+                if (pending.pulledCount > 0) {
+                    return ClipboardActionOutcome(
+                        ok = true,
+                        direction = "pull",
+                        kind = if (pending.textCount > 0) "text" else "image",
+                        mode = "offline",
+                        textPreview = pending.lastTextPreview,
+                        message = if (pending.textCount > 0) "已从收件箱拉取最新剪贴板" else "已从收件箱拉取 ${pending.pulledCount} 项内容"
+                    )
+                }
             }
-            return ClipboardSyncOutcome(
-                ok = pullSummary.pulledCount > 0,
-                pushed = false,
-                pulledCount = pullSummary.pulledCount,
-                pulledTextCount = pullSummary.textCount,
-                pulledFileCount = pullSummary.fileCount,
-                message = msg,
-                error = "未找到可用的目标设备"
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "pull",
+                kind = "error",
+                message = "未发现可用电脑，请确认电脑端 AirClip 已启动",
+                error = "未发现可用电脑"
             )
         }
 
         val (target, lanAddr) = resolved
+        var pullRes: AirClipNet.ClipboardPullHttpResult? = null
+
+        // 1. Tier 1: LAN direct live clipboard read (zero server hop, ~20ms)
+        if (lanAddr != null && target.lanCertFp.length == 64) {
+            val lanTry = AirClipNet.pullClipboardLan(lanAddr, target.lanCertFp, config.token)
+            if (lanTry.ok) {
+                pullRes = lanTry
+            }
+        }
+
+        // 2. Tier 2: WAN live clipboard pull via VPS WebSocket -> HTTP memory handoff
+        if (pullRes == null && serverBase.isNotEmpty()) {
+            pullRes = AirClipNet.pullClipboardRelay(
+                serverUrl = serverBase,
+                token = config.token,
+                fromDeviceId = config.deviceId,
+                toDeviceId = target.deviceId
+            )
+        }
+
+        if (pullRes == null || !pullRes.ok) {
+            // 3. Fallback when PC is offline: check VPS offline inbox for any manually sent clipboard/file
+            if (serverBase.isNotEmpty()) {
+                val pending = AirClipNet.pullPendingItems(context, prefs, postNotification = postNotification)
+                if (pending.pulledCount > 0) {
+                    return ClipboardActionOutcome(
+                        ok = true,
+                        direction = "pull",
+                        kind = if (pending.textCount > 0) "text" else "image",
+                        mode = "offline",
+                        targetName = target.name,
+                        textPreview = pending.lastTextPreview,
+                        message = if (pending.textCount > 0) {
+                            "电脑当前离线，已拉取收件箱中的最新剪贴板"
+                        } else {
+                            "电脑当前离线，已拉取收件箱中的 ${pending.pulledCount} 项内容"
+                        }
+                    )
+                }
+            }
+            val errMsg = when {
+                pullRes?.targetOffline == true -> "${target.name} 当前不在线，请确认电脑端 AirClip 正在运行"
+                !pullRes?.error.isNullOrBlank() -> pullRes!!.error!!
+                else -> "无法连接 ${target.name}，请确认同一 Wi-Fi 或已配置公网服务器"
+            }
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "pull",
+                kind = "error",
+                targetName = target.name,
+                message = errMsg,
+                error = errMsg
+            )
+        }
+
+        val routeLabel = routeLabel(pullRes.mode)
+        val fromName = pullRes.fromDeviceName.ifBlank { target.name }
+
+        when (pullRes.kind) {
+            "text" -> {
+                if (pullRes.body.isEmpty()) {
+                    return ClipboardActionOutcome(
+                        ok = true,
+                        direction = "pull",
+                        kind = "empty",
+                        mode = pullRes.mode,
+                        targetName = fromName,
+                        message = "$fromName 剪贴板为空"
+                    )
+                }
+                val incoming = AirClipReceiverSink.IncomingMeta(
+                    transferId = "clip_${AirClipNet.randomHex(6)}",
+                    batchId = "clip_${AirClipNet.randomHex(6)}",
+                    batchIndex = 0,
+                    batchTotal = 1,
+                    fromDeviceId = pullRes.fromDeviceId.ifBlank { target.deviceId },
+                    fromDeviceName = fromName,
+                    kind = "text",
+                    filename = pullRes.filename.ifBlank { "clipboard.txt" },
+                    mimeType = pullRes.mimeType.ifBlank { "text/plain; charset=utf-8" },
+                    size = pullRes.body.size.toLong(),
+                    mode = pullRes.mode,
+                    syncSource = "clipboard"
+                )
+                // Always write to clipboard on explicit user pull (clear echo guard dedup first).
+                EchoGuard.resetForTest()
+                val outcome = AirClipReceiverSink.receiveStream(
+                    context = context.applicationContext,
+                    prefs = prefs,
+                    meta = incoming,
+                    inputStream = ByteArrayInputStream(pullRes.body),
+                    postNotification = postNotification
+                )
+                val snippet = (outcome.textPreview ?: "").replace("\r", " ").replace("\n", " ").trim().let {
+                    if (it.length > 28) it.substring(0, 28) + "…" else it
+                }
+                return ClipboardActionOutcome(
+                    ok = outcome.ok,
+                    direction = "pull",
+                    kind = "text",
+                    mode = pullRes.mode,
+                    targetName = fromName,
+                    textPreview = outcome.textPreview,
+                    message = if (outcome.ok) "已复制电脑剪贴板（$routeLabel）：$snippet" else (outcome.error ?: "写入剪贴板失败"),
+                    error = outcome.error
+                )
+            }
+
+            "image" -> {
+                if (pullRes.body.isEmpty()) {
+                    return ClipboardActionOutcome(
+                        ok = true,
+                        direction = "pull",
+                        kind = "empty",
+                        mode = pullRes.mode,
+                        targetName = fromName,
+                        message = "$fromName 剪贴板图片为空"
+                    )
+                }
+                val incoming = AirClipReceiverSink.IncomingMeta(
+                    transferId = "clip_${AirClipNet.randomHex(6)}",
+                    batchId = "clip_${AirClipNet.randomHex(6)}",
+                    batchIndex = 0,
+                    batchTotal = 1,
+                    fromDeviceId = pullRes.fromDeviceId.ifBlank { target.deviceId },
+                    fromDeviceName = fromName,
+                    kind = "image",
+                    filename = pullRes.filename.ifBlank { "screenshot_${System.currentTimeMillis()}.png" },
+                    mimeType = pullRes.mimeType.ifBlank { "image/png" },
+                    size = pullRes.body.size.toLong(),
+                    mode = pullRes.mode,
+                    syncSource = "clipboard"
+                )
+                val outcome = AirClipReceiverSink.receiveStream(
+                    context = context.applicationContext,
+                    prefs = prefs,
+                    meta = incoming,
+                    inputStream = ByteArrayInputStream(pullRes.body),
+                    postNotification = postNotification
+                )
+                return ClipboardActionOutcome(
+                    ok = outcome.ok,
+                    direction = "pull",
+                    kind = "image",
+                    mode = pullRes.mode,
+                    targetName = fromName,
+                    savedUri = outcome.savedUri,
+                    message = if (outcome.ok) "已保存电脑截图到相册（$routeLabel）" else (outcome.error ?: "保存截图失败"),
+                    error = outcome.error
+                )
+            }
+
+            "files" -> {
+                val msg = pullRes.message ?: "电脑剪贴板当前是文件，请直接拖拽发送给手机"
+                return ClipboardActionOutcome(
+                    ok = false,
+                    direction = "pull",
+                    kind = "files",
+                    mode = pullRes.mode,
+                    targetName = fromName,
+                    message = msg,
+                    error = msg
+                )
+            }
+
+            else -> {
+                val msg = pullRes.message ?: "$fromName 剪贴板为空"
+                return ClipboardActionOutcome(
+                    ok = pullRes.kind == "empty",
+                    direction = "pull",
+                    kind = pullRes.kind,
+                    mode = pullRes.mode,
+                    targetName = fromName,
+                    message = msg,
+                    error = if (pullRes.kind == "error") msg else null
+                )
+            }
+        }
+    }
+
+    fun pushToComputer(
+        context: Context,
+        prefs: AirClipPrefs,
+        localClipboardText: String?,
+        localClipboardUri: Uri? = null,
+        preferredTargetId: String? = null
+    ): ClipboardActionOutcome {
+        val config = prefs.loadConfig()
+        if (!config.isConfigured) {
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "error",
+                message = "请先打开 AirClip 完成配对配置",
+                error = "未配置配对信息"
+            )
+        }
+
+        val text = localClipboardText.orEmpty()
+        val hasImageUri = localClipboardUri != null && isImageUri(context, localClipboardUri)
+        if (text.isBlank() && !hasImageUri) {
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "empty",
+                message = "手机剪贴板为空（无文本或图片）",
+                error = "手机剪贴板为空"
+            )
+        }
+
+        val resolved = resolveTargetAndRoute(config, prefs, preferredTargetId)
+        if (resolved == null) {
+            return ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "error",
+                message = "未发现可用电脑，请确认电脑端 AirClip 已启动",
+                error = "未发现可用电脑"
+            )
+        }
+
+        val (target, lanAddr) = resolved
+        val startMs = System.currentTimeMillis()
+        val batchId = "b_${AirClipNet.randomHex(8)}"
+
+        if (hasImageUri && localClipboardUri != null) {
+            return pushClipboardImageUri(context, prefs, config, target, lanAddr, localClipboardUri, batchId, startMs)
+        }
+
         val (bytes, streamProvider) = AirClipNet.streamTextBytes(text)
         val req = PushItemRequest(
             fromDeviceId = config.deviceId,
@@ -166,81 +345,151 @@ object AirClipClipboardSync {
 
         if (res.ok) {
             EchoGuard.recordLocalPushedClipboard(text, prefs)
-            val entry = TransferHistoryEntry(
-                id = batchId,
-                timestamp = System.currentTimeMillis(),
-                targetId = target.deviceId,
-                targetName = target.name,
-                route = res.mode,
-                fileCount = 1,
-                totalBytes = bytes.size.toLong(),
-                primaryKind = "text",
-                summary = snippet,
-                error = null,
-                durationMs = durationMs,
-                direction = "sent",
-                syncSource = "clipboard",
-                textPreview = preview,
-                savedUri = null
-            )
-            prefs.appendHistory(entry)
-            AirClipReceiverSink.broadcastHistoryUpdated(context)
-
-            val routeLabel = when (res.mode) {
-                "lan" -> "局域网直连"
-                "p2p" -> "P2P 国内直连"
-                "stream" -> "公网流式"
-                "offline" -> "离线暂存"
-                else -> "已同步"
-            }
-            val msg = if (pullSummary.pulledCount > 0) {
-                "已同步剪贴板到 ${target.name}（$routeLabel），并接收 ${pullSummary.pulledCount} 项"
-            } else {
-                "已同步剪贴板到 ${target.name}（$routeLabel）"
-            }
-            return ClipboardSyncOutcome(
-                ok = true,
-                pushed = true,
-                pushedMode = res.mode,
-                pushedTargetName = target.name,
-                pulledCount = pullSummary.pulledCount,
-                pulledTextCount = pullSummary.textCount,
-                pulledFileCount = pullSummary.fileCount,
-                message = msg
-            )
-        } else {
-            val errMsg = res.errorMessage ?: "同步剪贴板失败"
-            if (!isAutoResume) {
-                val entry = TransferHistoryEntry(
+            prefs.appendHistory(
+                TransferHistoryEntry(
                     id = batchId,
                     timestamp = System.currentTimeMillis(),
                     targetId = target.deviceId,
                     targetName = target.name,
-                    route = "failed",
+                    route = res.mode,
                     fileCount = 1,
                     totalBytes = bytes.size.toLong(),
                     primaryKind = "text",
                     summary = snippet,
-                    error = errMsg,
+                    error = null,
                     durationMs = durationMs,
                     direction = "sent",
                     syncSource = "clipboard",
                     textPreview = preview,
                     savedUri = null
                 )
-                prefs.appendHistory(entry)
-                AirClipReceiverSink.broadcastHistoryUpdated(context)
-            }
-            return ClipboardSyncOutcome(
+            )
+            AirClipReceiverSink.broadcastHistoryUpdated(context)
+            val label = routeLabel(res.mode)
+            return ClipboardActionOutcome(
+                ok = true,
+                direction = "push",
+                kind = "text",
+                mode = res.mode,
+                targetName = target.name,
+                textPreview = preview,
+                message = "已发送手机剪贴板到 ${target.name}（$label）"
+            )
+        } else {
+            val errMsg = res.errorMessage ?: "发送剪贴板失败"
+            return ClipboardActionOutcome(
                 ok = false,
-                pushed = false,
-                pulledCount = pullSummary.pulledCount,
-                pulledTextCount = pullSummary.textCount,
-                pulledFileCount = pullSummary.fileCount,
+                direction = "push",
+                kind = "error",
+                targetName = target.name,
                 message = errMsg,
                 error = errMsg
             )
         }
+    }
+
+    private fun pushClipboardImageUri(
+        context: Context,
+        prefs: AirClipPrefs,
+        config: AirClipConfig,
+        target: DeviceInfo,
+        lanAddr: String?,
+        uri: Uri,
+        batchId: String,
+        startMs: Long
+    ): ClipboardActionOutcome {
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri)?.ifBlank { "image/png" } ?: "image/png"
+        var filename = "clipboard_${System.currentTimeMillis()}.png"
+        var size = -1L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                }
+            }
+        }
+        val streamProvider: () -> InputStream = {
+            resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取剪贴板图片")
+        }
+        val req = PushItemRequest(
+            fromDeviceId = config.deviceId,
+            fromDeviceName = config.deviceName,
+            toDeviceId = target.deviceId,
+            batchId = batchId,
+            batchIndex = 0,
+            batchTotal = 1,
+            kind = "image",
+            filename = filename,
+            mimeType = mime,
+            size = size,
+            syncSource = "clipboard"
+        )
+        var res = if (lanAddr != null) {
+            AirClipNet.streamPushLan(lanAddr, target.lanCertFp, config.token, req, streamProvider) {}
+        } else {
+            AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
+        }
+        if (!res.ok && lanAddr != null && res.networkFailure && config.normalizedServerUrl().isNotEmpty()) {
+            res = AirClipNet.streamPushRelay(config.normalizedServerUrl(), config.token, req, streamProvider) {}
+        }
+        val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        return if (res.ok) {
+            prefs.appendHistory(
+                TransferHistoryEntry(
+                    id = batchId,
+                    timestamp = System.currentTimeMillis(),
+                    targetId = target.deviceId,
+                    targetName = target.name,
+                    route = res.mode,
+                    fileCount = 1,
+                    totalBytes = res.bytesTransferred.coerceAtLeast(0L),
+                    primaryKind = "image",
+                    summary = filename,
+                    error = null,
+                    durationMs = durationMs,
+                    direction = "sent",
+                    syncSource = "clipboard",
+                    textPreview = null,
+                    savedUri = uri.toString()
+                )
+            )
+            AirClipReceiverSink.broadcastHistoryUpdated(context)
+            ClipboardActionOutcome(
+                ok = true,
+                direction = "push",
+                kind = "image",
+                mode = res.mode,
+                targetName = target.name,
+                message = "已发送剪贴板图片到 ${target.name}（${routeLabel(res.mode)}）"
+            )
+        } else {
+            val errMsg = res.errorMessage ?: "发送剪贴板图片失败"
+            ClipboardActionOutcome(
+                ok = false,
+                direction = "push",
+                kind = "error",
+                targetName = target.name,
+                message = errMsg,
+                error = errMsg
+            )
+        }
+    }
+
+    private fun isImageUri(context: Context, uri: Uri): Boolean {
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+        return mime.startsWith("image/", ignoreCase = true)
+    }
+
+    private fun routeLabel(mode: String): String = when (mode) {
+        "lan" -> "局域网直连"
+        "p2p" -> "P2P 国内直连"
+        "stream" -> "公网实时"
+        "offline" -> "离线暂存"
+        else -> "已完成"
     }
 
     fun resolveTargetAndRoute(

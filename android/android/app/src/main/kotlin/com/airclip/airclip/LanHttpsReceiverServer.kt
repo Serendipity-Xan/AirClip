@@ -30,7 +30,8 @@ class LanHttpsReceiverServer(
     private val context: Context,
     private val prefs: AirClipPrefs,
     private val identity: TlsServerIdentity,
-    private val onActivity: () -> Unit
+    private val onActivity: () -> Unit,
+    private val onTransferStateChange: ((Boolean) -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: SSLServerSocket? = null
@@ -142,8 +143,13 @@ class LanHttpsReceiverServer(
                     method == "POST" && path == "/api/v1/lan/push" -> {
                         s.soTimeout = 120_000
                         onActivity()
-                        handleLanPush(headers, rawIn, rawOut)
-                        onActivity()
+                        onTransferStateChange?.invoke(true)
+                        try {
+                            handleLanPush(headers, rawIn, rawOut)
+                        } finally {
+                            onTransferStateChange?.invoke(false)
+                            onActivity()
+                        }
                     }
                     else -> {
                         sendJson(rawOut, 404, "Not Found", """{"ok":false,"error":"not found"}""")

@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const Version = "1.2.2"
+const Version = "1.3.0"
 
 // HTTP headers defined by PROTOCOL.md.
 const (
@@ -28,6 +28,7 @@ const (
 	HeaderSyncSource = "X-AirClip-Sync-Source"
 	HeaderChunkSize  = "X-AirClip-Chunk-Size"
 	HeaderChunkCount = "X-AirClip-Chunk-Count"
+	HeaderMessage    = "X-AirClip-Message"
 )
 
 // Error codes defined by PROTOCOL.md, P2P_PROTOCOL.md and server conventions.
@@ -40,6 +41,7 @@ const (
 	ErrCodeOfflineQuotaFull      = "OFFLINE_QUOTA_FULL"
 	ErrCodeReceiverTimeout       = "RECEIVER_TIMEOUT"
 	ErrCodeP2PTimeout            = "P2P_TIMEOUT"
+	ErrCodeClipboardTimeout      = "CLIPBOARD_TIMEOUT"
 	ErrCodeTransferNotFound      = "TRANSFER_NOT_FOUND"
 	ErrCodeStreamAborted         = "STREAM_ABORTED"
 	ErrCodeInternal              = "INTERNAL_ERROR"
@@ -172,6 +174,35 @@ type ErrorResponse struct {
 	OK    bool   `json:"ok"`
 	Code  string `json:"code"`
 	Error string `json:"error"`
+}
+
+// ServerConfigResponse is returned by GET/PUT /api/v1/server/config.
+type ServerConfigResponse struct {
+	OK                   bool  `json:"ok"`
+	MaxOfflineMB         int64 `json:"max_offline_mb"`
+	MinOfflineMB         int64 `json:"min_offline_mb"`
+	MaxOfflineFileBytes  int64 `json:"max_offline_file_bytes"`
+	MaxOfflineTotalBytes int64 `json:"max_offline_total_bytes"`
+	OfflineTTLSeconds    int64 `json:"offline_ttl_seconds"`
+}
+
+// ServerConfigUpdateRequest is the payload for PUT /api/v1/server/config.
+type ServerConfigUpdateRequest struct {
+	MaxOfflineMB      int64 `json:"max_offline_mb"`
+	MaxOfflineTotalMB int64 `json:"max_offline_total_mb,omitempty"`
+}
+
+// ClipboardPullRequest is the payload for POST /api/v1/clipboard/pull.
+type ClipboardPullRequest struct {
+	FromDeviceID string `json:"from_device_id"`
+	ToDeviceID   string `json:"to_device_id"`
+}
+
+// WSClipboardPullRequestMessage asks an online peer to read its current clipboard and post it back.
+type WSClipboardPullRequestMessage struct {
+	Type         string `json:"type"`
+	RequestID    string `json:"request_id"`
+	FromDeviceID string `json:"from_device_id"`
 }
 
 // WSClientMessage covers inbound WebSocket signaling frames (hello, update_lan, p2p_answer).

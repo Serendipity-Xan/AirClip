@@ -69,6 +69,35 @@ func (s *OfflineStore) SetClock(fn func() time.Time) {
 	s.now = fn
 }
 
+// Limits returns the current per-file and total offline pool byte limits.
+func (s *OfflineStore) Limits() (maxFileBytes, maxTotalBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxFileBytes, s.maxTotalBytes
+}
+
+// MaxFileBytes returns the current single-file offline limit in bytes.
+func (s *OfflineStore) MaxFileBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxFileBytes
+}
+
+// SetLimits updates per-file and total pool offline limits dynamically at runtime.
+func (s *OfflineStore) SetLimits(maxFileBytes, maxTotalBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxFileBytes > 0 {
+		s.maxFileBytes = maxFileBytes
+	}
+	if maxTotalBytes > 0 {
+		s.maxTotalBytes = maxTotalBytes
+	}
+	if s.maxTotalBytes < s.maxFileBytes {
+		s.maxTotalBytes = s.maxFileBytes
+	}
+}
+
 func (s *OfflineStore) loadAndRecover() error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -141,21 +170,22 @@ func (s *OfflineStore) Save(ctx context.Context, meta protocol.TransferMeta, bod
 		return protocol.TransferMeta{}, fmt.Errorf("invalid transfer_id %q", meta.TransferID)
 	}
 
-	// 1. Header fast-fail for per-file limit.
-	if meta.Size > s.maxFileBytes {
+	// 1. Snapshot limits, evict expired entries, and fast-fail known-size checks.
+	s.mu.Lock()
+	maxFileBytes := s.maxFileBytes
+	maxTotalBytes := s.maxTotalBytes
+	s.evictExpiredLocked()
+	if meta.Size > maxFileBytes {
+		s.mu.Unlock()
 		return protocol.TransferMeta{}, ErrOfflineTooLarge
 	}
-
-	// 2. Evict expired entries and fast-fail known-size total pool quota.
-	s.mu.Lock()
-	s.evictExpiredLocked()
-	if meta.Size >= 0 && s.totalBytes+meta.Size > s.maxTotalBytes {
+	if meta.Size >= 0 && s.totalBytes+meta.Size > maxTotalBytes {
 		s.mu.Unlock()
 		return protocol.TransferMeta{}, ErrOfflineQuotaFull
 	}
 	s.mu.Unlock()
 
-	// 3. Stream body to a temporary file with strict byte cap (maxFileBytes + 1).
+	// 2. Stream body to a temporary file with strict byte cap (maxFileBytes + 1).
 	tmpBinPath := s.binPath(meta.TransferID) + ".tmp"
 	f, err := os.OpenFile(tmpBinPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -167,7 +197,7 @@ func (s *OfflineStore) Save(ctx context.Context, meta protocol.TransferMeta, bod
 		_ = os.Remove(tmpBinPath)
 	}
 
-	limited := io.LimitReader(body, s.maxFileBytes+1)
+	limited := io.LimitReader(body, maxFileBytes+1)
 	buf := make([]byte, spoolCopyBufSize)
 	var written int64
 
@@ -179,7 +209,7 @@ func (s *OfflineStore) Save(ctx context.Context, meta protocol.TransferMeta, bod
 
 		nr, readErr := limited.Read(buf)
 		if nr > 0 {
-			if written+int64(nr) > s.maxFileBytes {
+			if written+int64(nr) > maxFileBytes {
 				cleanupTmp()
 				return protocol.TransferMeta{}, ErrOfflineTooLarge
 			}
@@ -214,11 +244,11 @@ func (s *OfflineStore) Save(ctx context.Context, meta protocol.TransferMeta, bod
 
 // CheckQuota validates declaredSize against per-file and total offline pool limits.
 func (s *OfflineStore) CheckQuota(declaredSize int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if declaredSize > s.maxFileBytes {
 		return ErrOfflineTooLarge
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.evictExpiredLocked()
 	if declaredSize >= 0 && s.totalBytes+declaredSize > s.maxTotalBytes {
 		return ErrOfflineQuotaFull
@@ -247,13 +277,13 @@ func (s *OfflineStore) CommitTempFile(meta protocol.TransferMeta, tmpBinPath str
 		_ = os.Remove(tmpBinPath)
 		return protocol.TransferMeta{}, fmt.Errorf("invalid transfer_id %q", meta.TransferID)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if written > s.maxFileBytes {
 		_ = os.Remove(tmpBinPath)
 		return protocol.TransferMeta{}, ErrOfflineTooLarge
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	s.evictExpiredLocked()
 	if s.totalBytes+written > s.maxTotalBytes {

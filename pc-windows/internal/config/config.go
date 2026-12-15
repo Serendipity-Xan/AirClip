@@ -45,6 +45,7 @@ type Config struct {
 	AutoSyncClipboardText  bool   `json:"auto_sync_clipboard_text"`
 	AutoSyncClipboardImage bool   `json:"auto_sync_clipboard_image"`
 	HotkeyEnabled          bool   `json:"hotkey_enabled"`
+	QuickSendHotkey        string `json:"quick_send_hotkey"`
 	RelayMaxThreads        int    `json:"relay_max_threads"`
 }
 
@@ -123,9 +124,10 @@ func DefaultConfig() Config {
 		CacheRetentionDays:     DefaultCacheRetentionDays,
 		CacheMaxMB:             DefaultCacheMaxMB,
 		DefaultTargetID:        "",
-		AutoSyncClipboardText:  true,
+		AutoSyncClipboardText:  false,
 		AutoSyncClipboardImage: false,
 		HotkeyEnabled:          true,
+		QuickSendHotkey:        DefaultQuickSendHotkey,
 		RelayMaxThreads:        DefaultRelayMaxThreads,
 	}
 }
@@ -166,6 +168,7 @@ func (c *Config) Normalize() {
 	if c.CacheMaxMB <= 0 {
 		c.CacheMaxMB = DefaultCacheMaxMB
 	}
+	c.QuickSendHotkey = NormalizeHotkey(c.QuickSendHotkey)
 	if c.RelayMaxThreads <= 0 {
 		c.RelayMaxThreads = DefaultRelayMaxThreads
 	} else if c.RelayMaxThreads < MinRelayMaxThreads {
@@ -185,9 +188,10 @@ func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 		SingleImageMode:        DefaultSingleImageMode,
 		CacheRetentionDays:     DefaultCacheRetentionDays,
 		CacheMaxMB:             DefaultCacheMaxMB,
-		AutoSyncClipboardText:  true,
+		AutoSyncClipboardText:  false,
 		AutoSyncClipboardImage: false,
 		HotkeyEnabled:          true,
+		QuickSendHotkey:        DefaultQuickSendHotkey,
 		RelayMaxThreads:        DefaultRelayMaxThreads,
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
@@ -195,14 +199,13 @@ func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 	}
 	var rawMap map[string]any
 	_ = json.Unmarshal(data, &rawMap)
-	_, hasAutoText := rawMap["auto_sync_clipboard_text"]
-	_, hasAutoImage := rawMap["auto_sync_clipboard_image"]
 	_, hasHotkey := rawMap["hotkey_enabled"]
+	_, hasQuickHotkey := rawMap["quick_send_hotkey"]
 	_, hasRelayThreads := rawMap["relay_max_threads"]
 
 	before := cfg
 	cfg.Normalize()
-	changed := cfg != before || !hasAutoText || !hasAutoImage || !hasHotkey || !hasRelayThreads
+	changed := cfg != before || !hasHotkey || !hasQuickHotkey || !hasRelayThreads
 	return cfg, changed, nil
 }
 

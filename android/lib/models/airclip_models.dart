@@ -275,7 +275,7 @@ class ReceiverState {
     required this.wsConnected,
     required this.lanAddr,
     required this.lanPort,
-    required this.autoSleepMinutes,
+    this.activeTransfers = 0,
     this.lastError,
   });
 
@@ -283,7 +283,7 @@ class ReceiverState {
   final bool wsConnected;
   final String lanAddr;
   final int lanPort;
-  final int autoSleepMinutes;
+  final int activeTransfers;
   final String? lastError;
 
   factory ReceiverState.stopped() => const ReceiverState(
@@ -291,7 +291,7 @@ class ReceiverState {
         wsConnected: false,
         lanAddr: '',
         lanPort: 0,
-        autoSleepMinutes: 0,
+        activeTransfers: 0,
       );
 
   factory ReceiverState.fromMap(Map<Object?, Object?> map) {
@@ -301,46 +301,75 @@ class ReceiverState {
       wsConnected: (map['ws_connected'] as bool?) ?? false,
       lanAddr: (map['lan_addr'] as String?) ?? '',
       lanPort: ((map['lan_port'] as num?) ?? 0).toInt(),
-      autoSleepMinutes: ((map['auto_sleep_minutes'] as num?) ?? 0).toInt(),
+      activeTransfers: ((map['active_transfers'] as num?) ?? 0).toInt(),
       lastError: (err != null && err.isNotEmpty) ? err : null,
     );
   }
 }
 
-class ClipboardSyncResult {
-  const ClipboardSyncResult({
+class ClipboardActionResult {
+  const ClipboardActionResult({
     required this.ok,
-    required this.pushed,
-    this.pushedMode,
-    this.pushedTargetName,
-    required this.pulledCount,
-    required this.pulledTextCount,
-    required this.pulledFileCount,
+    required this.direction,
+    required this.kind,
+    this.mode,
+    this.targetName,
+    this.textPreview,
+    this.savedUri,
     required this.message,
     this.error,
   });
 
   final bool ok;
-  final bool pushed;
-  final String? pushedMode;
-  final String? pushedTargetName;
-  final int pulledCount;
-  final int pulledTextCount;
-  final int pulledFileCount;
+  final String direction; // "pull" | "push"
+  final String kind; // "text" | "image" | "empty" | "files" | "error"
+  final String? mode;
+  final String? targetName;
+  final String? textPreview;
+  final String? savedUri;
   final String message;
   final String? error;
 
-  factory ClipboardSyncResult.fromMap(Map<Object?, Object?> map) {
+  factory ClipboardActionResult.fromMap(Map<Object?, Object?> map) {
     final err = map['error'] as String?;
-    return ClipboardSyncResult(
+    final preview = map['text_preview'] as String?;
+    final uri = map['saved_uri'] as String?;
+    return ClipboardActionResult(
       ok: (map['ok'] as bool?) ?? false,
-      pushed: (map['pushed'] as bool?) ?? false,
-      pushedMode: map['pushed_mode'] as String?,
-      pushedTargetName: map['pushed_target_name'] as String?,
-      pulledCount: ((map['pulled_count'] as num?) ?? 0).toInt(),
-      pulledTextCount: ((map['pulled_text_count'] as num?) ?? 0).toInt(),
-      pulledFileCount: ((map['pulled_file_count'] as num?) ?? 0).toInt(),
+      direction: (map['direction'] as String?) ?? 'pull',
+      kind: (map['kind'] as String?) ?? 'empty',
+      mode: map['mode'] as String?,
+      targetName: map['target_name'] as String?,
+      textPreview: (preview != null && preview.isNotEmpty) ? preview : null,
+      savedUri: (uri != null && uri.isNotEmpty) ? uri : null,
       message: (map['message'] as String?) ?? '',
+      error: (err != null && err.isNotEmpty) ? err : null,
+    );
+  }
+}
+
+class ServerBufferConfig {
+  const ServerBufferConfig({
+    required this.ok,
+    required this.maxOfflineMb,
+    this.minOfflineMb = 50,
+    this.maxOfflineTotalMb = 200,
+    this.error,
+  });
+
+  final bool ok;
+  final int maxOfflineMb;
+  final int minOfflineMb;
+  final int maxOfflineTotalMb;
+  final String? error;
+
+  factory ServerBufferConfig.fromMap(Map<Object?, Object?> map) {
+    final err = map['error'] as String?;
+    return ServerBufferConfig(
+      ok: (map['ok'] as bool?) ?? false,
+      maxOfflineMb: ((map['max_offline_mb'] as num?) ?? 50).toInt(),
+      minOfflineMb: ((map['min_offline_mb'] as num?) ?? 50).toInt(),
+      maxOfflineTotalMb: ((map['max_offline_total_mb'] as num?) ?? 200).toInt(),
       error: (err != null && err.isNotEmpty) ? err : null,
     );
   }
