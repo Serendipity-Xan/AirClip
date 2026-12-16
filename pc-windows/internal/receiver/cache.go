@@ -33,8 +33,10 @@ type CleanupStats struct {
 // CacheManager handles saving incoming files under %LOCALAPPDATA%\AirClip\cache\<batch_id>\
 // and enforcing retention / size limits.
 type CacheManager struct {
-	root   string
-	fileMu sync.Mutex
+	root     string
+	fileMu   sync.Mutex
+	sessions *os.Root // Only staging caches own a parent directory of private runs.
+	pruneMu  sync.Mutex
 }
 
 // NewCacheManager creates a CacheManager rooted at dir.

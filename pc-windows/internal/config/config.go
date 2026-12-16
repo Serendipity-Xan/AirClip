@@ -40,6 +40,7 @@ type Config struct {
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`
+	AllowFilePull          bool              `json:"allow_file_pull,omitempty"`
 	JoinedGroup            bool              `json:"joined_group,omitempty"`
 	ReceiveDir             string            `json:"receive_dir,omitempty"`
 	Theme                  string            `json:"theme,omitempty"`

@@ -130,16 +130,18 @@ func (a *Aggregator) cleanupLoop() {
 		case <-a.stopCh:
 			return
 		case <-a.cleanupCh:
-			cfg := a.getConfig()
-			if cfg.ReceiveDir != "" {
-				continue
-			}
-			_, _ = a.cache.Cleanup(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 		case <-ticker.C:
-			cfg := a.getConfig()
-			if cfg.ReceiveDir != "" {
-				continue
+		}
+		cfg := a.getConfig()
+		if a.cache == nil {
+			continue
+		}
+		if a.cache.sessions != nil {
+			// Zero limits mean a manual sweep, never an automatic one.
+			if cfg.CacheRetentionDays > 0 && cfg.CacheMaxMB > 0 {
+				_, _ = a.cache.PruneStaging(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 			}
+		} else if cfg.ReceiveDir == "" {
 			_, _ = a.cache.Cleanup(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 		}
 	}
@@ -419,7 +421,11 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 	if a.onDelivered != nil {
 		a.onDelivered(event)
 	}
-	a.TriggerCleanup()
+	// Deliveries never add bytes to old staging sessions. The startup and
+	// hourly sweeps cover them without rescanning on every clipboard write.
+	if a.cache != nil && a.cache.sessions == nil {
+		a.TriggerCleanup()
+	}
 }
 
 func (a *Aggregator) writeImage(path string) error {
