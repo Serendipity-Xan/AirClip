@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run only on a fresh CI Mac. Execute the mounted binary unchanged, then run
+# Run only on a fresh CI Mac. Launch the native application first, then run
 # instrumented assertions in a separate disposable bundle with the same assets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,7 +11,7 @@ for src in Sources/*.swift; do
   if [[ $src != Sources/main.swift ]]; then sources+=("$src"); fi
 done
 bin="$probe/Contents/MacOS/AirClip"
-xcrun swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 \
+xcrun swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
   "${sources[@]}" Tests/DesktopSmoke.swift -o "$bin"
 codesign --force --sign - --timestamp=none "$probe"
 "$app/Contents/MacOS/AirClip" &
