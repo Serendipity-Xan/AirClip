@@ -132,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         devices.update([])
         journal.interrupt(group: devices.group)
         guard restarts < 3 else {
+            restartWork = nil
             report(reason + " 请从菜单栏重新启动服务。", error: true)
             return
         }
@@ -157,14 +158,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         core.stop()
         guard core.running else { return .terminateNow }
         awaitingExit = true
-        let reply = { [weak self] in
-            guard let self = self, self.awaitingExit else { return }
-            self.awaitingExit = false
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        core.whenExited { DispatchQueue.main.async(execute: reply) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: reply)
+        // terminateLater runs AppKit's nested modal loop. A main-queue block
+        // cannot run if terminate() itself was called from the main queue.
+        let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(checkHelperExit(_:)),
+                          userInfo: ProcessInfo.processInfo.systemUptime + 4, repeats: true)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        RunLoop.main.add(timer, forMode: .default)
         return .terminateLater
+    }
+
+    @objc private func checkHelperExit(_ timer: Timer) {
+        let deadline = timer.userInfo as? TimeInterval ?? 0
+        guard !core.running || ProcessInfo.processInfo.systemUptime >= deadline else { return }
+        timer.invalidate()
+        guard awaitingExit else { return }
+        awaitingExit = false
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -266,7 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func report(_ text: String, error: Bool = false) {
         message = text
         isError = error
-        if error { notifications.failure(text, background: inBackground) }
+        if error && (state != nil || restarts >= 3 && restartWork == nil) {
+            notifications.failure(text, background: inBackground)
+        }
         notice += 1
         tray.button?.toolTip = "AirClip · " + text
         tray.button?.image = NSImage(systemSymbolName: error && state == nil ? "exclamationmark.triangle.fill" : "paperplane.fill",

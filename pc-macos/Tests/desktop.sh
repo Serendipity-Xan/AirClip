@@ -58,3 +58,4 @@ for i in {1..10}; do
 done
 if kill -0 "$helper" 2>/dev/null; then echo 'Orphaned helper'; exit 1; fi
 "$bin"
+echo 'Verified instrumented app exit'

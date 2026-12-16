@@ -14,6 +14,11 @@ struct DesktopSmoke {
             print("Found visible product window")
             exit(0)
         }
+        setbuf(stdout, nil)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 180) {
+            fputs("Desktop smoke exceeded 180 seconds\n", stderr)
+            _exit(2)
+        }
         let started = ProcessInfo.processInfo.systemUptime
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -128,6 +133,7 @@ struct DesktopSmoke {
         guard let pid = child, pid > 1, Darwin.kill(pid, SIGTERM) == 0 else {
             throw NSError(domain: "Desktop", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing test helper"])
         }
+        print("Stopped test helper, waiting for automatic recovery")
         try await wait("Recover from helper exit without reopening the window") {
             d.core !== oldCore && d.state?.auto == true && d.window == nil
         }
@@ -137,13 +143,14 @@ struct DesktopSmoke {
         try await wait("Reopen") { d.loaded && !d.rendering }
         try await check(d, "!!document.querySelector('#drop')")
         let recovered = d.core
-        for _ in 0..<30 {
+        for cycle in 1...30 {
             weak var view = d.web
             d.window?.close()
             try await wait("Release prior page") { view == nil && d.window == nil }
             d.showWindow()
             try await wait("Reopen page without restarting service") { d.loaded && !d.rendering }
             precondition(d.core === recovered && recovered.running)
+            if cycle % 5 == 0 { print("Verified window cycles", cycle) }
         }
     }
 }
