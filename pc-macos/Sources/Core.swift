@@ -81,8 +81,16 @@ final class Core {
     private func readLines() {
         let decoder = JSONDecoder()
         var pending = Data()
-        do {
-            while let chunk = try output.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
+        let fd = output.fileHandleForReading.fileDescriptor
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            // A pipe frame can be much smaller than the read buffer. Deliver
+            // each available fragment immediately, even if the helper goes idle.
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { break }
+            let chunk = Data(buffer.prefix(count))
+            do {
                 var start = chunk.startIndex
                 for end in chunk.indices where chunk[end] == 10 {
                     pending.append(chunk[start..<end])
@@ -97,7 +105,7 @@ final class Core {
                 pending.append(chunk[start...])
                 if pending.count >= 128 << 20 { break }
             }
-        } catch { /* EOF and I/O failure both disconnect the helper. */ }
+        }
         DispatchQueue.main.async { self.disconnected() }
     }
 

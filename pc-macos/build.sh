@@ -16,8 +16,7 @@ executable="$contents/MacOS/AirClip"
 mkdir -p "$contents"/{Helpers,MacOS,Resources}
 web="$contents/Resources/Web"
 mkdir -p "$web"
-cp ../pc-windows/cmd/airclip/{mac.html,mac.css,mac.js,desktop_shared.js,desktop_shared.css} "$web/"
-cp ../pc-windows/assets/airclip-256.png "$web/"
+python3 bundle_web.py "$web/mac.html"
 cp Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)

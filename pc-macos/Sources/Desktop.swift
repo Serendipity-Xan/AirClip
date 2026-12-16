@@ -49,6 +49,11 @@ final class DesktopView: WKWebView {
 extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private var entry: URL? { Bundle.main.url(forResource: "mac", withExtension: "html", subdirectory: "Web") }
 
+    private func isEntry(_ url: URL?) -> Bool {
+        guard let url = url, url.isFileURL, let expected = entry else { return false }
+        return url.standardizedFileURL.path == expected.standardizedFileURL.path
+    }
+
     @objc func showWindow() {
         if window == nil {
             guard let url = entry else { report("缺少界面资源，请重新安装 AirClip。", error: true); return }
@@ -106,8 +111,14 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let allowed = webView === web && action.targetFrame?.isMainFrame == true &&
-            action.request.url?.standardizedFileURL == entry?.standardizedFileURL
+            isEntry(action.request.url)
         decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === web, isEntry(webView.url), !loaded else { return }
+        // WebKit may deliver the first message before committing the file URL.
+        webView.evaluateJavaScript("typeof window.airclipUpdate === 'function' && (post('ready'), true)", completionHandler: nil)
     }
 
     func snapshot() -> Command {
@@ -150,7 +161,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let view = web, view === message.webView, message.frameInfo.isMainFrame,
-              message.frameInfo.request.url?.standardizedFileURL == entry?.standardizedFileURL,
+              isEntry(view.url), message.name == "airclip",
               let request = message.body as? Command, let op = request["op"] as? String else { return }
         let id = request["id"] as? String ?? ""
         let value = request["value"] as? String ?? ""

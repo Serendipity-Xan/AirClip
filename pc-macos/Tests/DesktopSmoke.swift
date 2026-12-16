@@ -27,6 +27,8 @@ struct DesktopSmoke {
                 print("Verified WKWebView, navigation, bridge, menu, release and reopen")
                 app.terminate(nil)
             } catch {
+                let diagnostics = try? await delegate.web?.evaluateJavaScript("[document.readyState, typeof window.airclipUpdate, document.querySelectorAll('nav button').length, document.styleSheets.length, !!document.querySelector('#drop')].join(',')")
+                print("Native state", delegate.state != nil, "bridge", delegate.loaded, "pending", delegate.rendering, "document", diagnostics as? String ?? "unavailable")
                 fputs("Desktop smoke failed: \(error.localizedDescription)\n", stderr)
                 exit(1)
             }
