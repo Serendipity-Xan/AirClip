@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,11 +28,18 @@ import (
 	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0-preview.2"
+const version = "1.6.0-preview.3"
 
 type command struct {
+	approved                             []os.FileInfo // Local only. Never decoded from a pipe message.
 	Op, ID, Kind, Target, Text, Dir, URI string
-	Paths                                []string
+	Paths, IDs                           []string
+	Whole, RetryFolder                   bool
+	LegacyTarget                         string
+	LegacyDevices                        []legacyDevice
+	LANPort, CacheDays, CacheMB          int
+	AllowFilePull                        *bool
+	SingleImageMode, BatchMode           string
 	PNG                                  []byte
 	Auto                                 bool
 }
@@ -111,10 +117,9 @@ func run(home string, input io.Reader, b *bridge) error {
 		if !filepath.IsAbs(c.ReceiveDir) {
 			c.ReceiveDir = init.Dir
 		}
+		migrateLegacyDevices(c, init)
 		c.ServerURL = ""
 		c.SendLANOnly = true
-		c.BatchMode = config.BatchModeAtomic
-		c.SingleImageMode = config.SingleImageBitmap
 	}); err != nil {
 		return errors.New("无法保存本机配置")
 	}
@@ -122,30 +127,24 @@ func run(home string, input io.Reader, b *bridge) error {
 	if err != nil {
 		return errors.New("无法初始化本机局域网证书")
 	}
-	cache, err := receiver.NewCacheManager(filepath.Join(home, "staging"))
+	cache, err := newStaging(home, store.Get().ReceiveDir)
 	if err != nil {
 		return errors.New("无法创建接收临时目录")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	app := &engine{bridge: b, store: store, ctx: ctx, refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}
-	agg := app.newReceiver(cache)
+	app.stage = cache.Root()
+	defer cache.Close()
+	agg := app.newReceiver(cache.CacheManager)
 	defer agg.Close()
 	srv, err := lan.StartServer(store.Get().LANPort, cert, store.Get, agg, store)
 	if err != nil {
 		return errors.New("局域网接收服务启动失败")
 	}
-	defer func() {
-		closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
-		defer stop()
-		_ = srv.Close(closeCtx)
-	}()
 	app.server = srv
 	srv.SetClipboardProvider(app.snapshot)
 	responder, err := lan.StartDiscoveryResponder(fmt.Sprintf(":%d", lan.DefaultDiscoveryPort), store.Get, srv.Port, cert.Fingerprint)
-	if err == nil {
-		defer responder.Close()
-	}
 	app.state()
 	if err != nil {
 		b.notice("error", "局域网发现端口被占用，请退出其他 AirClip 实例后重试")
@@ -153,7 +152,22 @@ func run(home string, input io.Reader, b *bridge) error {
 	go app.discover()
 	defer func() {
 		cancel() // unblock pending clipboard reads before closing HTTP
+		app.peerMu.Lock()
+		app.cancelWaitLocked("")
+		app.peerMu.Unlock()
+		if responder != nil {
+			_ = responder.Close()
+		}
 		app.stopTransfers()
+		closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		_ = srv.Close(closeCtx)
+		done := make(chan struct{})
+		go func() { app.workers.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-closeCtx.Done():
+		}
 	}()
 	for {
 		req, err := readCommand(reader, 128<<20)
@@ -170,10 +184,24 @@ func run(home string, input io.Reader, b *bridge) error {
 			app.send(req)
 		case "pause", "resume", "cancel":
 			app.control(req)
-		case "pair", "settings":
+		case "cancelWait":
+			app.cancelWait(req.ID)
+		case "limits", "clean":
+			app.storage(req, cache)
+			app.state()
+		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI":
+			if err := app.deviceCommand(req); err != nil {
+				b.notice("error", err.Error())
+			} else if req.Op == "rename" {
+				app.state()
+			}
+		case "pair", "settings", "clipboardSettings":
 			if err := app.configure(req); err != nil {
 				b.notice("error", err.Error())
 			}
+			app.state()
+		case "networkChanged":
+			app.networkChanged()
 			app.state()
 		case "refresh":
 			app.state()
@@ -187,19 +215,24 @@ func run(home string, input io.Reader, b *bridge) error {
 
 type engine struct {
 	*bridge
-	ctx     context.Context
-	store   *config.Store
-	server  *lan.Server
-	refresh chan struct{}
-	peerMu  sync.Mutex
-	peers   map[string]protocol.DeviceInfo
-	sending bool
-	taskMu  sync.Mutex
-	active  map[string]*tracking
-	monitor *time.Timer
-	readMu  sync.Mutex
-	seq     uint64
-	pending map[string]chan command
+	ctx               context.Context
+	store             *config.Store
+	server            *lan.Server
+	refresh           chan struct{}
+	peerMu            sync.Mutex
+	peers, discovered map[string]protocol.DeviceInfo
+	recent            map[string]seenPeer
+	discoveryEpoch    uint64
+	stage             string
+	workers           sync.WaitGroup
+	waiting           *pendingSend
+	sending           bool
+	taskMu            sync.Mutex
+	active            map[string]*tracking
+	monitor           *time.Timer
+	readMu            sync.Mutex
+	seq               uint64
+	pending           map[string]chan command
 }
 
 // The same receiver wrapper is used by the app and the loopback integration tests.
@@ -217,16 +250,15 @@ func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
 
 func (a *engine) state() {
 	c := a.store.Get()
-	addr := ""
-	if addrs := lan.LocalLANAddrs(a.server.Port()); len(addrs) > 0 {
-		addr = addrs[0]
-	}
-	png, err := qr.EncodePNG(qr.BuildPairURI(c, addr, a.server.CertFingerprint()), 512)
+	uri, ready := a.pairURI(c)
+	png, err := qr.EncodePNG(uri, 512)
 	if err != nil {
 		a.notice("error", "无法生成配对码")
 		return
 	}
-	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version, "lanReady": addr != ""})
+	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version, "lanReady": ready,
+		"lanPort": c.LANPort, "activePort": a.server.Port(), "cacheDays": c.CacheRetentionDays, "cacheMB": c.CacheMaxMB,
+		"allowFilePull": c.AllowFilePull, "batchMode": c.BatchMode, "singleImageMode": c.SingleImageMode})
 }
 
 // Import only the group secret. The Windows identity, relay and default peer
@@ -249,9 +281,31 @@ func pairingToken(raw string) (string, error) {
 }
 
 func (a *engine) configure(req command) error {
+	if req.Op == "clipboardSettings" {
+		if req.BatchMode != "" && req.BatchMode != config.BatchModeAtomic && req.BatchMode != config.BatchModeImmediate || req.SingleImageMode != "" && req.SingleImageMode != config.SingleImageBitmap && req.SingleImageMode != config.SingleImageFile {
+			return errors.New("剪贴板写入方式无效")
+		}
+		if _, err := a.store.Update(func(c *config.Config) {
+			if req.AllowFilePull != nil {
+				c.AllowFilePull = *req.AllowFilePull
+			}
+			if req.BatchMode != "" {
+				c.BatchMode = req.BatchMode
+			}
+			if req.SingleImageMode != "" {
+				c.SingleImageMode = req.SingleImageMode
+			}
+		}); err != nil {
+			return errors.New("无法保存剪贴板设置")
+		}
+		return nil
+	}
 	if req.Op == "settings" {
 		if !filepath.IsAbs(req.Dir) || os.MkdirAll(req.Dir, 0700) != nil {
 			return errors.New("接收目录不可用，请重新选择")
+		}
+		if err := checkReceiveDir(a.store.Path(), req.Dir); err != nil {
+			return err
 		}
 		if _, err := a.store.Update(func(c *config.Config) { c.ReceiveDir = req.Dir; c.DisableClipboardWrite = !req.Auto }); err != nil {
 			return errors.New("无法保存接收设置")
@@ -274,13 +328,17 @@ func (a *engine) configure(req command) error {
 	}
 	if _, err = a.store.Update(func(c *config.Config) {
 		if c.Token != token {
-			c.Routes = nil
+			clearGroupDevices(c)
+			c.AllowFilePull = false
 		}
 		c.Token = token
 		c.JoinedGroup = true
 	}); err != nil {
 		return errors.New("未能保存设备组")
 	}
+	a.cancelWaitLocked("")
+	a.discoveryEpoch++
+	a.recent = nil
 	_ = a.emit(event{"event": "paired"})
 	a.updatePeers(nil)
 	a.wake()
@@ -297,63 +355,94 @@ func (a *engine) discover() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
-		c := a.store.Get()
-		peers := lan.DiscoverPeers(a.ctx, c.Token, lan.DefaultDiscoveryPort, 650*time.Millisecond)
 		a.peerMu.Lock()
-		if a.ctx.Err() == nil && c.Token == a.store.Get().Token {
-			a.updatePeers(peers)
+		c, epoch := a.store.Get(), a.discoveryEpoch
+		hints := make([]protocol.DeviceInfo, 0, len(a.peers))
+		for id := range a.peers {
+			if p, ok := a.livePeerLocked(id); ok {
+				hints = append(hints, p)
+			}
+		}
+		a.peerMu.Unlock()
+		peers := lan.DiscoverPeersWithHints(a.ctx, c.Token, lan.DefaultDiscoveryPort, 650*time.Millisecond, hints)
+		a.peerMu.Lock()
+		a.acceptDiscoveryLocked(epoch, c.Token, peers)
+		// Faster scans are confined to the single, time-limited pending send.
+		var retry <-chan time.Time
+		if a.waiting != nil {
+			retry = time.After(500 * time.Millisecond)
 		}
 		a.peerMu.Unlock()
 		select {
 		case <-a.ctx.Done():
 			return
 		case <-a.refresh:
+		case <-retry:
 		case <-ticker.C:
 		}
 	}
 }
-func (a *engine) updatePeers(peers []protocol.DeviceInfo) {
-	c := a.store.Get()
-	a.peers = make(map[string]protocol.DeviceInfo)
-	devices := make([]event, 0, len(peers))
-	sort.Slice(peers, func(i, j int) bool { return peers[i].DeviceID < peers[j].DeviceID })
-	for _, p := range peers {
-		if p.DeviceID == "" || p.DeviceID == c.DeviceID || c.Hidden(p.DeviceID) || p.LANCertFP == "" {
-			continue
-		}
-		p.LANOnly = true
-		a.peers[p.DeviceID] = p
-		devices = append(devices, event{"id": p.DeviceID, "name": p.DisplayName(), "platform": p.Platform})
+func retryTypeMatches(req command) bool {
+	if len(req.Paths) != 1 {
+		return false
 	}
-	_ = a.emit(event{"event": "devices", "devices": devices})
+	fi, err := os.Lstat(req.Paths[0])
+	return err == nil && (fi.Mode().IsRegular() && !req.RetryFolder || fi.IsDir() && req.RetryFolder)
 }
-func (a *engine) send(req command) {
-	a.peerMu.Lock()
-	defer a.peerMu.Unlock()
-	p, ok := a.peers[req.Target]
-	if !ok {
-		a.rejected(req, req.Target, "设备未在线，请打开手机 AirClip 首页并刷新")
-		return
-	}
-	if a.sending {
-		a.notice("error", "请等待当前发送完成")
-		return
-	}
+
+func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 	a.sending = true
+	a.workers.Add(1)
 	go func() {
+		defer a.workers.Done()
 		a.notice("status", "正在发送至 "+p.DisplayName()+"…")
 		s := sender.New(a.store.Network, a.store)
 		var count int
+		original := make(map[string]string)
 		s.OnTask = func(t *transfer.Task, kind, path string) {
 			count++
+			if src, ok := original[path]; ok {
+				path = src
+			}
 			a.track(transferID(), t, p.DeviceID, kind, path)
+			if count == 1 && req.ID != "" {
+				_ = a.emit(event{"event": "retried", "id": req.ID})
+			}
 		}
 		var err error
 		var res sender.PushResult
 		switch req.Kind {
 		case "files":
-			if err = validateFiles(req.Paths); err == nil {
-				res, err = s.SendRegularFiles(a.ctx, p, req.Paths, protocol.SyncSourceShare)
+			paths := req.Paths
+			if req.ID != "" && !retryTypeMatches(req) {
+				err = errors.New("源文件类型已改变")
+				break
+			}
+			var cleanup func() error
+			if req.Op == "pull" {
+				if !publicSelection(a.stage, paths) || !readableSelection(paths) {
+					err = errors.New("无法读取文件")
+				}
+			} else {
+				paths, cleanup, err = prepareFilesIn(a.ctx, req.Paths, a.stage)
+				for i, path := range paths {
+					if path != req.Paths[i] {
+						original[path] = req.Paths[i]
+					}
+				}
+			}
+			if err == nil && a.ctx.Err() != nil {
+				err = a.ctx.Err()
+			}
+			if err == nil {
+				if req.Op == "pull" {
+					res, err = s.SendSelectedFiles(a.ctx, p, paths, protocol.SyncSourceShare, req.approved)
+				} else {
+					res, err = s.SendRegularFiles(a.ctx, p, paths, protocol.SyncSourceShare)
+				}
+			}
+			if cleanup != nil && cleanup() != nil {
+				defer a.notice("error", "临时 ZIP 未能清除，请稍后在存储设置中清理旧缓存。")
 			}
 		case "text":
 			res, err = s.SendText(a.ctx, p, req.Text, protocol.SyncSourceClipboard)
@@ -367,10 +456,14 @@ func (a *engine) send(req command) {
 		a.sending = false
 		a.peerMu.Unlock()
 		switch {
-		case errors.Is(err, transfer.ErrCancelled):
+		case errors.Is(err, transfer.ErrCancelled), errors.Is(err, context.Canceled):
 			a.notice("status", "已取消发送")
 		case count == 0:
-			a.rejected(req, p.DisplayName(), "无法读取发送内容，请检查源文件或剪贴板")
+			msg := "无法读取发送内容，请检查源文件或剪贴板"
+			if req.Kind == "files" {
+				msg = "文件或文件夹准备失败，请检查读取权限、链接和临时磁盘空间"
+			}
+			a.rejected(req, p.DisplayName(), msg)
 		case err != nil:
 			a.notice("error", sendFailure)
 		case res.Count < count:

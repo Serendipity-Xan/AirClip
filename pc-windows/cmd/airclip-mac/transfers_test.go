@@ -235,6 +235,72 @@ func TestCancelBlockedLANReadAndClipboardPull(t *testing.T) {
 	}
 }
 
+func TestBatchControlsUseLocalInstances(t *testing.T) {
+	a, ch := testEngine(t)
+	batch := transferID()
+	track := func(id, peer string, idx int, sending bool) (*transfer.Task, event) {
+		job := transfer.Begin(batch, idx, 4, "sample", "phone", 10, sending)
+		job.Route("lan")
+		a.track(id, job, peer, "file", "")
+		return job, ch.phase(t, "running")
+	}
+	first, e1 := track("one", "peer", 0, true)
+	second, e2 := track("two", "peer", 1, true)
+	other, e3 := track("other", "second-peer", 2, true)
+	incoming, e4 := track("receive", "peer", 3, false)
+	if e1["batch"] == "" || e1["batch"] == batch || e1["batch"] != e2["batch"] || e1["batch"] == e3["batch"] || e1["batch"] == e4["batch"] || e2["index"] != float64(1) || e2["total"] != float64(4) || e2["route"] != "lan" {
+		t.Fatal("invalid or ambiguous local batches", e1, e2, e3, e4)
+	}
+	a.control(command{Op: "pause", IDs: []string{"one", "two", "missing", "one"}, Whole: true})
+	ch.phase(t, "paused")
+	ch.phase(t, "paused")
+	if other.State() != transfer.Running || incoming.State() != transfer.Running || first.State() != transfer.Paused || second.State() != transfer.Paused {
+		t.Fatal("wrong batch was paused")
+	}
+	a.control(command{Op: "resume", IDs: []string{"two"}})
+	if ch.phase(t, "running")["id"] != "two" || first.State() != transfer.Paused {
+		t.Fatal("detail resumed siblings")
+	}
+	a.control(command{Op: "cancel", ID: "one", IDs: []string{"other"}})
+	if first.State() != transfer.Paused || other.State() != transfer.Running {
+		t.Fatal("accepted ambiguous selection")
+	}
+	second.Finish(true)
+	a.report(false)
+	ch.phase(t, "success")
+	replacement, _ := track("retry", "peer", 1, true)
+	a.control(command{Op: "cancel", IDs: []string{"one", "two"}, Whole: true})
+	if ch.phase(t, "cancelled")["id"] != "one" || replacement.State() != transfer.Running || second.State() != transfer.Done {
+		t.Fatal("stale cancel changed replacement or completed task")
+	}
+}
+
+func TestFailureCategoriesDoNotLeakPrivateDetails(t *testing.T) {
+	for input, expected := range map[string]string{"deadline exceeded": "超时", "no space left": "空间", "证书": "安全连接", "permission denied": "权限", "other": "发送未完成"} {
+		msg := failureMessage(input+" /Users/private/file.txt", true)
+		if strings.Contains(msg, "private") || !strings.Contains(msg, expected) {
+			t.Errorf("bad category for %s", input)
+		}
+	}
+}
+
+func TestRejectedRetryPreservesOriginal(t *testing.T) {
+	a, ch := testEngine(t)
+	req := command{Kind: "files", Target: "android", Paths: []string{filepath.Join(t.TempDir(), "missing.zip")}}
+	const why = "等待目标设备上线超时（15 秒），未发送"
+	a.rejected(req, "设备", why)
+	if ev := ch.phase(t, "failed"); ev["message"] != why || ev["target"] != req.Target || ev["path"] != req.Paths[0] {
+		t.Fatal("lost original failure metadata", ev)
+	}
+	ch.next(t, "error")
+	req.ID = "record-id"
+	a.rejected(req, "设备", why)
+	if ev := ch.next(t, "retryRejected"); ev["id"] != req.ID {
+		t.Fatal("failed to release retried record", ev)
+	}
+	ch.next(t, "error")
+}
+
 func TestInstanceControlAndProgress(t *testing.T) {
 	a, ch := testEngine(t)
 	id, batch := transferID(), transferID()
