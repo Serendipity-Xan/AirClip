@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -64,6 +65,13 @@ func VerifyReplySig(token, nonceHex, deviceID, certFP, gotSig string) bool {
 // broadcast addresses, verifies each reply's nonce and HMAC signature in constant time,
 // and returns discovered DeviceInfo entries. Callers should filter out their own DeviceID.
 func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Duration) []protocol.DeviceInfo {
+	return DiscoverPeersWithHints(ctx, token, port, timeout, nil)
+}
+
+// DiscoverPeersWithHints also sends the discovery packet directly to recently
+// discovered group members on local private subnets where Wi-Fi may suppress
+// broadcasts. Hints are destinations only; every result needs a fresh reply.
+func DiscoverPeersWithHints(ctx context.Context, token string, port int, timeout time.Duration, hints []protocol.DeviceInfo) []protocol.DeviceInfo {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil
@@ -81,6 +89,33 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 		return nil
 	}
 
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	initialUSB := currentUSBNetwork()
+	targets := discoveryTargetAddrs(port, initialUSB, hints)
+	peersByID := discoverAt(ctx, token, deadline, targets)
+
+	// Recheck after the receive window: the cable may have been unplugged.
+	out := make([]protocol.DeviceInfo, 0, len(peersByID))
+	var usb usbNetwork
+	if len(peersByID) > 0 {
+		usb = currentUSBNetwork()
+	}
+	for _, p := range peersByID {
+		p.LANAddrs = usb.preferPeers(p.LANAddrs, initialUSB)
+		if len(p.LANAddrs) != 0 {
+			out = append(out, *p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].DeviceID < out[j].DeviceID
+	})
+	return out
+}
+
+func discoverAt(ctx context.Context, token string, deadline time.Time, targets []*net.UDPAddr) map[string]*protocol.DeviceInfo {
 	var nonceBytes [8]byte
 	if _, err := rand.Read(nonceBytes[:]); err != nil {
 		return nil
@@ -94,32 +129,39 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 	}
 	defer conn.Close()
 
-	deadline := time.Now().Add(timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.SetReadDeadline(time.Now())
-		case <-stopWatch:
+	// A peer (including this device) replying immediately says nothing about
+	// the others. Retry once halfway through the same receive window, keeping
+	// the socket and nonce so late replies from the first send still count.
+	now := time.Now()
+	if !now.Before(deadline) || conn.SetWriteDeadline(deadline) != nil {
+		return nil
+	}
+	send := func(until time.Time) bool {
+		if ctx.Err() != nil || conn.SetReadDeadline(until) != nil {
+			return false
 		}
-	}()
-
-	initialUSB := currentUSBNetwork()
-	for _, target := range discoveryTargetAddrs(port, initialUSB) {
-		_, _ = conn.WriteTo(packet, target)
+		for _, target := range targets {
+			_, _ = conn.WriteTo(packet, target)
+		}
+		return true
 	}
+	if !send(now.Add(deadline.Sub(now) / 2)) {
+		return nil
+	}
+	retried := false
 
 	peersByID := make(map[string]*protocol.DeviceInfo)
 	buf := make([]byte, 4096)
 	for {
 		n, remoteAddr, err := conn.ReadFrom(buf)
 		if err != nil {
+			if !retried && errors.Is(err, os.ErrDeadlineExceeded) && time.Now().Before(deadline) && send(deadline) {
+				retried = true
+				continue
+			}
 			break
 		}
 		var reply protocol.DiscoveryReply
@@ -173,22 +215,7 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 		}
 	}
 
-	// Recheck after the receive window: the cable may have been unplugged.
-	out := make([]protocol.DeviceInfo, 0, len(peersByID))
-	var usb usbNetwork
-	if len(peersByID) > 0 {
-		usb = currentUSBNetwork()
-	}
-	for _, p := range peersByID {
-		p.LANAddrs = usb.preferPeers(p.LANAddrs, initialUSB)
-		if len(p.LANAddrs) != 0 {
-			out = append(out, *p)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].DeviceID < out[j].DeviceID
-	})
-	return out
+	return peersByID
 }
 
 func (usb usbNetwork) preferPeers(addrs []string, initial usbNetwork) []string {
@@ -208,7 +235,7 @@ func (usb usbNetwork) preferPeers(addrs []string, initial usbNetwork) []string {
 	return addrs
 }
 
-func discoveryTargetAddrs(port int, usb usbNetwork) []*net.UDPAddr {
+func discoveryTargetAddrs(port int, usb usbNetwork, hints []protocol.DeviceInfo) []*net.UDPAddr {
 	seen := make(map[string]struct{})
 	var out []*net.UDPAddr
 	addIP := func(ip net.IP) {
@@ -256,6 +283,9 @@ func discoveryTargetAddrs(port int, usb usbNetwork) []*net.UDPAddr {
 				for i := 0; i < net.IPv4len; i++ {
 					bcast[i] = ip4[i] | ^ipNet.Mask[i]
 				}
+				for _, ip := range localHintIPs(ipNet, bcast, hints) {
+					addIP(ip)
+				}
 				if bcast.Equal(ip4) {
 					continue
 				}
@@ -266,6 +296,26 @@ func discoveryTargetAddrs(port int, usb usbNetwork) []*net.UDPAddr {
 
 	// Include loopback so loopback-bound responders (such as unit tests or local emulators) reply too.
 	addIP(net.IPv4(127, 0, 0, 1))
+	return out
+}
+
+// Only use literal, on-link private IPv4 addresses. The advertised HTTPS
+// port is unrelated to the UDP port and must never be used for discovery.
+func localHintIPs(local *net.IPNet, broadcast net.IP, hints []protocol.DeviceInfo) []net.IP {
+	var out []net.IP
+	network := local.IP.Mask(local.Mask)
+	for _, peer := range hints {
+		for _, addr := range peer.LANAddrs {
+			ap, err := netip.ParseAddrPort(addr)
+			if err != nil || ap.Port() == 0 || !ap.Addr().Is4() || !ap.Addr().IsPrivate() {
+				continue
+			}
+			ip := net.IP(ap.Addr().AsSlice())
+			if local.Contains(ip) && !ip.Equal(local.IP) && !ip.Equal(network) && !ip.Equal(broadcast) {
+				out = append(out, ip)
+			}
+		}
+	}
 	return out
 }
 
