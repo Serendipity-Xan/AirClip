@@ -14,11 +14,15 @@ struct DesktopSmoke {
             print("Found visible product window")
             exit(0)
         }
+        let started = ProcessInfo.processInfo.systemUptime
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
         Task { @MainActor in
             do {
+                try await wait("Initial window and bridge") { delegate.loaded && delegate.state != nil && !delegate.rendering }
+                let cold = ProcessInfo.processInfo.systemUptime
+                print("Instrumented launch to first native and web state (ms):", Int((cold - started) * 1000))
                 try await exercise(delegate)
                 print("Verified WKWebView, navigation, bridge, menu, release and reopen")
                 app.terminate(nil)
@@ -69,6 +73,7 @@ struct DesktopSmoke {
         }
         try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'theme',value:'dark'}); true")
         try await wait("Theme bridge") { d.theme == "dark" && !d.rendering }
+        try await check(d, "document.documentElement.classList.contains('dark')")
         try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'auto',value:'false'}); true")
         try await wait("Swift -> Go settings round trip") { d.state?.auto == false && !d.rendering }
         let oldCore = d.core
@@ -77,6 +82,23 @@ struct DesktopSmoke {
         try await wait("Web view should be deallocated") { previousView == nil && d.window == nil }
         d.saveSettings(auto: true)
         try await wait("Background Go response") { d.state?.auto == true && d.core === oldCore }
+        print("Instrumented application after window release, parent + helper RSS (KiB) and CPU sample:")
+        fflush(stdout)
+        let sample = Process()
+        sample.executableURL = URL(fileURLWithPath: "/bin/ps")
+        sample.arguments = ["-axo", "ppid=,pid=,rss=,pcpu=,comm="]
+        let pipe = Pipe()
+        sample.standardOutput = pipe
+        try sample.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        sample.waitUntilExit()
+        let own = String(getpid())
+        for row in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let fields = row.split(separator: " ", maxSplits: 4)
+            if fields.count == 5 && (fields[1] == own || (fields[0] == own && fields[4].hasSuffix("airclip-core"))) {
+                print(fields[1] == own ? "AppKit" : "Go", fields[2], fields[3])
+            }
+        }
         d.showWindow()
         try await wait("Reopen") { d.loaded && !d.rendering }
         try await check(d, "!!document.querySelector('#drop')")

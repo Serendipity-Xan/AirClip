@@ -112,7 +112,12 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
 
     func snapshot() -> Command {
         let login = SMAppService.mainApp.status
-        let folder = state?.dir.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? ""
+        let folder = state?.dir.map { path -> String in
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            if path == home { return "~" }
+            if path.hasPrefix(home + "/") { return "~" + String(path.dropFirst(home.count)) }
+            return URL(fileURLWithPath: path).lastPathComponent
+        } ?? ""
         let lan = state?.lanReady == true
         return ["name": state?.name ?? "AirClip", "version": state?.version ?? "", "server": false,
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qr != nil,

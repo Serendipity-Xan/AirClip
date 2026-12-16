@@ -65,11 +65,42 @@ func main() {
 	}
 }
 
+// Keep the idle pipe buffer small even after a very large screenshot. Scanner
+// would retain the largest base64 line and its entire allocation until exit.
+func readCommand(r *bufio.Reader, limit int) (command, error) {
+	var req command
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(line)+len(part) > limit {
+			return command{}, bufio.ErrTooLong
+		}
+		if err == bufio.ErrBufferFull {
+			line = append(line, part...)
+			continue
+		}
+		if err != nil {
+			if err == io.EOF && len(line)+len(part) != 0 {
+				return command{}, io.ErrUnexpectedEOF
+			}
+			return command{}, err
+		}
+		if line == nil {
+			line = part
+		} else {
+			line = append(line, part...)
+		}
+		if json.Unmarshal(line, &req) != nil {
+			return command{}, nil // A malformed line must not execute a partial command.
+		}
+		return req, nil
+	}
+}
+
 func run(home string, input io.Reader, b *bridge) error {
-	scan := bufio.NewScanner(input)
-	scan.Buffer(make([]byte, 65536), 128<<20)
-	var init command
-	if !scan.Scan() || json.Unmarshal(scan.Bytes(), &init) != nil || init.Op != "init" || !filepath.IsAbs(init.Dir) {
+	reader := bufio.NewReaderSize(input, 65536)
+	init, err := readCommand(reader, 128<<20)
+	if err != nil || init.Op != "init" || !filepath.IsAbs(init.Dir) {
 		return errors.New("启动参数无效")
 	}
 	store, err := config.NewStore(filepath.Join(home, "config.json"), "")
@@ -124,11 +155,13 @@ func run(home string, input io.Reader, b *bridge) error {
 		cancel() // unblock pending clipboard reads before closing HTTP
 		app.stopTransfers()
 	}()
-	for scan.Scan() {
-		var req command
-		if json.Unmarshal(scan.Bytes(), &req) != nil {
-			b.notice("error", "无法识别操作")
-			continue
+	for {
+		req, err := readCommand(reader, 128<<20)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return errors.New("操作数据过大或连接中断，请重新打开 AirClip")
 		}
 		switch req.Op {
 		case "clipboard":
@@ -150,10 +183,6 @@ func run(home string, input io.Reader, b *bridge) error {
 			b.notice("error", "未知操作")
 		}
 	}
-	if scan.Err() != nil {
-		return errors.New("操作数据过大或连接中断，请重新打开 AirClip")
-	}
-	return nil
 }
 
 type engine struct {

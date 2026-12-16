@@ -11,7 +11,7 @@ for src in Sources/*.swift; do
   if [[ $src != Sources/main.swift ]]; then sources+=("$src"); fi
 done
 bin="$probe/Contents/MacOS/AirClip"
-xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 \
+xcrun swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 \
   "${sources[@]}" Tests/DesktopSmoke.swift -o "$bin"
 codesign --force --sign - --timestamp=none "$probe"
 "$app/Contents/MacOS/AirClip" &
