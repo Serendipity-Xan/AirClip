@@ -434,11 +434,11 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 			<-interrupted
 		}
 	}()
-	body := &checkedBody{Reader: task.Reader(ctx, r.Body), remaining: meta.Size, task: task, ctx: ctx}
+	body := &checkedBody{Reader: r.Body, remaining: meta.Size, task: task, ctx: ctx, controller: http.NewResponseController(w)}
 	written, err := s.ingestor.Ingest(meta, body)
 	task.Finish(err == nil)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: err.Error()})
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: "接收中断，请检查接收目录或网络"})
 		return
 	}
 
@@ -453,13 +453,27 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 // Unknown sizes are valid for streamed Android content URIs.
 type checkedBody struct {
 	io.Reader
-	remaining int64
-	task      *transfer.Task
-	ctx       context.Context
+	remaining  int64
+	task       *transfer.Task
+	ctx        context.Context
+	controller *http.ResponseController
+	deadline   time.Time
 }
 
 func (b *checkedBody) Read(p []byte) (int, error) {
+	if err := b.task.Wait(b.ctx); err != nil {
+		return 0, err
+	}
+	// Renew a bounded idle deadline, never a total file transfer deadline.
+	if time.Until(b.deadline) < defaultMultipartIdleTimeout/2 {
+		b.deadline = time.Now().Add(defaultMultipartIdleTimeout)
+		_ = b.controller.SetReadDeadline(b.deadline)
+		if err := b.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := b.Reader.Read(p)
+	b.task.Add(int64(n))
 	if b.remaining >= 0 {
 		b.remaining -= int64(n)
 		if b.remaining < 0 || (err == io.EOF && b.remaining != 0) {
@@ -604,13 +618,13 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 	if cached, ok := s.ingestor.(CachedFileIngestor); ok {
 		f, absPath, err = cached.CreateCacheFile(meta.BatchID, meta.Filename)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "CREATE_CACHE_FAILED", Error: err.Error()})
+			writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "CREATE_CACHE_FAILED", Error: "无法创建接收缓存"})
 			return
 		}
 	} else {
 		f, err = os.CreateTemp("", "airclip-lan-mp-*")
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "CREATE_TEMP_FAILED", Error: err.Error()})
+			writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "CREATE_TEMP_FAILED", Error: "无法创建临时文件"})
 			return
 		}
 		absPath = f.Name()
@@ -620,7 +634,7 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 	if err := f.Truncate(meta.Size); err != nil {
 		_ = f.Close()
 		_ = os.Remove(absPath)
-		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "PREALLOC_FAILED", Error: err.Error()})
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "PREALLOC_FAILED", Error: "无法预分配文件空间"})
 		return
 	}
 
@@ -737,6 +751,7 @@ func (s *Server) handleMultipartChunk(w http.ResponseWriter, r *http.Request, tr
 		}
 	}()
 
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(defaultMultipartIdleTimeout))
 	n, readErr := io.ReadFull(r.Body, buf)
 	if readErr != nil || int64(n) != expectedLen {
 		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{
@@ -767,7 +782,7 @@ func (s *Server) handleMultipartChunk(w http.ResponseWriter, r *http.Request, tr
 	nw, werr := sess.file.WriteAt(buf[:n], offset)
 	sess.fileMu.RUnlock()
 	if werr != nil || int64(nw) != expectedLen {
-		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "WRITE_FAILED", Error: fmt.Sprintf("write chunk %d failed: %v", chunkIdx, werr)})
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "WRITE_FAILED", Error: "分片写入失败"})
 		return
 	}
 
@@ -833,7 +848,7 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request,
 	sess.fileMu.Unlock()
 	if closeErr != nil {
 		_ = os.Remove(sess.filePath)
-		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "COMPLETE_FAILED", Error: closeErr.Error()})
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "COMPLETE_FAILED", Error: "接收文件关闭失败"})
 		return
 	}
 
@@ -853,7 +868,7 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request,
 	}
 	if deliverErr != nil {
 		_ = os.Remove(sess.filePath)
-		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: deliverErr.Error()})
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: "接收失败，请检查接收目录"})
 		return
 	}
 

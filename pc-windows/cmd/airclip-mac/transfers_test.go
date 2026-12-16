@@ -172,6 +172,69 @@ func (ch events) phase(t *testing.T, phase string) event {
 	}
 }
 
+func TestCancelBlockedLANReadAndClipboardPull(t *testing.T) {
+	a, ch := testEngine(t)
+	self, client := listen(t, a)
+	ch.next(t, "state")
+	cfg := a.store.Get()
+	makeRequest := func(method, endpoint string, body io.Reader) *http.Request {
+		req, err := http.NewRequestWithContext(t.Context(), method, "https://"+self.LANAddrs[0]+"/api/v1/lan/"+endpoint, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		req.Header.Set(protocol.HeaderFromID, "phone")
+		return req
+	}
+	// A slow writer leaves the server blocked inside a socket read. Cancel
+	// locally and require the server to finish before closing the writer.
+	r, w := io.Pipe()
+	defer w.Close()
+	req := makeRequest("POST", "push", r)
+	req.Header.Set(protocol.HeaderKind, protocol.KindFile)
+	req.Header.Set(protocol.HeaderBatchID, transferID())
+	req.Header.Set(protocol.HeaderSize, "2048")
+	resp := make(chan *http.Response, 1)
+	go func() { res, _ := client.Do(req); resp <- res }()
+	if _, err := w.Write([]byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	ev := ch.phase(t, "running")
+	a.control(command{Op: "cancel", ID: ev["id"].(string)})
+	ch.phase(t, "cancelled")
+	select {
+	case result := <-resp:
+		if result != nil {
+			result.Body.Close()
+			if result.StatusCode < 400 {
+				t.Fatal("partial file acknowledged")
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked socket did not unblock")
+	}
+	if files, err := os.ReadDir(cfg.ReceiveDir); err != nil || len(files) != 0 {
+		t.Fatal("partial data published")
+	}
+	pull := makeRequest("GET", "clipboard", nil)
+	go func() { res, _ := client.Do(pull); resp <- res }()
+	read := ch.next(t, "read")
+	a.reply(command{ID: read["id"].(string), Kind: "text", Text: "a private message"})
+	res := <-resp
+	if res == nil {
+		t.Fatal("clipboard request failed")
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil || string(b) != "a private message" {
+		t.Fatal("clipboard mismatch")
+	}
+	history := ch.phase(t, "success")
+	if history["text"] != nil || history["target"] != "phone" || history["size"] != float64(len(b)) {
+		t.Fatal("unexpected clipboard metadata", history)
+	}
+}
+
 func TestInstanceControlAndProgress(t *testing.T) {
 	a, ch := testEngine(t)
 	id, batch := transferID(), transferID()

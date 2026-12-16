@@ -324,7 +324,7 @@ func (a *engine) send(req command) {
 		switch req.Kind {
 		case "files":
 			if err = validateFiles(req.Paths); err == nil {
-				res, err = s.SendFiles(a.ctx, p, req.Paths, protocol.SyncSourceShare)
+				res, err = s.SendRegularFiles(a.ctx, p, req.Paths, protocol.SyncSourceShare)
 			}
 		case "text":
 			res, err = s.SendText(a.ctx, p, req.Text, protocol.SyncSourceClipboard)

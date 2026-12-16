@@ -472,6 +472,15 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 		return PushResult{}, err
 	}
 
+	return s.SendRegularFiles(ctx, target, resolved, syncSource)
+}
+
+// SendRegularFiles accepts an explicit file selection. Preserve path whitespace
+// and case on case-sensitive volumes and never expand a folder on retry.
+func (s *Sender) SendRegularFiles(ctx context.Context, target protocol.DeviceInfo, resolved []string, syncSource string) (PushResult, error) {
+	if len(resolved) == 0 {
+		return PushResult{}, errors.New("未选择文件")
+	}
 	batchID := generateBatchID()
 	normSource := protocol.NormalizeSyncSource(syncSource)
 
@@ -480,6 +489,9 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 		info, err := relaySourceInfo(filePath)
 		if err != nil {
 			return PushResult{}, fmt.Errorf("无法读取文件 %s: %w", filepath.Base(filePath), err)
+		}
+		if !info.Mode().IsRegular() {
+			return PushResult{}, errors.New("请选择普通文件")
 		}
 		filename := filepath.Base(filePath)
 		kind, mimeType := DetectKindAndMime(filename)

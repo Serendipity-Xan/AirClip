@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -17,7 +18,9 @@ func TestFailureSurvivesAnotherBatch(t *testing.T) {
 	task.Finish(false)
 	Begin("other", 0, 1, "other", "peer", 5, true).Finish(true)
 	rows := Snapshot()
-	if len(rows) == 0 || rows[0].Note != "离线" || rows[0].Fallback == "" || !rows[0].Retryable || rows[0].Bytes != 100 {
+	// Two consecutive batches can share the same clock tick on Windows.
+	i := slices.IndexFunc(rows, func(v View) bool { return v.ID == task.v.ID })
+	if i < 0 || rows[i].Note != "离线" || rows[i].Fallback == "" || !rows[i].Retryable || rows[i].Bytes != 100 {
 		t.Fatal(rows)
 	}
 	if err := Resolve(task.v.ID, "retry"); err != nil {

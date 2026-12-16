@@ -124,8 +124,8 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 		if v.Size < 0 {
 			v.Size = v.Bytes
 		}
-		if !v.Started.IsZero() && v.Bytes > 0 {
-			v.Speed = int64(float64(v.Bytes) / time.Since(v.Started).Seconds())
+		if elapsed := v.Finished.Sub(v.Started); elapsed > 0 && v.Bytes > 0 {
+			v.Speed = int64(float64(v.Bytes) / elapsed.Seconds())
 		}
 	case v.State == transfer.Failed:
 		msg = "接收未完成，请检查网络、接收目录和磁盘空间"

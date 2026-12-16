@@ -34,7 +34,7 @@ type View struct {
 	Size, Bytes, Speed                  int64
 	IdleSeconds                         int64
 	Sending, RemotePaused               bool
-	Started                             time.Time
+	Started, Finished                   time.Time
 	Note, Fallback                      string
 	Retryable, ConfirmWAN               bool
 }
@@ -166,6 +166,7 @@ func (t *Task) Finish(ok bool) {
 	}
 	t.cleanup = nil
 	t.local = Done
+	t.v.Finished = time.Now()
 	t.v.Bytes = max(t.v.Bytes, t.v.Size)
 	if t.v.Sending && registry.sent != nil {
 		v := t.v
@@ -192,6 +193,9 @@ func (t *Task) Wait(ctx context.Context) error {
 		registry.Lock()
 		state, remote, changed := t.local, t.remote, t.changed
 		registry.Unlock()
+		if state == Failed {
+			return errors.New("传输已中断")
+		}
 		if state == Cancelled || remote == Cancelled {
 			return ErrCancelled
 		}
