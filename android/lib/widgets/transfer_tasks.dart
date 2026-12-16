@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../theme/airclip_page_route.dart';
 import 'fl_card.dart';
 
 const _bridge = MethodChannel('com.airclip/native');
@@ -10,6 +11,73 @@ String _bytes(int n) => n >= 1048576
     : n >= 1024
     ? '${(n / 1024).toStringAsFixed(1)} KB'
     : '$n B';
+
+bool _live(_Row row) => row['state'] == 'running' || row['state'] == 'paused';
+bool _needsConsent(_Row row) => (row['wanRequest'] as int? ?? 0) > 0;
+const _wanWarning = 'USB 有线连接已断开。改用公网可能消耗移动流量，也可能通过服务器中转。';
+
+Future<void> _answerWan(_Row row, bool allow) async {
+  try {
+    await _bridge.invokeMethod('controlTransfers', {
+      'ids': [row['id']],
+      'state': allow ? 'allowWan' : 'denyWan',
+      'wanRequest': row['wanRequest'],
+    });
+  } on PlatformException {
+    // A still-pending request is presented again after the next snapshot.
+  } on MissingPluginException {
+    // Native timeout defaults to rejection even if the bridge disconnects.
+  }
+}
+
+/// The app polls tasks even when the transfer page isn't open.
+class WanConfirmation {
+  DialogRoute<bool>? _dialog;
+  int? _request;
+
+  void update(NavigatorState? navigator, List<Map<Object?, Object?>> rows) {
+    if (navigator == null) return;
+    final pending = rows.where(_needsConsent);
+    final dialog = _dialog;
+    if (dialog != null) {
+      if (!pending.any((row) => row['wanRequest'] == _request) &&
+          dialog.isActive) {
+        navigator.removeRoute(dialog);
+      }
+      return;
+    }
+    final row = pending.firstOrNull;
+    if (row == null) return;
+    _request = row['wanRequest'] as int;
+    final route = DialogRoute<bool>(
+      context: navigator.context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('改用公网继续传输？'),
+        scrollable: true,
+        content: Text(
+          '${row['peer']} · ${row['name']}\n\n$_wanWarning\n两分钟内未确认将拒绝切换。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('拒绝'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('同意使用公网'),
+          ),
+        ],
+      ),
+    );
+    _dialog = route;
+    navigator.push(route).then((allow) async {
+      await _answerWan(row, allow == true);
+      _dialog = null;
+      _request = null;
+    });
+  }
+}
 
 class TransferTasks extends StatefulWidget {
   const TransferTasks({super.key, this.batch, this.sending});
@@ -109,7 +177,14 @@ class _TransferTasksState extends State<TransferTasks>
     bool confirm = false,
   }) async {
     final ids = items
-        .where((e) => e['state'] != 'done')
+        .where(
+          (e) => switch (state) {
+            'retry' => e['state'] == 'failed' && e['canRetry'] == true,
+            'dismiss' => e['state'] == 'failed',
+            'cancelled' => _live(e) || e['state'] == 'failed',
+            _ => _live(e),
+          },
+        )
         .map((e) => e['id'] as String)
         .toList();
     if (ids.isEmpty) return;
@@ -214,12 +289,16 @@ class _TransferTasksState extends State<TransferTasks>
           ),
           IconButton(
             tooltip: '暂停',
-            onPressed: () => control(chosen, 'paused'),
+            onPressed: chosen.any(_live)
+                ? () => control(chosen, 'paused')
+                : null,
             icon: const Icon(Icons.pause),
           ),
           IconButton(
             tooltip: '继续',
-            onPressed: () => control(chosen, 'running'),
+            onPressed: chosen.any(_live)
+                ? () => control(chosen, 'running')
+                : null,
             icon: const Icon(Icons.play_arrow),
           ),
           IconButton(
@@ -235,7 +314,15 @@ class _TransferTasksState extends State<TransferTasks>
       final e = entries[i];
       final files = e.value;
       final first = files.first;
-      final active = files.where((v) => v['state'] != 'done').toList();
+      final unfinished = files.where((v) => v['state'] != 'done').toList();
+      final active = unfinished.where(_live).toList();
+      final failed = unfinished.where((v) => v['state'] == 'failed').toList();
+      final retryable = failed.any((v) => v['canRetry'] == true);
+      final pending = active.where(_needsConsent).firstOrNull;
+      final primary = pending ?? active.firstOrNull ?? unfinished.first;
+      final error = failed.firstOrNull?['error'] as String? ?? '';
+      final fallback = primary['fallback'] as String? ?? '';
+      final note = primary['note'] as String? ?? '';
       final batch =
           !detail && ((first['total'] as int) > 1 || files.length > 1);
       final paused =
@@ -249,17 +336,23 @@ class _TransferTasksState extends State<TransferTasks>
       final size = sum('size'), bytes = sum('bytes'), speed = sum('speed');
       final percent = size > 0 ? (bytes / size).clamp(0.0, 1.0) : null;
       final direction = first['sending'] == true ? '发往' : '来自';
-      final status = remote
+      final status = pending != null
+          ? '等待公网确认'
+          : active.isEmpty && failed.isNotEmpty
+          ? '传输失败'
+          : active.isEmpty
+          ? '正在重试'
+          : remote
           ? '对方已暂停'
           : paused
           ? '已暂停'
-          : active.any((v) => v['state'] == 'paused')
+          : active.any((v) => v['state'] == 'paused' || v['remote'] == true)
           ? '部分暂停'
           : speed > 0
           ? '${_bytes(speed)}/s'
           : '准备中';
       final label = batch
-          ? '${first['total']} 个文件 · 已完成 ${files.length - active.length} 项'
+          ? '${first['total']} 个文件 · 已完成 ${files.length - unfinished.length} 项'
           : first['name'] as String;
       void tap() {
         if (opened != null) {
@@ -269,7 +362,7 @@ class _TransferTasksState extends State<TransferTasks>
         } else if (batch) {
           Navigator.push(
             context,
-            MaterialPageRoute<void>(
+            AirClipPageRoute<void>(
               builder: (ctx) => Scaffold(
                 appBar: AppBar(title: const Text('传输详情')),
                 body: TransferTasks(batch: e.key),
@@ -277,7 +370,7 @@ class _TransferTasksState extends State<TransferTasks>
             ),
           );
         } else {
-          setState(() => opened = e.key);
+          if (active.isNotEmpty) setState(() => opened = e.key);
         }
       }
 
@@ -305,7 +398,7 @@ class _TransferTasksState extends State<TransferTasks>
         child: GestureDetector(
           onLongPress: () => toggle(e.key),
           onHorizontalDragEnd: (d) {
-            if (selected.isEmpty) {
+            if (selected.isEmpty && active.isNotEmpty) {
               setState(
                 () => opened = (d.primaryVelocity ?? 0) <= 0 ? e.key : null,
               );
@@ -315,34 +408,36 @@ class _TransferTasksState extends State<TransferTasks>
             borderRadius: BorderRadius.circular(20),
             child: Stack(
               children: [
-                Positioned.fill(
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: SizedBox(
-                      width: 164,
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          action(
-                            '${batch ? '全部' : ''}${paused ? '继续' : '暂停'}',
-                            paused ? Colors.teal : Colors.orange.shade800,
-                            () => control(files, paused ? 'running' : 'paused'),
-                          ),
-                          action(
-                            batch ? '全部删除' : '删除',
-                            Colors.red.shade700,
-                            () => control(files, 'cancelled', confirm: batch),
-                          ),
-                        ],
+                if (active.isNotEmpty)
+                  Positioned.fill(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: SizedBox(
+                        width: 164,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            action(
+                              '${batch ? '全部' : ''}${paused ? '继续' : '暂停'}',
+                              paused ? Colors.teal : Colors.orange.shade800,
+                              () =>
+                                  control(files, paused ? 'running' : 'paused'),
+                            ),
+                            action(
+                              batch ? '全部删除' : '删除',
+                              Colors.red.shade700,
+                              () => control(files, 'cancelled', confirm: batch),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 170),
                   curve: Curves.easeOut,
                   transform: Matrix4.translationValues(
-                    opened == e.key ? -164 : 0,
+                    opened == e.key && active.isNotEmpty ? -164 : 0,
                     0,
                     0,
                   ),
@@ -391,7 +486,8 @@ class _TransferTasksState extends State<TransferTasks>
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          '$direction ${first['peer']} · ${switch (active.firstOrNull?['route']) {
+                          '$direction ${first['peer']} · ${switch (primary['route']) {
+                            'usb' => 'USB 有线',
                             'lan' => '局域网直连',
                             'p2p' => 'P2P 直连',
                             'stream' || 'relay' => '公网中转',
@@ -404,10 +500,19 @@ class _TransferTasksState extends State<TransferTasks>
                         ),
                         const SizedBox(height: 10),
                         LinearProgressIndicator(
-                          value: percent,
+                          value:
+                              percent ??
+                              (active.isEmpty ||
+                                      pending != null ||
+                                      paused ||
+                                      remote
+                                  ? 0
+                                  : null),
                           borderRadius: BorderRadius.circular(8),
                           minHeight: 4,
-                          color: paused || remote
+                          color: active.isEmpty && failed.isNotEmpty
+                              ? scheme.error
+                              : paused || remote || pending != null
                               ? Colors.orange
                               : scheme.primary,
                         ),
@@ -416,6 +521,54 @@ class _TransferTasksState extends State<TransferTasks>
                           '${_bytes(bytes)} / ${size > 0 ? _bytes(size) : '未知大小'} · $status',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
+                        if (note.isNotEmpty && _live(primary)) Text(note),
+                        if (fallback.isNotEmpty) Text('回退原因 · $fallback'),
+                        if (pending != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            batch
+                                ? '${pending['name']}\n$_wanWarning'
+                                : _wanWarning,
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              TextButton(
+                                onPressed: () => _answerWan(pending, false),
+                                child: const Text('拒绝'),
+                              ),
+                              FilledButton(
+                                onPressed: () => _answerWan(pending, true),
+                                child: const Text('同意使用公网'),
+                              ),
+                            ],
+                          ),
+                        ],
+                        if (failed.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            batch
+                                ? '${failed.length} 项失败 · 点击查看详情'
+                                : error.isEmpty
+                                ? '传输中断'
+                                : error,
+                            style: TextStyle(color: scheme.error),
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              if (retryable)
+                                OutlinedButton(
+                                  onPressed: () => control(failed, 'retry'),
+                                  child: Text(batch ? '重试失败项' : '重试'),
+                                ),
+                              TextButton(
+                                onPressed: () => control(failed, 'dismiss'),
+                                child: Text(batch ? '忽略失败项' : '忽略'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -445,7 +598,12 @@ class _TransferTasksState extends State<TransferTasks>
                       title: Text('已完成 · ${done.length}'),
                       children: [
                         for (final f in done)
-                          ListTile(title: Text('${f['name']}')),
+                          ListTile(
+                            title: Text('${f['name']}'),
+                            subtitle: (f['fallback'] as String? ?? '').isEmpty
+                                ? null
+                                : Text('回退原因 · ${f['fallback']}'),
+                          ),
                       ],
                     )
                   : groups.isEmpty

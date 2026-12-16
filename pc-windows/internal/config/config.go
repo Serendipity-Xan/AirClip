@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	DefaultAccent             = "indigo"
 	DefaultLANPort            = 18443
 	DefaultBatchMode          = BatchModeAtomic
 	DefaultSingleImageMode    = SingleImageBitmap
@@ -39,6 +40,7 @@ type Config struct {
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	ReceiveDir             string            `json:"receive_dir,omitempty"`
 	Theme                  string            `json:"theme,omitempty"`
+	Accent                 string            `json:"accent,omitempty"`
 	DeviceID               string            `json:"device_id"`
 	DeviceName             string            `json:"device_name"`
 	ServerURL              string            `json:"server_url"`
@@ -127,16 +129,17 @@ func DefaultConfig() Config {
 		host = "Windows-PC"
 	}
 	return Config{
-		DeviceID:               GenerateDeviceID(),
-		DeviceName:             strings.TrimSpace(host),
-		ServerURL:              "",
-		Token:                  GenerateToken(),
-		LANPort:                DefaultLANPort,
-		BatchMode:              DefaultBatchMode,
-		SingleImageMode:        DefaultSingleImageMode,
-		CacheRetentionDays:     DefaultCacheRetentionDays,
-		CacheMaxMB:             DefaultCacheMaxMB,
-		DefaultTargetID:        "",
+		Accent:             DefaultAccent,
+		DeviceID:           GenerateDeviceID(),
+		DeviceName:         strings.TrimSpace(host),
+		ServerURL:          "",
+		Token:              GenerateToken(),
+		LANPort:            DefaultLANPort,
+		BatchMode:          DefaultBatchMode,
+		SingleImageMode:    DefaultSingleImageMode,
+		CacheRetentionDays: DefaultCacheRetentionDays,
+		CacheMaxMB:         DefaultCacheMaxMB,
+		DefaultTargetID:    "",
 		// Legacy configs omit false. Only fresh installs opt in to LAN-only sending.
 		SendLANOnly:            true,
 		AutoSyncClipboardText:  false,
@@ -147,8 +150,20 @@ func DefaultConfig() Config {
 	}
 }
 
+// ValidAccent reports whether the desktop supports this accent ID.
+func ValidAccent(id string) bool {
+	switch id {
+	case DefaultAccent, "violet", "teal", "green", "rose", "amber":
+		return true
+	}
+	return false
+}
+
 // Normalize enforces defaults and strips accidental trailing slashes/whitespace.
 func (c *Config) Normalize() {
+	if !ValidAccent(c.Accent) {
+		c.Accent = DefaultAccent
+	}
 	c.DeviceID = strings.TrimSpace(c.DeviceID)
 	if c.DeviceID == "" {
 		c.DeviceID = GenerateDeviceID()
@@ -208,6 +223,7 @@ func (c *Config) Normalize() {
 // false values in existing configs are preserved.
 func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 	cfg := Config{
+		Accent:                 DefaultAccent,
 		LANPort:                DefaultLANPort,
 		BatchMode:              DefaultBatchMode,
 		SingleImageMode:        DefaultSingleImageMode,
@@ -353,9 +369,21 @@ func (s *Store) Get() Config {
 
 // Update mutates the config, persists it to disk, and notifies all listeners.
 func (s *Store) Update(fn func(*Config)) (Config, error) {
+	return s.updateIf(func(next *Config) bool {
+		fn(next)
+		return true
+	})
+}
+
+// A superseded poll must not rewrite the config or notify listeners.
+func (s *Store) updateIf(fn func(*Config) bool) (Config, error) {
 	s.mu.Lock()
 	next := s.cfg.clone()
-	fn(&next)
+	if !fn(&next) {
+		current := s.cfg.clone()
+		s.mu.Unlock()
+		return current, nil
+	}
 	next.Normalize()
 	if err := SaveToPath(s.path, next); err != nil {
 		previous := s.cfg.clone()

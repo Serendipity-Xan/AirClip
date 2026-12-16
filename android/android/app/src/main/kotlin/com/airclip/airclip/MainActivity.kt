@@ -222,7 +222,7 @@ class MainActivity : FlutterActivity() {
                             call.argument<Boolean>("disconnect")?.let {prefs.saveConfig(mapOf("disconnected" to it))}
                             call.argument<String>("id")?.let {Routes.update(prefs,it,call.argument<Int>("mask")?:0,call.argument<String>("address").orEmpty())}
                             val localChange = call.hasArgument("id") || call.hasArgument("disconnect")
-                            val ok = localChange || Routes.sync(prefs)
+                            val sync = if (localChange) null else Routes.sync(prefs)
                             val cfg=prefs.loadConfig()
                             if(cfg!=before) ForegroundReceiverManager.onConfigUpdated(this)
                             val names=prefs.managedDevices().associate {it["device_id"] to (it["alias"]?.toString()?.takeIf{a->a.isNotBlank()} ?: it["name"])}
@@ -235,14 +235,24 @@ class MainActivity : FlutterActivity() {
                                     else -> null
                                 }
                                 mapOf("name" to name, "mask" to cfg.configuredMask(id), "source" to source,
+                                    "pending" to (r.edit != 0 || r.waiting == id),
                                     "conflict" to r.conflict?.mask, "address" to cfg.manual(id))
                             }
-                            mainHandler.post {result.success(mapOf("rows" to rows,"ok" to ok,"disconnect" to cfg.disconnected))}
-                        } catch(e:Exception){mainHandler.post {result.error("routes",e.message,null)}}
+                            val response = mapOf("rows" to rows, "ok" to (localChange || sync?.ok == true),
+                                "serverError" to sync?.serverError, "disconnect" to cfg.disconnected)
+                            mainHandler.post { result.success(response) }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.error("routes", "通道设置读写失败", null) }
+                        }
                     }
                     "transferTasks" -> result.success(TransferTasks.snapshot())
                     "controlTransfers" -> {
-                        TransferTasks.action(call.argument<List<String>>("ids").orEmpty(),call.argument<String>("state").orEmpty(),call.argument<Boolean>("whole")==true)
+                        TransferTasks.action(
+                            call.argument<List<String>>("ids").orEmpty(),
+                            call.argument<String>("state").orEmpty(),
+                            call.argument<Boolean>("whole") == true,
+                            call.argument<Number>("wanRequest")?.toLong() ?: 0L
+                        )
                         result.success(true)
                     }
                     "managedDevices" -> result.success(prefs.managedDevices())

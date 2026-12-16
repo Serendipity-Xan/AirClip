@@ -15,12 +15,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/directhttp"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/transfer"
 )
@@ -126,9 +128,10 @@ type udpPacket struct {
 }
 
 func bindTunedUDP() (*net.UDPConn, error) {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	// Use a wildcard listener for both families on dual-stack Windows.
+	conn, err := net.ListenUDP("udp", nil)
 	if err != nil {
-		return nil, fmt.Errorf("bind udp4: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrSocket, err)
 	}
 	_ = conn.SetReadBuffer(socketBufferBytes)
 	_ = conn.SetWriteBuffer(socketBufferBytes)
@@ -138,8 +141,10 @@ func bindTunedUDP() (*net.UDPConn, error) {
 func startUDPReader(conn *net.UDPConn) (<-chan udpPacket, func()) {
 	ch := make(chan udpPacket, 1024)
 	var once sync.Once
+	done := make(chan struct{})
 	stop := func() {
 		once.Do(func() {
+			close(done)
 			_ = conn.Close()
 		})
 	}
@@ -156,7 +161,11 @@ func startUDPReader(conn *net.UDPConn) (<-chan udpPacket, func()) {
 			}
 			cp := make([]byte, n)
 			copy(cp, buf[:n])
-			ch <- udpPacket{data: cp, addr: addr}
+			select {
+			case ch <- udpPacket{data: cp, addr: addr}:
+			case <-done:
+				return
+			}
 		}
 	}()
 	return ch, stop
@@ -170,13 +179,16 @@ func resolveCandidateAddrs(candidates []string) []*net.UDPAddr {
 		if c == "" {
 			continue
 		}
-		addr, err := net.ResolveUDPAddr("udp4", c)
-		if err != nil || addr == nil || addr.IP == nil || addr.Port <= 0 {
+		// Candidates are IP literals. Never stall the handshake resolving peer input.
+		ap, err := netip.ParseAddrPort(c)
+		if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" {
 			continue
 		}
-		if addr.IP.IsUnspecified() {
+		ip := ap.Addr().Unmap()
+		if !ip.IsGlobalUnicast() && !ip.IsLoopback() {
 			continue
 		}
+		addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, ap.Port()))
 		key := addr.String()
 		if _, dup := seen[key]; dup {
 			continue
@@ -227,7 +239,7 @@ func sendTriple(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 }
 
 // SendBatch runs the initiator P2P-UDP v1 lifecycle:
-// 1) Bind tuned UDP4 socket + STUN/local candidate discovery
+// 1) Bind tuned UDP socket + STUN/local candidate discovery
 // 2) POST /api/v1/p2p/offer to obtain target candidates (3s timeout)
 // 3) UDP hole punch (80ms interval, up to 2.0s)
 // 4) Sequential AES-256-GCM SACK reliable transfer of all items in the batch
@@ -240,9 +252,18 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		return BatchResult{}, errors.New("p2p: missing server_url or token")
 	}
 
+	peer := peerKey{opts.ServerURL, opts.FromDeviceID, opts.ToDeviceID}
+	quick := recentFailures.recent(peer, time.Now())
+	stunTimeout := opts.STUNTimeout
+	if quick && stunTimeout <= 0 {
+		stunTimeout = 350 * time.Millisecond
+	}
 	punchTimeout := opts.PunchTimeout
 	if punchTimeout <= 0 {
 		punchTimeout = defaultPunchTimeout
+		if quick {
+			punchTimeout = 650 * time.Millisecond
+		}
 	}
 	inactivityTimeout := opts.InactivityTimeout
 	if inactivityTimeout <= 0 {
@@ -251,6 +272,9 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 	offerTimeout := opts.OfferHTTPTimeout
 	if offerTimeout <= 0 {
 		offerTimeout = defaultOfferHTTPTimeout
+		if quick {
+			offerTimeout = 1500 * time.Millisecond
+		}
 	}
 
 	conn, err := bindTunedUDP()
@@ -266,20 +290,34 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 	}
 	defer closeConn()
 
-	myCandidates := DiscoverCandidates(ctx, conn, opts.STUNServers, opts.STUNTimeout, opts.IncludeLoopback)
+	note := func(message string) {
+		for _, item := range opts.Items {
+			if item.Task != nil {
+				item.Task.Note(message)
+			}
+		}
+	}
+	note("正在获取 P2P 候选地址")
+	myCandidates := DiscoverCandidates(ctx, conn, opts.STUNServers, stunTimeout, opts.IncludeLoopback)
 	myCandidates = mergeCandidates(myCandidates, opts.ExtraCandidates)
 	if len(myCandidates) == 0 {
-		return BatchResult{}, errors.New("p2p: no local or STUN candidates available")
+		return BatchResult{}, ErrNoCandidates
 	}
 
+	note("等待对方响应 P2P 连接")
 	sessionID := generateSessionID()
 	peerCandidates, err := postP2POffer(ctx, opts, sessionID, myCandidates, offerTimeout)
 	if err != nil {
+		if ctx.Err() != nil {
+			return BatchResult{}, ctx.Err()
+		}
+		err = offerFailure(err)
+		recentFailures.record(peer, time.Now(), err)
 		return BatchResult{}, err
 	}
 	peerAddrs := resolveCandidateAddrs(peerCandidates)
 	if len(peerAddrs) == 0 {
-		return BatchResult{}, errors.New("p2p: responder returned no valid candidates")
+		return BatchResult{}, ErrNoPeerCandidates
 	}
 
 	key := DeriveSessionKey(opts.Token, sessionID)
@@ -296,8 +334,13 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 	punchPkt := BuildPunchPacket(key[:], sessionID, TypePunch, RoleInitiator)
 	punchAckPkt := BuildPunchPacket(key[:], sessionID, TypePunchAck, RoleInitiator)
 
+	note("正在建立 P2P 直连")
 	remoteAddr, err := initiatorPunch(ctx, conn, recvCh, key[:], sessionID, peerAddrs, punchPkt, punchAckPkt, punchTimeout)
+	recentFailures.record(peer, time.Now(), err)
 	if err != nil {
+		if errors.Is(err, ErrPunchTimeout) && publicFamilies(myCandidates)&publicFamilies(peerCandidates) == 0 {
+			err = errors.Join(ErrNoPublicPath, err)
+		}
 		return BatchResult{}, err
 	}
 	if opts.Logf != nil {
@@ -327,7 +370,7 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 			stop()
 		}
 		if err != nil {
-			return BatchResult{Bytes: totalSent, Count: idx}, fmt.Errorf("p2p file %d (%s): %w", idx, item.Filename, err)
+			return BatchResult{Bytes: totalSent, Count: idx}, fmt.Errorf("%w (file %d): %w", ErrTransfer, idx, err)
 		}
 		item.Task.Finish(true)
 		totalSent += n
@@ -371,7 +414,7 @@ func postP2POffer(ctx context.Context, opts SendBatchOptions, sessionID string, 
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{Transport: directhttp.Client.Transport, Timeout: timeout}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -382,18 +425,25 @@ func postP2POffer(ctx context.Context, opts SendBatchOptions, sessionID string, 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
 		var rejected protocol.ErrorResponse
-		if json.Unmarshal(raw, &rejected) == nil && rejected.Code == "ROUTE_DISABLED" {
-			return nil, ErrRouteDisabled
+		if json.Unmarshal(raw, &rejected) == nil {
+			switch rejected.Code {
+			case "ROUTE_DISABLED":
+				return nil, ErrRouteDisabled
+			case "TARGET_OFFLINE":
+				return nil, ErrTargetOffline
+			case "P2P_TIMEOUT":
+				return nil, ErrOfferTimeout
+			}
 		}
-		return nil, fmt.Errorf("p2p offer HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("p2p offer HTTP %d", resp.StatusCode)
 	}
 
 	var parsed protocol.P2POfferResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("decode p2p offer response: %w", err)
 	}
-	if !parsed.OK || len(parsed.Candidates) == 0 {
-		return nil, fmt.Errorf("p2p offer rejected: code=%s err=%s", parsed.Code, parsed.Error)
+	if !parsed.OK || parsed.SessionID != sessionID {
+		return nil, ErrOffer
 	}
 	return parsed.Candidates, nil
 }
@@ -420,12 +470,12 @@ func initiatorPunch(
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-deadlineTimer.C:
-			return nil, errors.New("p2p hole punch timeout")
+			return nil, ErrPunchTimeout
 		case <-punchTicker.C:
 			sendPunchBurst(conn, targets, punchPkt)
 		case pkt, ok := <-recvCh:
 			if !ok {
-				return nil, errors.New("p2p socket closed during punch")
+				return nil, ErrSocket
 			}
 			pktType, role, valid := VerifyPunchPacket(key, sessionID, pkt.data)
 			if !valid || role != RoleResponder {
@@ -886,7 +936,7 @@ func (a *activeRecvFile) abort() {
 }
 
 // HandleOffer runs the responder P2P-UDP v1 lifecycle triggered by a WS p2p_offer message:
-// 1) Bind tuned UDP4 socket + STUN/local candidate discovery
+// 1) Bind tuned UDP socket + STUN/local candidate discovery
 // 2) Send p2p_answer over WS via opts.SendAnswer
 // 3) Punch initiator candidates every 80ms up to 2.0s while listening on the same socket
 // 4) Receive 1+ files sequentially into CacheManager (constant tiny RAM) and deliver to Aggregator with mode="p2p".
@@ -923,12 +973,13 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 
 	myCandidates := DiscoverCandidates(ctx, conn, opts.STUNServers, opts.STUNTimeout, opts.IncludeLoopback)
 	myCandidates = mergeCandidates(myCandidates, opts.ExtraCandidates)
-	if len(myCandidates) == 0 {
-		return errors.New("p2p responder: no local or STUN candidates available")
-	}
-
+	// Send an empty answer immediately so the initiator can distinguish missing
+	// candidates from an unanswered offer.
 	if err := opts.SendAnswer(opts.SessionID, myCandidates); err != nil {
 		return fmt.Errorf("p2p responder send answer: %w", err)
+	}
+	if len(myCandidates) == 0 {
+		return ErrNoCandidates
 	}
 
 	key := DeriveSessionKey(opts.Token, opts.SessionID)
@@ -1254,7 +1305,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			if opts.ControlURL != "" {
 				recvFile.task = transfer.Begin(meta.BatchID, meta.BatchIndex, meta.BatchTotal, meta.Filename, meta.FromDeviceName, meta.Size, false)
 				recvFile.task.Route(protocol.ModeP2P)
-				recvFile.stopSync = recvFile.task.Sync(ctx, http.DefaultClient, opts.ControlURL, opts.Token)
+				recvFile.stopSync = recvFile.task.Sync(ctx, directhttp.Client, opts.ControlURL, opts.Token)
 			}
 			active = recvFile
 			ack := SealFrame(aead, FrameFileStartAck, RoleResponder, frame.FileIdx, 0, nextNonce(), active.startReply)
@@ -1382,10 +1433,9 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 				return nil
 			}
 			if pktType, role, valid := VerifyPunchPacket(key[:], opts.SessionID, pkt.data); valid && role == RoleInitiator {
-				lastActivity = time.Now()
-				remoteAddr = pkt.addr
+				// A late punch from another candidate must not redirect data ACKs.
 				if pktType == TypePunch {
-					sendTriple(conn, remoteAddr, punchAckPkt)
+					sendTriple(conn, pkt.addr, punchAckPkt)
 				}
 				continue
 			}

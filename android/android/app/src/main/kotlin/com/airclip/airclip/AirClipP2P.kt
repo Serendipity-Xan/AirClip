@@ -11,6 +11,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -83,6 +84,27 @@ object AirClipP2P {
         "stun.hitv.com" to 3478
     )
 
+    // Only shorten the next setup attempts. A new network may work immediately,
+    // so never skip a route or reuse an earlier socket's mapped port.
+    internal class RetryHistory {
+        private val failures = LinkedHashMap<Triple<String, String, String>, Long>()
+
+        @Synchronized
+        fun recent(peer: Triple<String, String, String>, now: Long): Boolean =
+            failures[peer]?.let { now - it < TimeUnit.SECONDS.toNanos(30) } ?: false
+
+        @Synchronized
+        fun record(peer: Triple<String, String, String>, now: Long, timedOut: Boolean) {
+            if (!timedOut) {
+                failures.remove(peer)
+            } else if (!recent(peer, now)) {
+                if (failures.size >= 64) failures.clear()
+                failures[peer] = now
+            }
+        }
+    }
+
+    private val recentFailures = RetryHistory()
     private val secureRandom = SecureRandom()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -490,76 +512,77 @@ object AirClipP2P {
 
         if (stunServers.isNotEmpty()) {
             val dnsPool = Executors.newFixedThreadPool(stunServers.size.coerceAtMost(4))
-            val resolvedTargets = ArrayList<Pair<InetSocketAddress, ByteArray>>()
-            val txHexSet = HashSet<String>()
+            val pending = HashMap<String, DatagramPacket>()
             try {
                 val futures = stunServers.map { (host, port) ->
                     dnsPool.submit(Callable {
                         runCatching {
-                            val addrs = InetAddress.getAllByName(host)
-                            val ipv4 = addrs.firstOrNull { it.address.size == 4 } ?: addrs.firstOrNull()
-                            if (ipv4 != null) InetSocketAddress(ipv4, port) else null
+                            val ipv4 = InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 }
+                            ipv4?.let { InetSocketAddress(it, port) }
                         }.getOrNull()
                     })
-                }
-
-                // Wait briefly for DNS resolution within half the STUN budget
-                val dnsDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos((timeoutMs / 2L).coerceAtLeast(150L))
-                for (f in futures) {
-                    val remMs = TimeUnit.NANOSECONDS.toMillis(dnsDeadline - System.nanoTime()).coerceAtLeast(1L)
-                    val addr = runCatching { f.get(remMs, TimeUnit.MILLISECONDS) }.getOrNull()
-                    if (addr != null) {
-                        val txId = ByteArray(12)
-                        secureRandom.nextBytes(txId)
-                        txHexSet.add(AirClipNet.bytesToHex(txId))
-                        val req = buildStunBindingRequest(txId)
-                        resolvedTargets.add(addr to req)
+                }.toMutableList()
+                var deadline = deadlineNanos
+                var retryAt = Long.MAX_VALUE
+                val recvBuf = ByteArray(1500)
+                while (System.nanoTime() < deadline) {
+                    // Query each resolved host immediately, even if another resolver hangs.
+                    futures.removeAll { future ->
+                        if (!future.isDone) return@removeAll false
+                        val target = future.get() ?: return@removeAll true
+                        val tx = ByteArray(12).also(secureRandom::nextBytes)
+                        val bytes = buildStunBindingRequest(tx)
+                        val request = DatagramPacket(bytes, bytes.size, target)
+                        if (runCatching { socket.send(request) }.isSuccess) {
+                            pending[AirClipNet.bytesToHex(tx)] = request
+                            if (retryAt == Long.MAX_VALUE) retryAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(180)
+                        }
+                        true
+                    }
+                    if (futures.isEmpty() && pending.isEmpty()) break
+                    if (candidates.isEmpty() && System.nanoTime() >= retryAt) {
+                        for (req in pending.values) runCatching { socket.send(req) }
+                        retryAt = Long.MAX_VALUE
+                    }
+                    val remMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).toInt().coerceAtLeast(1)
+                    socket.soTimeout = remMs.coerceAtMost(if (futures.isEmpty()) 80 else 20)
+                    val pkt = DatagramPacket(recvBuf, recvBuf.size)
+                    try {
+                        socket.receive(pkt)
+                        val mapped = parseStunBindingResponse(pkt.data, pkt.length, pending.keys) ?: continue
+                        val tx = AirClipNet.bytesToHex(pkt.data.copyOfRange(8, 20))
+                        if (pending[tx]?.socketAddress != pkt.socketAddress) continue
+                        pending.remove(tx)
+                        if (candidates.isEmpty()) deadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150))
+                        candidates.add(mapped)
+                    } catch (_: SocketTimeoutException) {
+                        // Check the DNS queue and retransmit deadline.
+                    } catch (_: IOException) {
+                        break
                     }
                 }
             } finally {
                 dnsPool.shutdownNow()
             }
+        }
 
-            if (resolvedTargets.isNotEmpty()) {
-                for ((addr, req) in resolvedTargets) {
-                    runCatching { socket.send(DatagramPacket(req, req.size, addr)) }
-                }
-
-                var resent = false
-                val startNanos = System.nanoTime()
-                val recvBuf = ByteArray(1024)
-                val repliedTx = HashSet<String>()
-                while (System.nanoTime() < deadlineNanos && repliedTx.size < resolvedTargets.size) {
-                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
-                    if (!resent && elapsedMs >= 180L && candidates.isEmpty()) {
-                        resent = true
-                        for ((addr, req) in resolvedTargets) {
-                            runCatching { socket.send(DatagramPacket(req, req.size, addr)) }
+        // Share the bound socket's port for both address families. Only global
+        // IPv6 addresses are meaningful on a different network.
+        val localPort = socket.localPort
+        if (localPort > 0) {
+            if (socket.localAddress.address.size == 16 || socket.localAddress.isAnyLocalAddress) {
+                runCatching {
+                    for (iface in NetworkInterface.getNetworkInterfaces()) {
+                        if (!iface.isUp || iface.isLoopback) continue
+                        for (ip in iface.inetAddresses) {
+                            if (isGlobalV6(ip)) {
+                                val host = ip.hostAddress?.substringBefore('%') ?: continue
+                                candidates.add("[$host]:$localPort")
+                            }
                         }
-                    }
-                    val remMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).toInt().coerceAtLeast(1)
-                    socket.soTimeout = remMs.coerceAtMost(100)
-                    val pkt = DatagramPacket(recvBuf, recvBuf.size)
-                    try {
-                        socket.receive(pkt)
-                        val mapped = parseStunBindingResponse(pkt.data, pkt.length, txHexSet)
-                        if (mapped != null) {
-                            candidates.add(mapped)
-                            val txHex = AirClipNet.bytesToHex(pkt.data.copyOfRange(8, 20))
-                            repliedTx.add(txHex)
-                        }
-                    } catch (_: SocketTimeoutException) {
-                        // continue until deadline
-                    } catch (_: Exception) {
-                        break
                     }
                 }
             }
-        }
-
-        // Always append local LAN IPv4 candidates on the bound UDP port
-        val localPort = socket.localPort
-        if (localPort > 0) {
             for (ip in AirClipNet.collectLocalLanIpv4Addresses()) {
                 candidates.add("$ip:$localPort")
             }
@@ -601,19 +624,23 @@ object AirClipP2P {
                 ok = false,
                 completedCount = 0,
                 bytesTransferred = 0L,
-                errorMessage = "无法创建 UDP 套接字: ${e.message}"
+                errorCode = "P2P_SOCKET_ERROR",
+                errorMessage = "P2P UDP 套接字不可用"
             )
         }
 
         val transport = DatagramSocketTransport(socket)
         try {
-            onStatus("正在探测国内 P2P 候选地址...")
-            val localCandidates = discoverCandidates(socket, STUN_TIMEOUT_MS)
+            val peer = Triple(base, fromDeviceId, toDeviceId)
+            val quick = recentFailures.recent(peer, System.nanoTime())
+            onStatus("正在探测 P2P 候选地址...")
+            val localCandidates = discoverCandidates(socket, if (quick) 350 else STUN_TIMEOUT_MS)
             if (localCandidates.isEmpty()) {
                 return BatchSendResult(
                     ok = false,
                     completedCount = 0,
                     bytesTransferred = 0L,
+                    errorCode = "P2P_NO_CANDIDATES",
                     errorMessage = "未获取到本机 UDP 候选地址"
                 )
             }
@@ -629,9 +656,11 @@ object AirClipP2P {
                 sessionId = sessionId,
                 fromDeviceId = fromDeviceId,
                 toDeviceId = toDeviceId,
-                candidates = localCandidates
+                candidates = localCandidates,
+                quick = quick
             )
             if (!offerRes.ok) {
+                if (offerRes.errorCode == "P2P_TIMEOUT") recentFailures.record(peer, System.nanoTime(), true)
                 return BatchSendResult(
                     ok = false,
                     completedCount = 0,
@@ -648,7 +677,8 @@ object AirClipP2P {
                     ok = false,
                     completedCount = 0,
                     bytesTransferred = 0L,
-                    errorMessage = "对端未返回可用 P2P 候选地址"
+                    errorCode = "P2P_NO_CANDIDATES",
+                    errorMessage = "对端未返回可用的 UDP 候选地址"
                 )
             }
 
@@ -658,14 +688,15 @@ object AirClipP2P {
                 peerCandidates = peerAddrs,
                 sessionKey = sessionKey,
                 sessionId = sessionId,
-                timeoutMs = PUNCH_TIMEOUT_MS
-            ) ?: return BatchSendResult(
-                ok = false,
-                completedCount = 0,
-                bytesTransferred = 0L,
-                errorCode = "P2P_PUNCH_TIMEOUT",
-                errorMessage = "P2P UDP 打洞超时（2.0s），自动切换公网加速中转"
+                timeoutMs = if (quick) 650L else PUNCH_TIMEOUT_MS
             )
+            recentFailures.record(peer, System.nanoTime(), remoteAddr == null)
+            if (remoteAddr == null) {
+                val localFamilies = publicFamilies(parseCandidateAddresses(localCandidates))
+                val common = localFamilies.intersect(publicFamilies(peerAddrs))
+                return BatchSendResult(false, 0, 0, errorCode = "P2P_PUNCH_TIMEOUT",
+                    errorMessage = if (common.isEmpty()) "UDP 打洞超时，双方缺少可配对的公网地址" else "UDP 打洞超时")
+            }
 
             return sendBatchOnConnectedTransport(
                 transport = transport,
@@ -677,12 +708,14 @@ object AirClipP2P {
                 policyProvider = { prefs?.loadConfig()?.routes?.get(toDeviceId)?.policy },
                 onPolicy = { if (prefs != null) Routes.exchange(prefs, toDeviceId, it, token) }
             )
+        } catch (_: java.net.SocketException) {
+            return BatchSendResult(false, 0, 0, errorCode = "P2P_SOCKET_ERROR", errorMessage = "P2P UDP 套接字不可用")
         } finally {
             transport.close()
         }
     }
 
-    private data class OfferResponse(
+    internal data class OfferResponse(
         val ok: Boolean,
         val candidates: List<String> = emptyList(),
         val targetOffline: Boolean = false,
@@ -696,8 +729,9 @@ object AirClipP2P {
         sessionId: String,
         fromDeviceId: String,
         toDeviceId: String,
-        candidates: List<String>
-    ): OfferResponse {
+        candidates: List<String>,
+        quick: Boolean
+    ): OfferResponse = try {
         val bodyJson = encodeOfferRequestJson(sessionId, fromDeviceId, toDeviceId, candidates)
         val req = Request.Builder()
             .url("$serverBaseUrl/api/v1/p2p/offer")
@@ -705,38 +739,29 @@ object AirClipP2P {
             .post(bodyJson.toRequestBody(jsonMediaType))
             .build()
 
-        // Share connection pool, enforce 3s total call timeout (server long-polls <= 2.5s)
-        val client = AirClipNet.p2pSignalingClient()
-        return try {
-            client.newCall(req).execute().use { resp ->
-                val respBody = resp.body?.string().orEmpty()
-                when (resp.code) {
-                    200 -> {
-                        val cands = parseStringArrayField(respBody, "candidates")
-                        OfferResponse(ok = true, candidates = cands)
-                    }
-                    409 -> {
-                        val code = parseStringField(respBody, "code") ?: "TARGET_OFFLINE"
-                        OfferResponse(
-                            ok = false,
-                            targetOffline = true,
-                            errorCode = code,
-                            errorMessage = parseStringField(respBody, "error") ?: "目标设备离线"
-                        )
-                    }
-                    else -> {
-                        val code = parseStringField(respBody, "code")
-                        OfferResponse(
-                            ok = false,
-                            targetOffline = false,
-                            errorCode = code,
-                            errorMessage = parseStringField(respBody, "error") ?: "P2P 信令失败 (HTTP ${resp.code})"
-                        )
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            OfferResponse(ok = false, errorMessage = e.message ?: "P2P 信令超时")
+        val call = AirClipNet.p2pSignalingClient().newCall(req)
+        if (quick) call.timeout().timeout(1500L, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            decodeOfferResponse(resp.code, resp.body?.string().orEmpty(), sessionId)
+        }
+    } catch (_: java.io.InterruptedIOException) {
+        OfferResponse(false, errorCode = "P2P_TIMEOUT", errorMessage = "P2P 信令应答超时")
+    } catch (_: Exception) {
+        OfferResponse(false, errorCode = "P2P_SIGNAL_ERROR", errorMessage = "P2P 信令协商失败")
+    }
+
+    internal fun decodeOfferResponse(status: Int, raw: String, sessionId: String): OfferResponse {
+        val json = runCatching { JSONObject(raw) }.getOrNull()
+        if (status == 200 && json != null && json.optBoolean("ok") && json.optString("session_id") == sessionId) {
+            val array = json.optJSONArray("candidates")
+            val candidates = if (array == null) emptyList() else (0 until array.length()).mapNotNull { array.opt(it) as? String }
+            return OfferResponse(true, candidates)
+        }
+        return when (json?.optString("code")) {
+            "TARGET_OFFLINE" -> OfferResponse(false, targetOffline = true, errorCode = "TARGET_OFFLINE", errorMessage = "目标设备离线")
+            "ROUTE_DISABLED" -> OfferResponse(false, errorCode = "ROUTE_DISABLED", errorMessage = "对方已关闭 P2P 直连")
+            "P2P_TIMEOUT" -> OfferResponse(false, errorCode = "P2P_TIMEOUT", errorMessage = "P2P 信令应答超时")
+            else -> OfferResponse(false, errorCode = "P2P_SIGNAL_ERROR", errorMessage = "P2P 信令协商失败")
         }
     }
 
@@ -851,7 +876,7 @@ object AirClipP2P {
                     completedCount = completedCount,
                     bytesTransferred = totalBytesSent,
                     errorCode = if (e is RouteRejected) "ROUTE_DISABLED" else "P2P_TRANSFER_ERROR",
-                    errorMessage = e.message ?: "P2P 传输中断"
+                    errorMessage = if (e is RouteRejected) e.message else "P2P 直连后传输中断"
                 )
             }
         }
@@ -1192,6 +1217,7 @@ object AirClipP2P {
         try {
             val localCandidates = discoverCandidates(socket, STUN_TIMEOUT_MS)
             sendAnswer(localCandidates)
+            if (localCandidates.isEmpty()) return SessionReceiveResult(false, 0, 0, "未获取到本机 UDP 候选地址")
 
             val sessionKey = deriveSessionKey(token, sessionId)
             val peerAddrs = parseCandidateAddresses(peerCandidateStrings)
@@ -1233,7 +1259,8 @@ object AirClipP2P {
         // Phase 1: Punch until verified PUNCH / PUNCH_ACK or direct encrypted FILE_START
         var remoteAddr: InetSocketAddress? = null
         var firstFrame: Frame? = null
-        val punchDeadline = System.currentTimeMillis() + punchTimeoutMs
+        // Match the Windows responder's grace for answer delivery through WS + HTTP.
+        val punchDeadline = System.currentTimeMillis() + punchTimeoutMs + 1500L
         var nextPunchSend = 0L
 
         while (System.currentTimeMillis() < punchDeadline && remoteAddr == null) {
@@ -1267,7 +1294,7 @@ object AirClipP2P {
             }
         }
 
-        val lockedRemote = remoteAddr ?: return SessionReceiveResult(
+        var lockedRemote = remoteAddr ?: return SessionReceiveResult(
             ok = false,
             filesReceived = 0,
             totalBytes = 0L,
@@ -1552,6 +1579,9 @@ object AirClipP2P {
                 }
 
                 val frame = openFrame(sessionKey, pkt.data, pkt.length, ROLE_INITIATOR, decCipher, keySpec) ?: continue
+                // IPv4 and IPv6 punches can cross. Reply on the path actually chosen
+                // by the sender only after verifying the role and AES-GCM tag.
+                lockedRemote = pkt.sender
                 keepRunning = handleFrame(frame)
             }
 
@@ -1673,18 +1703,40 @@ object AirClipP2P {
         }
     }
 
-    private fun parseCandidateAddresses(candidates: List<String>): List<InetSocketAddress> {
+    private fun isGlobalV6(ip: InetAddress): Boolean =
+        ip.address.size == 16 && (ip.address[0].toInt() and 0xe0) == 0x20
+
+    internal fun publicFamilies(addresses: List<InetSocketAddress>): Set<Int> =
+        addresses.mapNotNull { addr ->
+            val ip = addr.address
+            val b = ip.address
+            when {
+                isGlobalV6(ip) -> 6
+                b.size != 4 || ip.isSiteLocalAddress || ip.isLoopbackAddress || ip.isLinkLocalAddress -> null
+                b[0].toInt() == 100 && (b[1].toInt() and 0xc0) == 0x40 -> null // 100.64.0.0/10
+                else -> 4
+            }
+        }.toSet()
+
+    internal fun parseCandidateAddresses(candidates: List<String>): List<InetSocketAddress> {
         val out = LinkedHashSet<InetSocketAddress>()
         for (raw in candidates) {
             val trimmed = raw.trim()
             val colon = trimmed.lastIndexOf(':')
             if (colon <= 0 || colon >= trimmed.length - 1) continue
-            val host = trimmed.substring(0, colon).trim('[', ']')
+            val host = trimmed.substring(0, colon)
             val port = trimmed.substring(colon + 1).toIntOrNull() ?: continue
-            if (port !in 1..65535 || host.isEmpty()) continue
-            runCatching {
-                out.add(InetSocketAddress(InetAddress.getByName(host), port))
-            }
+            if (port !in 1..65535) continue
+            // Numeric literals only. A DNS lookup here can outlive the punch budget.
+            val ip = if (host.startsWith('[') && host.endsWith(']') && ':' in host && '%' !in host) {
+                runCatching { InetAddress.getByName(host.substring(1, host.length - 1)) }.getOrNull()
+            } else {
+                val parts = host.split('.')
+                if (parts.size != 4 || parts.any { it.isEmpty() || it.length > 3 || it.any { ch -> ch !in '0'..'9' } || it.toInt() > 255 }) continue
+                InetAddress.getByAddress(ByteArray(4) { parts[it].toInt().toByte() })
+            } ?: continue
+            if (ip.isAnyLocalAddress || ip.isLinkLocalAddress || ip.isMulticastAddress || ip.hostAddress == "255.255.255.255") continue
+            out.add(InetSocketAddress(ip, port))
         }
         return out.toList()
     }
@@ -1818,17 +1870,6 @@ object AirClipP2P {
             size = (map["size"] as? Number)?.toLong() ?: -1L,
             syncSource = (map["sync_source"] as? String).orEmpty().ifBlank { "share" }
         )
-    }
-
-    private fun parseStringField(raw: String, key: String): String? {
-        val map = parseFlatJsonObject(raw) ?: return null
-        return (map[key] as? String)?.ifBlank { null }
-    }
-
-    private fun parseStringArrayField(raw: String, key: String): List<String> {
-        val map = parseFlatJsonObject(raw) ?: return emptyList()
-        val list = map[key] as? List<*> ?: return emptyList()
-        return list.mapNotNull { it as? String }.filter { it.isNotBlank() }
     }
 
     private fun parseFlatJsonObject(raw: String): Map<String, Any?>? {

@@ -113,7 +113,7 @@ func ParseSTUNBindingResponse(pkt []byte, expectedTxID [12]byte) (string, bool) 
 
 // DiscoverCandidates queries stunServers concurrently using the already-bound UDP socket conn
 // (so the NAT mapped port matches the exact socket used for punching), then combines
-// deduplicated public STUN ip:port candidates with local non-virtual IPv4 ip:port candidates.
+// deduplicated public STUN mappings with LAN IPv4 and native public IPv6 candidates.
 // If stunServers is nil, DefaultSTUNServers is used; pass an empty non-nil slice to skip STUN.
 func DiscoverCandidates(ctx context.Context, conn *net.UDPConn, stunServers []string, timeout time.Duration, includeLoopback bool) []string {
 	if timeout <= 0 {
@@ -151,6 +151,14 @@ func DiscoverCandidates(ctx context.Context, conn *net.UDPConn, stunServers []st
 			if includeLoopback {
 				add(net.JoinHostPort("127.0.0.1", portStr))
 			}
+			if laddr.IP.To4() == nil {
+				if includeLoopback {
+					add(net.JoinHostPort("::1", portStr))
+				}
+				for _, addr := range localIPv6Candidates(laddr.Port) {
+					add(addr)
+				}
+			}
 			for _, ip := range lan.ListLocalIPv4s() {
 				add(net.JoinHostPort(ip, portStr))
 			}
@@ -166,10 +174,7 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 	defer cancelResolve()
 
 	var txMu sync.Mutex
-	pending := make(map[[12]byte]struct{}, len(servers))
-	var sentCount int
-
-	var sendWG sync.WaitGroup
+	pending := make(map[[12]byte]*net.UDPAddr, len(servers))
 	for _, srv := range servers {
 		host, portStr, err := net.SplitHostPort(srv)
 		if err != nil {
@@ -187,12 +192,10 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 		req := BuildSTUNBindingRequest(txID)
 
 		txMu.Lock()
-		pending[txID] = struct{}{}
+		pending[txID] = nil // resolving
 		txMu.Unlock()
 
-		sendWG.Add(1)
 		go func(host string, port int, txID [12]byte, req [stunHeaderSize]byte) {
-			defer sendWG.Done()
 			var ip net.IP
 			if parsed := net.ParseIP(host); parsed != nil {
 				ip = parsed.To4()
@@ -212,38 +215,25 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 				txMu.Unlock()
 				return
 			}
+			if resolveCtx.Err() != nil {
+				return
+			}
 			udpAddr := &net.UDPAddr{IP: ip, Port: port}
+			txMu.Lock()
+			pending[txID] = udpAddr
+			txMu.Unlock()
 			if _, err := conn.WriteToUDP(req[:], udpAddr); err != nil {
 				txMu.Lock()
 				delete(pending, txID)
 				txMu.Unlock()
 				return
 			}
-			txMu.Lock()
-			sentCount++
-			txMu.Unlock()
 		}(host, port, txID, req)
 	}
 
-	sendsDone := make(chan struct{})
-	go func() {
-		sendWG.Wait()
-		close(sendsDone)
-	}()
-
-	// Ensure context cancellation wakes ReadFromUDP promptly.
-	readDone := make(chan struct{})
-	defer func() {
-		close(readDone)
-		_ = conn.SetReadDeadline(time.Time{})
-	}()
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.SetReadDeadline(time.Now())
-		case <-readDone:
-		}
-	}()
+	// Bound reads also check context cancellation every 80ms.
+	defer conn.SetReadDeadline(time.Time{})
+	retryAt := time.Now().Add(180 * time.Millisecond)
 
 	var results []string
 	seen := make(map[string]struct{}, len(servers))
@@ -266,16 +256,21 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 			break
 		}
 
-		// If all DNS/send goroutines finished and no pending transactions remain, exit immediately.
-		select {
-		case <-sendsDone:
-			txMu.Lock()
-			remaining := len(pending)
-			txMu.Unlock()
-			if remaining == 0 {
-				return results
+		// Retransmit once on the same socket when all initial requests went unanswered.
+		txMu.Lock()
+		remaining := len(pending)
+		if len(results) == 0 && !retryAt.IsZero() && !now.Before(retryAt) {
+			for tx, addr := range pending {
+				if addr != nil {
+					req := BuildSTUNBindingRequest(tx)
+					_, _ = conn.WriteToUDP(req[:], addr)
+				}
 			}
-		default:
+			retryAt = time.Time{}
+		}
+		txMu.Unlock()
+		if remaining == 0 {
+			break
 		}
 
 		readCap := effectiveDeadline
@@ -283,7 +278,7 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 			readCap = capTime
 		}
 		_ = conn.SetReadDeadline(readCap)
-		n, _, err := conn.ReadFromUDP(buf)
+		n, source, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
@@ -298,9 +293,9 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 		copy(gotTx[:], buf[8:20])
 
 		txMu.Lock()
-		_, ours := pending[gotTx]
+		target := pending[gotTx]
 		txMu.Unlock()
-		if !ours {
+		if target == nil || target.Port != source.Port || !target.IP.Equal(source.IP) {
 			continue
 		}
 
@@ -317,12 +312,8 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 			if firstReplyAt.IsZero() {
 				firstReplyAt = time.Now()
 			}
-			select {
-			case <-sendsDone:
-				if remaining == 0 {
-					return results
-				}
-			default:
+			if remaining == 0 {
+				return results
 			}
 		}
 	}

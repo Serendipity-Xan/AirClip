@@ -43,6 +43,7 @@ const (
 // Client represents a single authenticated WebSocket connection for a device.
 type Client struct {
 	deviceID  string
+	relayV2   bool
 	conn      *websocket.Conn
 	send      chan []byte
 	done      chan struct{}
@@ -50,9 +51,10 @@ type Client struct {
 }
 
 // NewClient wraps an upgraded WebSocket connection for a device.
-func NewClient(deviceID string, conn *websocket.Conn) *Client {
+func NewClient(deviceID string, conn *websocket.Conn, relayV2 bool) *Client {
 	return &Client{
 		deviceID: deviceID,
+		relayV2:  relayV2,
 		conn:     conn,
 		send:     make(chan []byte, clientSendQueueSize),
 		done:     make(chan struct{}),
@@ -223,6 +225,17 @@ func (h *Hub) IsOnline(deviceID string) bool {
 	_, ok := h.clients[deviceID]
 	h.mu.RUnlock()
 	return ok
+}
+
+// RelayV2Client returns the exact connection that advertised v2. Sending via
+// that pointer prevents signalling an old client that replaced it mid-request.
+func (h *Hub) RelayV2Client(deviceID string) *Client {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if c := h.clients[deviceID]; c != nil && c.relayV2 {
+		return c
+	}
+	return nil
 }
 
 // SendJSON sends a JSON message to a specific connected device.

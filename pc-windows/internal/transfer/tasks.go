@@ -32,8 +32,11 @@ type View struct {
 	ID, Batch, Name, Peer, Route, State string
 	Index, Total                        int
 	Size, Bytes, Speed                  int64
+	IdleSeconds                         int64
 	Sending, RemotePaused               bool
 	Started                             time.Time
+	Note, Fallback                      string
+	Retryable, ConfirmWAN               bool
 }
 type Task struct {
 	v                      View
@@ -42,8 +45,12 @@ type Task struct {
 	local, remote          string
 	changed                chan struct{}
 	lastProgress, timeSeen time.Time
+	lastChange             time.Time
 	lastBytes              int64
 	cancel                 context.CancelFunc
+	retry, cleanup         func()
+	choice                 chan bool
+	retrying               bool
 }
 
 var registry = struct {
@@ -72,7 +79,11 @@ func Begin(batch string, index, total int, name, peer string, size int64, sendin
 		}
 	}
 	if !active {
-		clear(registry.tasks)
+		for id, old := range registry.tasks {
+			if old.local != Failed {
+				delete(registry.tasks, id)
+			}
+		}
 	}
 	id := Key(batch, index)
 	now := time.Now()
@@ -85,10 +96,18 @@ func Incoming(m protocol.TransferMeta) *Task {
 	t.Route(m.Mode)
 	return t
 }
-func (t *Task) live() bool         { return t.local == Running || t.local == Paused }
-func (t *Task) signal()            { close(t.changed); t.changed = make(chan struct{}) }
-func (t *Task) Route(route string) { registry.Lock(); defer registry.Unlock(); t.v.Route = route }
-func (t *Task) State() string      { registry.Lock(); defer registry.Unlock(); return t.local }
+func (t *Task) live() bool { return t.local == Running || t.local == Paused }
+func (t *Task) signal()    { close(t.changed); t.changed = make(chan struct{}) }
+func (t *Task) Route(route string) {
+	registry.Lock()
+	defer registry.Unlock()
+	if t.v.Route != route {
+		t.v.Route, t.v.Note = route, ""
+		t.lastChange = time.Now()
+		t.v.Bytes, t.v.Speed, t.lastBytes, t.lastProgress = 0, 0, 0, time.Now()
+	}
+}
+func (t *Task) State() string { registry.Lock(); defer registry.Unlock(); return t.local }
 func (t *Task) Held() bool {
 	registry.Lock()
 	defer registry.Unlock()
@@ -100,9 +119,29 @@ func (t *Task) Add(n int64) {
 	}
 	registry.Lock()
 	defer registry.Unlock()
-	t.v.Bytes += n
+	t.position(t.v.Bytes + n)
+}
+
+func (t *Task) SetBytes(n int64) {
+	registry.Lock()
+	defer registry.Unlock()
+	t.position(n)
+}
+
+func (t *Task) position(n int64) {
+	if n < t.v.Bytes {
+		t.v.Speed, t.lastBytes, t.lastProgress = 0, n, time.Now()
+	}
+	before := t.v.Bytes
+	t.v.Bytes = max(0, n)
 	if t.v.Size > 0 {
 		t.v.Bytes = min(t.v.Size, t.v.Bytes)
+	}
+	if before != t.v.Bytes {
+		t.lastChange = time.Now()
+	}
+	if t.v.Bytes == t.lastBytes {
+		return
 	}
 	now := time.Now()
 	if delta := now.Sub(t.lastProgress); delta >= 250*time.Millisecond {
@@ -121,15 +160,17 @@ func (t *Task) Finish(ok bool) {
 	if !t.live() {
 		return
 	}
-	t.local = Failed
-	if ok {
-		t.local = Done
-		t.v.Bytes = max(t.v.Bytes, t.v.Size)
-		if t.v.Sending && registry.sent != nil {
-			v := t.v
-			v.State = Done
-			go registry.sent(v)
-		}
+	if !ok {
+		t.fail("传输未完成，请在发送端重新发送", nil)
+		return
+	}
+	t.cleanup = nil
+	t.local = Done
+	t.v.Bytes = max(t.v.Bytes, t.v.Size)
+	if t.v.Sending && registry.sent != nil {
+		v := t.v
+		v.State = Done
+		go registry.sent(v)
 	}
 	t.signal()
 }
@@ -232,16 +273,22 @@ func Snapshot() []View {
 	var views []View
 	active := false
 	for _, t := range registry.tasks {
-		if t.local == Cancelled || t.local == Failed {
+		if t.local == Cancelled {
 			continue
 		}
 		v := t.v
 		v.State = t.local
-		v.RemotePaused = t.remote == Paused
-		if t.live() {
+		v.RemotePaused = t.remote == Paused && t.live()
+		v.Retryable, v.ConfirmWAN = t.retry != nil && !t.retrying, t.choice != nil && t.live()
+		if t.live() || t.local == Failed {
 			active = true
 		}
-		if v.RemotePaused || v.State != Running || time.Since(t.lastProgress) > 2*time.Second {
+		last := t.lastChange
+		if last.IsZero() {
+			last = v.Started
+		}
+		v.IdleSeconds = int64(time.Since(last) / time.Second)
+		if v.RemotePaused || v.State != Running || v.IdleSeconds >= 2 {
 			v.Speed = 0
 		}
 		views = append(views, v)

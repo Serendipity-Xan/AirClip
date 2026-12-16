@@ -58,7 +58,8 @@ data class LanProbeResult(
     val addr: String,
     val latencyMs: Long,
     val deviceId: String,
-    val name: String
+    val name: String,
+    val usb: Boolean = false
 )
 
 data class PushItemRequest(
@@ -100,7 +101,8 @@ data class PushItemResult(
     val bytesTransferred: Long,
     val errorCode: String? = null,
     val errorMessage: String? = null,
-    val networkFailure: Boolean = false
+    val networkFailure: Boolean = false,
+    val relayResumeId: String? = null
 )
 
 data class RefreshSummary(
@@ -267,7 +269,7 @@ object AirClipNet {
             maxRequests = 32
             maxRequestsPerHost = 12
         }
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
             .connectionPool(sharedPool)
             .dispatcher(dispatcher)
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -287,7 +289,7 @@ object AirClipNet {
             maxRequests = 48
             maxRequestsPerHost = 16
         }
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectionPool(ConnectionPool(16, 60, TimeUnit.SECONDS))
             .dispatcher(dispatcher)
@@ -355,6 +357,7 @@ object AirClipNet {
 
     fun collectLocalLanIpv4Addresses(): List<String> {
         val result = LinkedHashSet<String>()
+        val usb = mutableSetOf<String>()
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
             while (interfaces != null && interfaces.hasMoreElements()) {
@@ -371,6 +374,7 @@ object AirClipNet {
                         val ip = addr.hostAddress?.trim().orEmpty()
                         if (ip.isNotEmpty() && addr.isSiteLocalAddress) {
                             result.add(ip)
+                            if (UsbLink.isTetherInterface(name)) usb.add(ip)
                         }
                     }
                 }
@@ -378,7 +382,8 @@ object AirClipNet {
         } catch (_: Exception) {
         }
         return result.sortedWith(
-            compareByDescending<String> { it.startsWith("192.168.") }
+            compareByDescending<String> { it in usb }
+                .thenByDescending { it.startsWith("192.168.") }
                 .thenByDescending { it.startsWith("10.") }
                 .thenBy { it }
         )
@@ -429,7 +434,7 @@ object AirClipNet {
             maxRequests = 32
             maxRequestsPerHost = 12
         }
-        val client = OkHttpClient.Builder()
+        val client = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
             .protocols(listOf(Protocol.HTTP_1_1))
             .socketFactory(LanTunedSocketFactory)
             .sslSocketFactory(pinned.socketFactory, pinned.trustManager)
@@ -592,11 +597,12 @@ object AirClipNet {
             return null
         }
 
+        val order = UsbLink.ProbeOrder<LanProbeResult>(uniqueAddrs)
         val poolSize = uniqueAddrs.size.coerceAtMost(8)
         val executor = Executors.newFixedThreadPool(poolSize)
         val completion = ExecutorCompletionService<LanProbeResult?>(executor)
         try {
-            val futures = uniqueAddrs.map { addr ->
+            val futures = order.ordered.associateBy { addr ->
                 completion.submit(Callable {
                     probeSingleLanAddress(addr, pinned, token, expectedDeviceId, timeoutMs)
                 })
@@ -605,19 +611,19 @@ object AirClipNet {
             val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong() + 180L)
             repeat(futures.size) {
                 val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
-                if (remainingMs <= 0L) return null
-                val done = completion.poll(remainingMs, TimeUnit.MILLISECONDS) ?: return null
+                if (remainingMs <= 0L) return order.fallback
+                val done = completion.poll(remainingMs, TimeUnit.MILLISECONDS) ?: return order.fallback
                 val result = try {
                     done.get()
                 } catch (_: Exception) {
                     null
                 }
-                if (result != null) {
-                    futures.forEach { it.cancel(true) }
-                    return result
+                order.completed(futures.getValue(done), result) { it.copy(usb = true) }?.let { selected ->
+                    futures.keys.forEach { it.cancel(true) }
+                    return selected
                 }
             }
-            return null
+            return order.fallback
         } finally {
             executor.shutdownNow()
         }
@@ -635,7 +641,7 @@ object AirClipNet {
         val start = System.nanoTime()
         var conn: HttpsURLConnection? = null
         return try {
-            conn = (URL("https://$cleanAddr/api/v1/lan/ping").openConnection() as HttpsURLConnection).apply {
+            conn = (URL("https://$cleanAddr/api/v1/lan/ping").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -742,11 +748,15 @@ object AirClipNet {
         } finally {
             socket?.close()
         }
-        return discovered.values.toList()
+        return discovered.values.map { device ->
+            val (usb, other) = device.lanAddrs.partition(UsbLink::isUsbPeer)
+            device.copy(lanAddrs = usb + other)
+        }
     }
 
     private fun collectBroadcastAddresses(): List<InetAddress> {
         val result = LinkedHashSet<InetAddress>()
+        val usb = LinkedHashSet<InetAddress>()
         try {
             result.add(InetAddress.getByName("255.255.255.255"))
         } catch (_: Exception) {
@@ -759,18 +769,20 @@ object AirClipNet {
                 for (ia in iface.interfaceAddresses) {
                     val bcast = ia.broadcast
                     if (bcast is Inet4Address) {
-                        result.add(bcast)
+                        if (UsbLink.isTetherInterface(iface.name)) usb.add(bcast) else result.add(bcast)
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return result.toList()
+        return (usb + result).toList()
     }
 
     fun probeAndRefreshAll(prefs: AirClipPrefs): RefreshSummary {
         val config = prefs.loadConfig()
-        val cachedById = prefs.getCachedDevices().associateBy { it.deviceId }
+        val cachedById = prefs.getCachedDevices().groupBy { it.deviceId }.mapValues { (_, entries) ->
+            entries.last().copy(lanAddrs = entries.flatMap { it.lanAddrs }.distinct())
+        }
 
         val useVps = config.effectiveVpsEnabled
         val useLan = config.effectiveLanEnabled
@@ -789,7 +801,7 @@ object AirClipNet {
                 vpsLatency = elapsed
                 for (d in devices) {
                     if (d.deviceId == config.deviceId) continue
-                    val prev = cachedById[d.deviceId]
+                    val prev = mergedById[d.deviceId] ?: cachedById[d.deviceId]
                     val mergedAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct()
                     val fp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() }
                     mergedById[d.deviceId] = d.copy(lanAddrs = mergedAddrs, lanCertFp = fp)
@@ -819,7 +831,7 @@ object AirClipNet {
         }
         for (u in udpDevices) {
             if (u.deviceId == config.deviceId) continue
-            val existing = mergedById[u.deviceId]
+            val existing = mergedById[u.deviceId] ?: cachedById[u.deviceId]
             if (existing != null) {
                 mergedById[u.deviceId] = existing.copy(
                     name = u.name.ifBlank { existing.name },
@@ -842,10 +854,9 @@ object AirClipNet {
                     bestLanAddr = ""
                 )
             } else {
-                val candidateAddrs = buildList {
-                    addAll(dev.lanAddrs)
-                    remove(config.manual(dev.deviceId))
-                }.distinct()
+                val manual = config.manual(dev.deviceId)
+                val usbManual = UsbLink.isUsbPeer(manual)
+                val candidateAddrs = if (usbManual) (dev.lanAddrs + manual).distinct() else dev.lanAddrs - manual
 
                 val lanProbe = if (candidateAddrs.isNotEmpty() && dev.lanCertFp.length == 64 && config.token.isNotBlank()) {
                     probeLanAddresses(
@@ -859,13 +870,17 @@ object AirClipNet {
                     null
                 }
 
-                val result=lanProbe ?: probeLanAddresses(listOf(config.manual(dev.deviceId)),dev.lanCertFp,config.token,dev.deviceId,config.lanProbeTimeoutMs)
+                val result = if (lanProbe == null && !usbManual && manual.isNotBlank()) {
+                    probeLanAddresses(listOf(manual), dev.lanCertFp, config.token, dev.deviceId, config.lanProbeTimeoutMs)
+                } else lanProbe
                 if (result != null) {
                     dev.copy(
                         online = true,
                         lanReachable = true,
                         lanLatencyMs = result.latencyMs,
-                        bestLanAddr = result.addr
+                        lanAddrs = dev.lanAddrs.sortedByDescending { it == result.addr },
+                        bestLanAddr = result.addr,
+                        bestLanUsb = result.usb
                     )
                 } else {
                     dev.copy(
@@ -1208,7 +1223,7 @@ object AirClipNet {
         )
     }
 
-    fun streamPushRelay(
+    private fun streamPushRelayLegacy(
         serverUrl: String,
         token: String,
         req: PushItemRequest,
@@ -1235,23 +1250,27 @@ object AirClipNet {
         )
     }
 
-    /**
-     * Smart VPS relay push:
-     *  - Uses adaptive parallel HTTP/1.1 multipart upload ONLY when known size > 2 MiB and maxWorkers > 1
-     *  - Uses pooled OkHttp single-stream push for small/medium/unknown-size items or 1-thread mode
-     */
+    /** Always negotiate online files, including a single block or a single worker. */
     fun streamPushRelaySmart(
         serverUrl: String,
         token: String,
         req: PushItemRequest,
         streamProvider: () -> InputStream,
         maxWorkers: Int = MULTIPART_DEFAULT_WORKERS,
+        enabled: () -> Boolean = { true },
+        resumeId: String? = null,
         onProgress: (bytesSent: Long) -> Unit
     ): PushItemResult {
+        val base = serverUrl.trim().trimEnd('/')
+        if (resumeId != null || (base.isNotEmpty() && req.size > 0 && !req.kind.equals("text", true))) {
+            RelayV2Sender(base, token, req, streamProvider, maxWorkers, enabled, onProgress,
+                TransferTasks.get(req), relayHttpClient, multipartHttp1Client).send(resumeId)?.let { return it }
+        }
+        if (!enabled()) return PushItemResult(false, -1, "failed", 0, errorMessage = "中转已关闭或连接配置已更改")
         return if (shouldUseMultipart(req.size, maxWorkers, req.kind)) {
-            streamPushRelayMultipart(serverUrl, token, req, streamProvider, maxWorkers, onProgress)
+            streamPushRelayMultipartLegacy(serverUrl, token, req, streamProvider, maxWorkers, onProgress)
         } else {
-            streamPushRelay(serverUrl, token, req, streamProvider, onProgress)
+            streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
         }
     }
 
@@ -1264,7 +1283,7 @@ object AirClipNet {
      * 6 MiB @ 12 threads) so it works cleanly with ALL Android content:// providers while staying
      * within the server's 8 MiB out-of-order reassembly window.
      */
-    fun streamPushRelayMultipart(
+    private fun streamPushRelayMultipartLegacy(
         serverUrl: String,
         token: String,
         req: PushItemRequest,
@@ -1284,7 +1303,7 @@ object AirClipNet {
             )
         }
         if (!shouldUseMultipart(req.size, maxWorkers, req.kind)) {
-            return streamPushRelay(serverUrl, token, req, streamProvider, onProgress)
+            return streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
         }
 
         val initialChunkSize = MULTIPART_CHUNK_SIZE
@@ -1312,7 +1331,7 @@ object AirClipNet {
                     val rawErr = json?.optString("error", "").orEmpty().ifBlank { null }
                     // Backward compatibility: if server hasn't been upgraded to v1.2 multipart route (plain 404), fall back
                     if (code == 404 && errCode != "TARGET_NOT_FOUND") {
-                        return streamPushRelay(serverUrl, token, req, streamProvider, onProgress)
+                        return streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
                     }
                     return PushItemResult(
                         ok = false,
@@ -1327,7 +1346,7 @@ object AirClipNet {
                 val json = JSONObject(respBody)
                 transferId = json.optString("transfer_id", "").trim()
                 if (transferId.isEmpty()) {
-                    return streamPushRelay(serverUrl, token, req, streamProvider, onProgress)
+                    return streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
                 }
                 initMode = json.optString("mode", "stream").ifBlank { "stream" }
                 chunkSize = json.optInt("chunk_size", initialChunkSize).coerceIn(65536, 2097152)
@@ -1468,7 +1487,7 @@ object AirClipNet {
 
         if (producedChunks != chunkCount) {
             // Stream ended shorter than declared ContentResolver size — retry cleanly via single-stream push
-            return streamPushRelay(serverUrl, token, req.copy(size = -1L), streamProvider, onProgress)
+            return streamPushRelayLegacy(serverUrl, token, req.copy(size = -1L), streamProvider, onProgress)
         }
 
         // Step 3: POST /api/v1/relay/multipart/{transfer_id}/complete
@@ -1597,7 +1616,7 @@ object AirClipNet {
         )
     }
 
-    private fun applyAirClipHeaders(builder: Request.Builder, token: String, req: PushItemRequest) {
+    internal fun applyAirClipHeaders(builder: Request.Builder, token: String, req: PushItemRequest) {
         builder.header("Authorization", "Bearer $token")
         builder.header("X-AirClip-From-Id", req.fromDeviceId)
         builder.header("X-AirClip-From-Name", urlEncodeHeader(req.fromDeviceName))
@@ -1752,7 +1771,7 @@ object AirClipNet {
         var conn: HttpURLConnection? = null
         var bytesWritten = 0L
         return try {
-            val connection = URL(urlStr).openConnection() as HttpURLConnection
+            val connection = URL(urlStr).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
             conn = connection
             if (pinnedTls != null && connection is HttpsURLConnection) {
                 connection.sslSocketFactory = pinnedTls.socketFactory
@@ -1947,6 +1966,10 @@ object AirClipNet {
         if(!Routes.accept(prefs.loadConfig(),meta.fromDeviceId,meta.batchId,meta.batchTotal,RELAY))return Result.failure(IllegalStateException("该设备已关闭公网中转"))
         val transferId = meta.transferId.trim()
         if (transferId.isEmpty()) return Result.failure(IllegalArgumentException("transfer_id 为空"))
+
+        if (meta.relayVersion != 1) {
+            return RelayReceiverV2.receive(context, prefs, base, token, meta, postNotification)
+        }
 
         if (isTransferRecentlyCompleted(transferId)) {
             if (meta.mode.equals("offline", ignoreCase = true) || meta.mode.isBlank()) {
@@ -2250,7 +2273,7 @@ object AirClipNet {
             return ServerConfigInfo(ok = false, error = "未配置公网服务器")
         }
         return try {
-            val conn = (URL("$base/api/v1/server/config").openConnection() as HttpURLConnection).apply {
+            val conn = (URL("$base/api/v1/server/config").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -2286,7 +2309,7 @@ object AirClipNet {
         }
         return try {
             val payload = JSONObject().apply { put("max_offline_mb", maxOfflineMb); if(ttl>0)put("offline_ttl_seconds",ttl) }.toString().toByteArray(Charsets.UTF_8)
-            val conn = (URL("$base/api/v1/server/config").openConnection() as HttpURLConnection).apply {
+            val conn = (URL("$base/api/v1/server/config").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "PUT"
                 doOutput = true
                 connectTimeout = timeoutMs
@@ -2326,7 +2349,7 @@ object AirClipNet {
         var conn: HttpsURLConnection? = null
         return try {
             val pinned = createPinnedTls(certFp)
-            conn = (URL("https://$lanAddr/api/v1/lan/clipboard").openConnection() as HttpsURLConnection).apply {
+            conn = (URL("https://$lanAddr/api/v1/lan/clipboard").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
                 setRequestProperty("X-AirClip-From-Id",fromId)
                 sslSocketFactory = pinned.socketFactory
                 hostnameVerifier = pinned.hostnameVerifier
@@ -2391,7 +2414,7 @@ object AirClipNet {
                 put("from_device_id", fromDeviceId)
                 put("to_device_id", toDeviceId)
             }.toString().toByteArray(Charsets.UTF_8)
-            conn = (URL("$base/api/v1/clipboard/pull").openConnection() as HttpURLConnection).apply {
+            conn = (URL("$base/api/v1/clipboard/pull").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 5000

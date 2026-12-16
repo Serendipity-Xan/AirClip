@@ -234,12 +234,16 @@ class DashboardPage extends StatelessWidget {
     } else if (mask & 1 != 0 && target != null && target.lanReachable) {
       showingLanLatency = true;
       statusColor = AirClipTheme.lanGreen;
-      statusLabel = '局域网直连';
+      statusLabel = target.usbReachable ? 'USB 有线可用' : '局域网直连';
       latencyText = target.lanLatencyMs >= 0 ? '${target.lanLatencyMs}ms' : '';
       headline = target.name;
-      detail = receiverState.lanAddr.isNotEmpty
-          ? '本机前台监听已就绪 (${receiverState.lanAddr}) · 打开首页即可互传'
-          : '同 Wi-Fi 加密直连已就绪 · 退出 App 自动零耗电';
+      if (target.usbReachable) {
+        detail = '上次探测已通过 USB 网络共享连接电脑，实际通道请查看「传输」';
+      } else {
+        detail = receiverState.lanAddr.isNotEmpty
+            ? '本机前台监听已就绪 (${receiverState.lanAddr}) · 打开首页即可互传'
+            : '局域网加密直连已就绪 · 退出 App 自动零耗电';
+      }
     } else if (!offline &&
         mask & 6 != 0 &&
         (lastProbe?.vpsReachable == true ||
@@ -257,8 +261,8 @@ class DashboardPage extends StatelessWidget {
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '仅局域网';
       latencyText = '';
-      headline = target?.name ?? '等待同一 Wi-Fi 连接';
-      detail = '请确保手机与电脑在同一 Wi-Fi，电脑发送时保持此页打开即可自动接收';
+      headline = target?.name ?? '等待直连';
+      detail = '请开启手机 USB 网络共享，或让手机与电脑接入同一局域网后点击「探测」';
     } else {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
@@ -382,11 +386,12 @@ class DashboardPage extends StatelessWidget {
                   return ChoiceChip(
                     label: Text(dev.name, style: const TextStyle(fontSize: 12)),
                     avatar: Icon(
-                      dev.lanReachable
-                          ? Icons.wifi_rounded
-                          : (dev.online
-                                ? Icons.cloud_done_rounded
-                                : Icons.desktop_windows_rounded),
+                      switch (dev) {
+                        DeviceInfo(usbReachable: true) => Icons.usb_rounded,
+                        DeviceInfo(lanReachable: true) => Icons.lan_rounded,
+                        DeviceInfo(online: true) => Icons.cloud_done_rounded,
+                        _ => Icons.desktop_windows_rounded,
+                      },
                       size: 15,
                     ),
                     selected: isSelected,

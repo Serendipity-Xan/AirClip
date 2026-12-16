@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -24,7 +25,7 @@ type DeliveryEvent struct {
 	BatchID        string
 	FromDeviceID   string
 	FromDeviceName string
-	Mode           string // "lan" | "p2p" | "stream" | "offline"
+	Mode           string // "lan" | "usb" | "p2p" | "stream" | "offline"
 	SyncSource     string // "share" | "clipboard"
 	Count          int
 	Kind           string // "text" | "image" | "video" | "file" | "mixed"
@@ -206,6 +207,33 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 		return item.bytes, err
 	}
 	return a.enqueueItem(meta, item), nil
+}
+
+// CreateRelayTemp keeps partial downloads outside the published batch folders.
+func (a *Aggregator) CreateRelayTemp() (*os.File, error) {
+	return os.CreateTemp(a.cache.Root(), "relay-*.part")
+}
+
+// IngestRelayFile moves a verified, closed temporary file exactly once, even
+// when the user's destination is the normal batch cache.
+func (a *Aggregator) IngestRelayFile(meta protocol.TransferMeta, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != meta.Size {
+		return fmt.Errorf("中转文件大小不符，预期 %d 字节", meta.Size)
+	}
+	dir := a.getConfig().ReceiveDir
+	if dir == "" {
+		dir = filepath.Join(a.cache.Root(), SanitizeBatchID(meta.BatchID))
+	}
+	item := receivedItem{meta: meta, path: path, bytes: meta.Size}
+	if err := publishInDir(&item, dir); err != nil {
+		return err
+	}
+	a.enqueueItem(meta, item)
+	return nil
 }
 
 // CreateCacheFile creates a streaming file in the underlying CacheManager for direct chunked writers (such as P2P).
@@ -409,6 +437,8 @@ func FormatNotification(ev DeliveryEvent) (title, body string) {
 	switch ev.Mode {
 	case protocol.ModeLAN:
 		route = "局域网直连"
+	case protocol.ModeUSB:
+		route = "USB 有线"
 	case protocol.ModeP2P:
 		route = "P2P 国内直连"
 	case protocol.ModeOffline:

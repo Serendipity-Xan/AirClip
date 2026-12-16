@@ -2,6 +2,7 @@ package lan
 
 import (
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,13 +50,33 @@ var preferredInterfaceKeywords = []string{
 	"lan",
 }
 
+// Windows supplies a fresh snapshot for each enumeration or discovery pass.
+// On other platforms the existing LAN ordering is unchanged.
+type usbNetwork struct {
+	interfaces map[int]bool
+	peers      map[netip.Addr]bool
+}
+
+var currentUSBNetwork = func() usbNetwork { return usbNetwork{} }
+
 type scoredIP struct {
 	ip    string
 	score int
+	usb   bool
+}
+
+func (c scoredIP) before(other scoredIP) bool {
+	if c.usb != other.usb {
+		return c.usb
+	}
+	if c.score != other.score {
+		return c.score > other.score
+	}
+	return c.ip < other.ip
 }
 
 // ListLocalIPv4s enumerates real local IPv4 addresses suitable for LAN direct transfer,
-// filtering out loopback, link-local, and virtual adapters, and prioritizing active Wi-Fi/Ethernet IPs.
+// prioritizing USB tethering before the usual Wi-Fi/Ethernet preferences.
 func ListLocalIPv4s() []string {
 	primaryIP := detectPreferredOutboundIP()
 
@@ -67,6 +88,7 @@ func ListLocalIPv4s() []string {
 		return nil
 	}
 
+	usb := currentUSBNetwork()
 	seen := make(map[string]struct{})
 	var candidates []scoredIP
 
@@ -80,7 +102,8 @@ func ListLocalIPv4s() []string {
 		if iface.Flags&net.FlagPointToPoint != 0 {
 			continue
 		}
-		if isVirtualAdapterName(iface.Name) {
+		isUSB := usb.interfaces[iface.Index]
+		if !isUSB && isVirtualAdapterName(iface.Name) {
 			continue
 		}
 
@@ -103,7 +126,7 @@ func ListLocalIPv4s() []string {
 			seen[ipStr] = struct{}{}
 
 			score := scoreInterfaceAndIP(iface.Name, ip, primaryIP)
-			candidates = append(candidates, scoredIP{ip: ipStr, score: score})
+			candidates = append(candidates, scoredIP{ip: ipStr, score: score, usb: isUSB})
 		}
 	}
 
@@ -117,10 +140,7 @@ func ListLocalIPv4s() []string {
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
-		}
-		return candidates[i].ip < candidates[j].ip
+		return candidates[i].before(candidates[j])
 	})
 
 	result := make([]string, 0, len(candidates))

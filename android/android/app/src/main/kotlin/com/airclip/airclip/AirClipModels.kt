@@ -14,8 +14,12 @@ data class DeviceInfo(
     val lastSeen: Long,
     val lanReachable: Boolean = false,
     val lanLatencyMs: Long = -1L,
-    val bestLanAddr: String = ""
+    val bestLanAddr: String = "",
+    val bestLanUsb: Boolean = false
 ) {
+    // Snapshot of the successful probe only. Transfers select and verify their own route.
+    private val usbReachable get() = lanReachable && bestLanAddr.isNotBlank() && bestLanUsb
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("device_id", deviceId)
         put("name", name)
@@ -27,6 +31,7 @@ data class DeviceInfo(
         put("lan_reachable", lanReachable)
         put("lan_latency_ms", lanLatencyMs)
         put("best_lan_addr", bestLanAddr)
+        put("usb_reachable", usbReachable)
     }
 
     fun toMap(): Map<String, Any?> = mapOf(
@@ -39,7 +44,8 @@ data class DeviceInfo(
         "last_seen" to lastSeen,
         "lan_reachable" to lanReachable,
         "lan_latency_ms" to lanLatencyMs,
-        "best_lan_addr" to bestLanAddr
+        "best_lan_addr" to bestLanAddr,
+        "usb_reachable" to usbReachable
     )
 
     companion object {
@@ -62,7 +68,8 @@ data class DeviceInfo(
                 lastSeen = obj.optLong("last_seen", 0L),
                 lanReachable = obj.optBoolean("lan_reachable", false),
                 lanLatencyMs = obj.optLong("lan_latency_ms", -1L),
-                bestLanAddr = obj.optString("best_lan_addr", "").trim()
+                bestLanAddr = obj.optString("best_lan_addr", "").trim(),
+                bestLanUsb = obj.optBoolean("usb_reachable", false)
             )
         }
     }
@@ -145,7 +152,9 @@ data class TransferMeta(
     val size: Long,
     val mode: String, // "lan" | "stream" | "offline"
     val syncSource: String = "share", // "share" | "clipboard"
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val relayVersion: Int = 1,
+    val chunkSize: Int = 0
 ) {
     companion object {
         fun fromJson(obj: JSONObject): TransferMeta = TransferMeta(
@@ -162,7 +171,9 @@ data class TransferMeta(
             size = obj.optLong("size", -1L),
             mode = obj.optString("mode", "offline").ifBlank { "offline" },
             syncSource = obj.optString("sync_source", "share").ifBlank { "share" },
-            createdAt = obj.optLong("created_at", 0L)
+            createdAt = obj.optLong("created_at", 0L),
+            relayVersion = obj.optInt("relay_v", 1),
+            chunkSize = obj.optInt("chunk_size", 0)
         )
     }
 }
@@ -182,7 +193,8 @@ data class TransferHistoryEntry(
     val direction: String = "sent", // "sent" | "received"
     val syncSource: String = "share", // "share" | "clipboard"
     val textPreview: String? = null,
-    val savedUri: String? = null
+    val savedUri: String? = null,
+    val fallback: String? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -200,6 +212,7 @@ data class TransferHistoryEntry(
         put("sync_source", syncSource)
         if (textPreview != null) put("text_preview", textPreview)
         if (savedUri != null) put("saved_uri", savedUri)
+        if (!fallback.isNullOrBlank()) put("fallback", fallback)
     }
 
     fun toMap(): Map<String, Any?> = mapOf(
@@ -217,7 +230,8 @@ data class TransferHistoryEntry(
         "direction" to direction,
         "sync_source" to syncSource,
         "text_preview" to textPreview,
-        "saved_uri" to savedUri
+        "saved_uri" to savedUri,
+        "fallback" to fallback
     )
 
     companion object {
@@ -236,7 +250,8 @@ data class TransferHistoryEntry(
             direction = obj.optString("direction", "sent").ifBlank { "sent" },
             syncSource = obj.optString("sync_source", "share").ifBlank { "share" },
             textPreview = obj.optString("text_preview", "").ifBlank { null },
-            savedUri = obj.optString("saved_uri", "").ifBlank { null }
+            savedUri = obj.optString("saved_uri", "").ifBlank { null },
+            fallback = obj.optString("fallback", "").ifBlank { null }
         )
     }
 }

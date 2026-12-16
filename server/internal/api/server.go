@@ -40,6 +40,7 @@ var errReceiverTimeout = errors.New("receiver did not claim stream in time")
 type Server struct {
 	configMu             sync.Mutex
 	controls             controlStore
+	relayV2              *relayStore
 	cfg                  *config.Config
 	devices              *store.DeviceStore
 	offline              *store.OfflineStore
@@ -90,6 +91,7 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		devices:              deviceStore,
 		offline:              offlineStore,
 		hub:                  relay.NewHub(),
+		relayV2:              newRelayStore(),
 		logger:               logger,
 		receiverTimeout:      DefaultReceiverTimeout,
 		p2pOfferTimeout:      DefaultP2POfferTimeout,
@@ -128,6 +130,13 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/relay/pending", s.requireAuth(s.handleRelayPending))
 	mux.HandleFunc("GET /api/v1/relay/pull/{transfer_id}", s.requireAuth(s.handleRelayPull))
 	mux.HandleFunc("DELETE /api/v1/relay/ack/{transfer_id}", s.requireAuth(s.handleRelayAck))
+
+	mux.HandleFunc("POST /api/v2/relay/init", s.requireAuth(s.initRelay))
+	mux.HandleFunc("PUT /api/v2/relay/{id}/chunk/{index}", s.requireAuth(s.putRelayChunk))
+	mux.HandleFunc("GET /api/v2/relay/{id}/chunk/{index}", s.requireAuth(s.getRelayChunk))
+	mux.HandleFunc("POST /api/v2/relay/{id}/ack", s.requireAuth(s.ackRelay))
+	mux.HandleFunc("GET /api/v2/relay/{id}/status", s.requireAuth(s.statusRelay))
+	mux.HandleFunc("DELETE /api/v2/relay/{id}", s.requireAuth(s.deleteRelay))
 
 	s.loadPersistedRuntimeConfig()
 	s.handler = s.stripBasePathMiddleware(mux)
@@ -204,6 +213,7 @@ func (s *Server) StartCleaner(ctx context.Context) {
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.shutdownCh)
+		s.relayV2.shutdown()
 		s.abortAllMultipart()
 		s.hub.CloseAll()
 	})
@@ -616,9 +626,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 3: Register client, start writer goroutine, notify peers.
-	client := relay.NewClient(hello.DeviceID, conn)
+	client := relay.NewClient(hello.DeviceID, conn, r.Header.Get("X-AirClip-Relay") == "2")
 	s.hub.RegisterClient(client)
 	go s.hub.RunWriter(client)
+	s.replayRelayTransfers(client)
 
 	s.logger.Info("device connected", "device_id", hello.DeviceID, "name", hello.Name, "pending", len(pending))
 	s.hub.BroadcastJSONExcept(hello.DeviceID, protocol.WSDevicesUpdatedMessage{

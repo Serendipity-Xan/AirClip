@@ -18,6 +18,10 @@ func (a *Aggregator) publish(item *receivedItem) error {
 	if dir == "" {
 		return nil
 	}
+	return publishInDir(item, dir)
+}
+
+func publishInDir(item *receivedItem, dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}

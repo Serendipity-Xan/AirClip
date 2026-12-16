@@ -65,7 +65,7 @@ func TestRelayClientWelcomeOfflineAckAndIncomingStream(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/ws", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
+		if r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-AirClip-Relay") != "2" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

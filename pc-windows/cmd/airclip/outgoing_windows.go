@@ -2,6 +2,7 @@ package main
 
 import (
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/directhttp"
 	"airclip/pc-windows/internal/tray"
 	"context"
 	"encoding/json"
@@ -24,7 +25,7 @@ func pendingFiles(ctx context.Context, cfg config.Config, id string) ([]tray.Pen
 			return nil, e
 		}
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
-		resp, e := http.DefaultClient.Do(req)
+		resp, e := directhttp.Client.Do(req)
 		if e != nil {
 			return nil, e
 		}

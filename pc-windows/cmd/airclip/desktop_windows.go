@@ -1,11 +1,14 @@
 package main
 
 import (
+	"airclip/pc-windows/assets"
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/tray"
+	"airclip/pc-windows/internal/version"
 	"context"
 	"crypto/rand"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +30,9 @@ var desktopHTML string
 
 //go:embed desktop.js
 var desktopJS string
+
+//go:embed desktop_settings.js
+var desktopSettings string
 
 type command struct {
 	Seq                                             int64
@@ -123,9 +129,9 @@ func themeCaption(hwnd uintptr, dark bool) {
 		return hr == 0
 	}
 	// DWM expects COLORREF (0x00BBGGRR).
-	mode, background, text := uint32(0), uint32(0xfbf9f8), uint32(0x1e1b1b)
+	mode, background, text := uint32(0), uint32(0xffffff), uint32(0x211b1c)
 	if dark {
-		mode, background, text = 1, 0x1e1b1b, 0xfbf9f8
+		mode, background, text = 1, 0x181312, 0xebe2e3
 	}
 	if !set(20, mode) { // DWMWA_USE_IMMERSIVE_DARK_MODE
 		set(19, mode) // Windows 10 before 20H1
@@ -140,6 +146,13 @@ func focusDesktop(hwnd uintptr) {
 		uiUser.NewProc("ShowWindow").Call(hwnd, 9)
 	}
 	uiUser.NewProc("SetForegroundWindow").Call(hwnd)
+}
+
+func desktopDocument(key string) string {
+	page := strings.Replace(desktopHTML, "__ICON__", base64.StdEncoding.EncodeToString(assets.IconPNG256), 1)
+	script := desktopSettings + "\n" + strings.Replace(desktopJS, "__KEY__", key, 1)
+	script = strings.Replace(script, "__VERSION__", version.String(), 1)
+	return strings.Replace(page, "/*APP*/", script, 1)
 }
 
 func runDesktop() {
@@ -275,7 +288,7 @@ func runDesktop() {
 	if err != nil {
 		os.Exit(2)
 	}
-	w.SetHtml(strings.Replace(desktopHTML, "/*APP*/", strings.Replace(desktopJS, "__KEY__", key, 1), 1))
+	w.SetHtml(desktopDocument(key))
 	w.Run()
 }
 

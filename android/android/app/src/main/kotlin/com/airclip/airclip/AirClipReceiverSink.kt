@@ -55,7 +55,7 @@ object AirClipReceiverSink {
         val filename: String,
         val mimeType: String,
         val size: Long,
-        val mode: String, // "lan" | "stream" | "offline"
+        val mode: String, // "lan" | "usb" | "p2p" | "stream" | "offline"
         val syncSource: String // "share" | "clipboard"
     )
 
@@ -125,7 +125,7 @@ object AirClipReceiverSink {
     /**
      * Commits a pre-assembled local temp file (e.g., from parallel LAN multipart FileChannel writes)
      * into Android MediaStore / external storage, publishes completion on TransferProgressBus,
-     * records history, posts notification, and deletes [sourceFile].
+     * records history and posts a notification. Relay v2 owns its temp file across retries.
      */
     fun receivePreassembledFile(
         context: Context,
@@ -133,7 +133,8 @@ object AirClipReceiverSink {
         meta: IncomingMeta,
         sourceFile: File,
         startedAtMs: Long = System.currentTimeMillis(),
-        postNotification: Boolean = true
+        postNotification: Boolean = true,
+        relayCheckpoint: (() -> Unit)? = null
     ): ReceiveOutcome {
         val appCtx = context.applicationContext
         val normalizedKind = normalizeKind(meta.kind, meta.mimeType)
@@ -152,15 +153,18 @@ object AirClipReceiverSink {
         val expectedTotal = if (meta.size > 0L) meta.size else sourceFile.length()
 
         return try {
+            val checkCopy: (Long) -> Unit = { relayCheckpoint?.invoke() }
             val (savedUri, bytesWritten) = FileInputStream(sourceFile).use { fis ->
+                val required = expectedTotal.takeIf { relayCheckpoint != null }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    saveViaMediaStoreQ(appCtx, normalizedKind, safeName, mime, fis)
+                    saveViaMediaStoreQ(appCtx, normalizedKind, safeName, mime, fis, checkCopy, required)
                 } else {
-                    saveLegacyExternal(appCtx, normalizedKind, safeName, mime, fis)
+                    saveLegacyExternal(appCtx, normalizedKind, safeName, mime, fis, checkCopy, required)
                 }
             }
 
-            TransferProgressBus.publishCompleted(
+            // Once published, optional UI or history failures must never trigger a second copy.
+            runCatching { TransferProgressBus.publishCompleted(
                 context = appCtx,
                 transferId = transferId,
                 direction = "receiving",
@@ -171,7 +175,7 @@ object AirClipReceiverSink {
                 route = route,
                 peerName = peerName,
                 error = null
-            )
+            ) }
 
             val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
             val entry = TransferHistoryEntry(
@@ -191,10 +195,10 @@ object AirClipReceiverSink {
                 textPreview = null,
                 savedUri = savedUri.toString()
             )
-            prefs.appendHistory(entry)
-            broadcastHistoryUpdated(appCtx)
+            runCatching { prefs.appendHistory(entry) }
+            runCatching { broadcastHistoryUpdated(appCtx) }
 
-            if (postNotification) {
+            if (postNotification) runCatching {
                 postFileReceivedNotification(
                     context = appCtx,
                     fromName = meta.fromDeviceName,
@@ -233,7 +237,7 @@ object AirClipReceiverSink {
                 error = e.message ?: "保存接收文件失败"
             )
         } finally {
-            runCatching { sourceFile.delete() }
+            if (relayCheckpoint == null) runCatching { sourceFile.delete() }
         }
     }
 
@@ -479,7 +483,8 @@ object AirClipReceiverSink {
         filename: String,
         mimeType: String,
         inputStream: InputStream,
-        onProgress: (Long) -> Unit = {}
+        onProgress: (Long) -> Unit = {},
+        requiredSize: Long? = null
     ): Pair<Uri, Long> {
         val resolver = context.contentResolver
         val (collection, relativePath) = when (kind) {
@@ -521,10 +526,11 @@ object AirClipReceiverSink {
                 out.flush()
             } ?: throw IOException("无法打开媒体输出流")
 
+            if (requiredSize != null && requiredSize != total) throw IOException("接收文件长度不符")
             val doneValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(uri, doneValues, null, null)
+            if (resolver.update(uri, doneValues, null, null) <= 0) throw IOException("发布接收文件失败")
             return Pair(uri, total)
         } catch (e: Exception) {
             try {
@@ -542,7 +548,8 @@ object AirClipReceiverSink {
         filename: String,
         mimeType: String,
         inputStream: InputStream,
-        onProgress: (Long) -> Unit = {}
+        onProgress: (Long) -> Unit = {},
+        requiredSize: Long? = null
     ): Pair<Uri, Long> {
         val baseDirType = when (kind) {
             "image" -> Environment.DIRECTORY_PICTURES
@@ -558,9 +565,10 @@ object AirClipReceiverSink {
         }
 
         val file = resolveUniqueFile(targetDir, filename)
+        val staging = if (requiredSize == null) file else File.createTempFile(".airclip-", ".part", targetDir)
         var total = 0L
         try {
-            FileOutputStream(file).use { out ->
+            FileOutputStream(staging).use { out ->
                 val buf = ByteArray(BUFFER_SIZE)
                 while (true) {
                     val read = inputStream.read(buf)
@@ -571,9 +579,15 @@ object AirClipReceiverSink {
                 }
                 out.flush()
             }
+            if (requiredSize != null) {
+                if (requiredSize != total) throw IOException("接收文件长度不符")
+                synchronized(this) {
+                    if (file.exists() || !staging.renameTo(file)) throw IOException("发布接收文件失败")
+                }
+            }
         } catch (e: Exception) {
             try {
-                file.delete()
+                staging.delete()
             } catch (_: Exception) {
             }
             throw e
@@ -792,6 +806,7 @@ object AirClipReceiverSink {
 
     private fun routeDisplayName(route: String): String = when (route) {
         "lan" -> "局域网直连"
+        "usb" -> "USB 有线"
         "p2p" -> "P2P 国内直连"
         "stream" -> "公网流式"
         "offline" -> "离线暂存"

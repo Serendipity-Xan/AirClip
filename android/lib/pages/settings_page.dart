@@ -1,14 +1,15 @@
-import '../widgets/route_panel.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/airclip_models.dart';
+import '../theme/airclip_page_route.dart';
 import '../theme/airclip_theme.dart';
 import '../widgets/fl_card.dart';
+import '../widgets/route_panel.dart';
 import 'devices_page.dart';
 
-const String kAirClipVersion = '1.4.0';
+const String kAirClipVersion = '1.5.0';
 
 class _SettingsSnapshot {
   const _SettingsSnapshot({
@@ -149,7 +150,7 @@ class _SettingsPageState extends State<SettingsPage> {
   };
 
   void _pushSubPage(Widget page) {
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+    Navigator.of(context).push(AirClipPageRoute<void>(builder: (_) => page));
   }
 
   Future<void> _showAboutDialog() async {

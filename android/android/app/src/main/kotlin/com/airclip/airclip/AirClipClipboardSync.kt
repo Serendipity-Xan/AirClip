@@ -108,17 +108,27 @@ object AirClipClipboardSync {
         var pullRes: AirClipNet.ClipboardPullHttpResult? = null
 
         // 1. Tier 1: LAN direct live clipboard read (zero server hop, ~20ms)
-        if (useLan && lanAddr != null && target.lanCertFp.length == 64) {
-            val lanTry = AirClipNet.pullClipboardLan(lanAddr, target.lanCertFp, config.token,fromId=config.deviceId)
+        val usb = resolved.usb
+        if (useLan && allowed and LAN != 0 && lanAddr != null && target.lanCertFp.length == 64) {
+            val lanTry = AirClipNet.pullClipboardLan(lanAddr, target.lanCertFp, config.token, fromId = config.deviceId)
             if (lanTry.ok) {
-                pullRes = lanTry
+                pullRes = if (usb) lanTry.copy(mode = "usb") else lanTry
+            } else if (usb) {
+                val other = ordinaryLanAfterUsb(config, prefs, target, lanAddr)
+                if (other != null && prefs.loadConfig().allowsTransfer(config, target.deviceId, LAN)) {
+                    pullRes = AirClipNet.pullClipboardLan(other, target.lanCertFp, config.token, fromId = config.deviceId)
+                }
             } else if (!useVps) {
                 pullRes = lanTry
             }
         }
+        if (usb && pullRes?.ok != true) {
+            return ClipboardActionOutcome(false, "pull", kind = "error", message = "USB 获取失败，未切换公网，请重新获取")
+        }
 
         // 2. Tier 2: WAN live clipboard pull via VPS WebSocket -> HTTP memory handoff
-        if (pullRes == null && useVps) {
+        if (pullRes == null && useVps && prefs.loadConfig().allowsTransfer(config, target.deviceId, DIRECT or RELAY) &&
+            prefs.loadConfig().allowed(target.deviceId) == allowed) {
             pullRes = AirClipNet.pullClipboardRelay(
                 serverUrl = serverBase,
                 token = config.token,
@@ -130,7 +140,7 @@ object AirClipClipboardSync {
 
         if (pullRes == null || !pullRes.ok) {
             // 3. Fallback when PC is offline: check VPS offline inbox for any manually sent clipboard/file
-            if (allowed and RELAY != 0) {
+            if (prefs.loadConfig().allowsTransfer(config, target.deviceId, RELAY)) {
                 val pending = AirClipNet.pullPendingItems(context, prefs, postNotification = postNotification)
                 if (pending.pulledCount > 0) {
                     return ClipboardActionOutcome(
@@ -357,7 +367,7 @@ object AirClipClipboardSync {
         val batchId = "b_${AirClipNet.randomHex(8)}"
 
         if (hasImageUri) {
-            return pushClipboardImageUri(context, prefs, config, target, lanAddr, localClipboardUri, batchId, startMs)
+            return pushClipboardImageUri(context, prefs, config, resolved, localClipboardUri, batchId, startMs)
         }
 
         if (!useVps && (!useLan || lanAddr == null)) {
@@ -391,7 +401,7 @@ object AirClipClipboardSync {
             syncSource = "clipboard"
         )
 
-        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider, usb = resolved.usb)
 
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         val preview = if (text.length > 4000) text.substring(0, 4000) else text
@@ -452,12 +462,12 @@ object AirClipClipboardSync {
         context: Context,
         prefs: AirClipPrefs,
         config: AirClipConfig,
-        target: DeviceInfo,
-        lanAddr: String?,
+        resolved: ResolvedTarget,
         uri: Uri,
         batchId: String,
         startMs: Long
     ): ClipboardActionOutcome {
+        val (target, lanAddr) = resolved
         val resolver = context.contentResolver
         val mime = resolver.getType(uri)?.ifBlank { "image/png" } ?: "image/png"
         var filename = "clipboard_${System.currentTimeMillis()}.png"
@@ -506,7 +516,7 @@ object AirClipClipboardSync {
             )
         }
 
-        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider, usb = resolved.usb)
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         return if (res.ok) {
             prefs.appendHistory(
@@ -560,6 +570,7 @@ object AirClipClipboardSync {
     }
 
     private fun routeLabel(mode: String): String = when (mode) {
+        "usb" -> "USB 有线直连"
         "lan" -> "局域网直连"
         "p2p" -> "P2P 国内直连"
         "stream" -> "公网实时"
@@ -567,124 +578,92 @@ object AirClipClipboardSync {
         else -> "已完成"
     }
 
+    data class ResolvedTarget(val device: DeviceInfo, val address: String?, val vpsFresh: Boolean, val usb: Boolean)
+
+    private fun addresses(c: AirClipConfig, peer: DeviceInfo) =
+        (listOf(peer.bestLanAddr) + peer.lanAddrs + c.manual(peer.deviceId))
+            .map { it.trim().removePrefix("https://").trimEnd('/') }.filter { it.isNotBlank() }.distinct()
+
+    internal fun ordinaryLanAfterUsb(c: AirClipConfig, prefs: AirClipPrefs, peer: DeviceInfo, failed: String): String? {
+        fun permitted() = prefs.loadConfig().allowsTransfer(c, peer.deviceId, LAN)
+        fun probe(candidates: List<String>): String? {
+            val ordinary = candidates.filter { it != failed && !UsbLink.isUsbPeer(it) }
+            return AirClipNet.probeLanAddresses(ordinary, peer.lanCertFp, c.token, peer.deviceId, c.lanProbeTimeoutMs)?.addr
+        }
+        if (!permitted()) return null
+        val other = probe(addresses(c, peer)) ?: probe(AirClipNet.discoverLanViaUdp(c.token, 350)
+            .firstOrNull { it.deviceId == peer.deviceId && it.lanCertFp == peer.lanCertFp }?.lanAddrs.orEmpty()) ?: return null
+        if (!permitted() || UsbLink.isUsbPeer(other)) return null
+        Routes.syncLan(prefs, peer, other)
+        return other.takeIf { permitted() }
+    }
+
     fun resolveTargetAndRoute(
         config: AirClipConfig,
         prefs: AirClipPrefs,
-        preferredTargetId: String?
-    ): Triple<DeviceInfo, String?, Boolean>? {
-        var vpsFresh = false
-        val isForceVpsMissingServer = config.routes.isEmpty() && !config.allowLan && config.allowVps && config.serverUrl.isBlank()
-        val useVps = config.effectiveVpsEnabled
-        val useLan = !isForceVpsMissingServer && config.effectiveLanEnabled
-
-        var remoteDevices = prefs.getRemoteDevices()
-        if (useVps && config.token.isNotBlank()) {
-            val reg = AirClipNet.registerAndFetchDevices(config, timeoutMs = 2500)
-            if (reg.isSuccess) {
-                vpsFresh = true
-                val prevById = remoteDevices.associateBy { it.deviceId }
-                val fresh = reg.getOrThrow().first
-                    .filter { it.deviceId != config.deviceId }
-                    .map { d ->
-                        val prev = prevById[d.deviceId]
-                        d.copy(
-                            lanAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct(),
-                            lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() }
-                        )
-                    }
-                if (fresh.isNotEmpty()) {
-                    prefs.saveCachedDevices(fresh)
-                    remoteDevices = prefs.getRemoteDevices()
-                }
+        preferredTargetId: String?,
+        note: (String) -> Unit = {}
+    ): ResolvedTarget? {
+        var devices = prefs.getRemoteDevices()
+        fun target() = pickTarget(prefs.candidates(devices, config), preferredTargetId, config.defaultTargetId)
+        fun valid() = prefs.loadConfig().let { it.token == config.token && it.deviceId == config.deviceId }
+        fun merge(found: List<DeviceInfo>, server: Boolean) {
+            val byId = devices.associateBy { it.deviceId }.toMutableMap()
+            if (server) byId.replaceAll { _, d -> d.copy(online = false) }
+            for (d in found) {
+                if (d.deviceId == config.deviceId) continue
+                val prev = byId[d.deviceId]
+                byId[d.deviceId] = d.copy(
+                    lanAddrs = (d.lanAddrs + prev?.lanAddrs.orEmpty()).distinct(),
+                    lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() },
+                    bestLanAddr = prev?.bestLanAddr.orEmpty()
+                )
             }
+            devices = byId.values.toList()
+            if (valid()) prefs.saveCachedDevices(devices)
+        }
+        fun probe(peer: DeviceInfo?, fresh: Boolean): ResolvedTarget? {
+            if (peer == null || !valid()) return null
+            val address = AirClipNet.probeLanAddresses(addresses(config, peer), peer.lanCertFp, config.token,
+                peer.deviceId, config.lanProbeTimeoutMs)?.addr ?: return null
+            // Remember the actual route before syncing. A cable may be removed while the handshake runs.
+            val usb = UsbLink.isUsbPeer(address)
+            note(if (usb) "正在核对 USB 有线通道设置" else "正在核对局域网通道设置")
+            Routes.syncLan(prefs, peer, address)
+            if (!valid() || prefs.loadConfig().allowed(peer.deviceId) and LAN == 0) return null
+            return ResolvedTarget(peer, address, fresh, usb)
         }
 
-        Routes.syncServer(prefs)
-        var target = pickTarget(prefs.candidates(remoteDevices,config), preferredTargetId, config.defaultTargetId)
-
-        if (useLan && (target == null || target.lanAddrs.isEmpty() || target.lanCertFp.length != 64)) {
-            val udpDevices = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 550)
-                .filter { it.deviceId != config.deviceId }
-            if (udpDevices.isNotEmpty()) {
-                val mergedMap = LinkedHashMap<String, DeviceInfo>()
-                remoteDevices.forEach { mergedMap[it.deviceId] = it }
-                udpDevices.forEach { u ->
-                    val existing = mergedMap[u.deviceId]
-                    mergedMap[u.deviceId] = if (existing != null) {
-                        existing.copy(
-                            online = true,
-                            lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
-                            lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp }
-                        )
-                    } else u
-                }
-                remoteDevices = mergedMap.values.toList()
-                prefs.saveCachedDevices(remoteDevices)
-                target = pickTarget(prefs.candidates(remoteDevices,config), preferredTargetId, config.defaultTargetId)
-            }
+        note("正在探测 USB 和局域网直连")
+        val cached = target()
+        val checkUsb = runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces().asSequence().any { UsbLink.isTetherInterface(it.name) && it.isUp }
+        }.getOrDefault(false)
+        // A newly connected cable need not be in the cached Wi-Fi list yet.
+        if (!checkUsb || (cached != null && addresses(config, cached).any(UsbLink::isUsbPeer))) {
+            probe(cached, false)?.let { if (!checkUsb || it.usb) return it }
         }
+        val discovered = if (cached != null && config.allowed(cached.deviceId) and LAN == 0 && config.effectiveVpsEnabled)
+            emptyList() else AirClipNet.discoverLanViaUdp(config.token, if (cached == null) 450 else 260)
+        if (discovered.isNotEmpty()) merge(discovered, false)
+        if (checkUsb || discovered.isNotEmpty()) probe(target(), false)?.let { return it }
+        if (!valid()) return null
+        if (!config.effectiveVpsEnabled) return target()?.let { ResolvedTarget(it, null, false, false) }
 
-        val chosen = target ?: return null
-
-
-        val candidateAddrs = buildList {
-            if (chosen.bestLanAddr.isNotBlank()) add(chosen.bestLanAddr)
-            addAll(chosen.lanAddrs)
-            remove(config.manual(chosen.deviceId))
-        }.distinct()
-
-        var activeChosen = chosen
-        var lanProbe = if (candidateAddrs.isNotEmpty() && activeChosen.lanCertFp.length == 64) {
-            AirClipNet.probeLanAddresses(
-                lanAddrs = candidateAddrs,
-                certFp = activeChosen.lanCertFp,
-                token = config.token,
-                expectedDeviceId = activeChosen.deviceId,
-                timeoutMs = config.lanProbeTimeoutMs
-            )
-        } else {
-            null
+        note("正在更新设备在线状态和传输通道设置")
+        val policy = java.util.concurrent.FutureTask { Routes.syncServer(prefs) }
+        Thread(policy, "AirClip-RouteSync").start()
+        val reg = AirClipNet.registerAndFetchDevices(config, timeoutMs = 1300)
+        policy.get()
+        if (!valid() || prefs.loadConfig().normalizedServerUrl() != config.normalizedServerUrl()) return null
+        if (reg.isSuccess) merge(reg.getOrThrow().first, true)
+        val chosen = target() ?: return null
+        val fresh = reg.isSuccess
+        if (cached == null || cached.deviceId != chosen.deviceId || chosen.lanCertFp != cached.lanCertFp ||
+            addresses(config, chosen) != addresses(config, cached)) {
+            probe(chosen, fresh)?.let { return it }
         }
-
-        if (lanProbe == null && !useVps && config.token.isNotBlank()) {
-            val freshUdp = AirClipNet.discoverLanViaUdp(config.token, timeoutMs = 600)
-                .filter { it.deviceId != config.deviceId }
-            if (freshUdp.isNotEmpty()) {
-                val mergedMap = LinkedHashMap<String, DeviceInfo>()
-                remoteDevices.forEach { mergedMap[it.deviceId] = it }
-                freshUdp.forEach { u ->
-                    val existing = mergedMap[u.deviceId]
-                    mergedMap[u.deviceId] = if (existing != null) {
-                        existing.copy(
-                            online = true,
-                            lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
-                            lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp },
-                            lastSeen = u.lastSeen
-                        )
-                    } else u
-                }
-                val updatedList = mergedMap.values.toList()
-                prefs.saveCachedDevices(updatedList)
-                val refreshed = pickTarget(prefs.candidates(updatedList,config), preferredTargetId, config.defaultTargetId)
-                if (refreshed != null && refreshed.lanCertFp.length == 64 && refreshed.lanAddrs.isNotEmpty()) {
-                    activeChosen = refreshed
-                    lanProbe = AirClipNet.probeLanAddresses(
-                        lanAddrs = refreshed.lanAddrs,
-                        certFp = refreshed.lanCertFp,
-                        token = config.token,
-                        expectedDeviceId = refreshed.deviceId,
-                        timeoutMs = config.lanProbeTimeoutMs
-                    )
-                }
-            }
-        }
-
-        if(lanProbe==null) lanProbe=AirClipNet.probeLanAddresses(listOf(config.manual(chosen.deviceId)),activeChosen.lanCertFp,config.token,chosen.deviceId,config.lanProbeTimeoutMs)
-        val addr = lanProbe?.addr
-        if (addr != null) Routes.syncLan(prefs, activeChosen, addr)
-        val fresh = prefs.loadConfig()
-        if (fresh.token != config.token) return null
-        return Triple(activeChosen, addr?.takeIf { fresh.allowed(activeChosen.deviceId) and LAN != 0 }, vpsFresh)
+        return ResolvedTarget(chosen, null, fresh, false)
     }
 
     private fun pickTarget(

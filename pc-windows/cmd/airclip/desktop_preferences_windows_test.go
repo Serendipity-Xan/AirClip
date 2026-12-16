@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -77,6 +78,62 @@ func TestDesktopPreferencesPersist(t *testing.T) {
 	}
 }
 
+func TestDesktopAppearance(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	check := func(theme, accent string) {
+		t.Helper()
+		v, err := handle(command{Action: "snapshot"})
+		if err != nil || v.(objectMap)["theme"] != theme || v.(objectMap)["accent"] != accent {
+			t.Fatalf("expected snapshot theme=%q accent=%q: %v", theme, accent, err)
+		}
+		cfg, err := config.LoadFromPath(store.Path(), "")
+		if err != nil || cfg.Theme != theme || cfg.Accent != accent {
+			t.Fatalf("reloaded theme=%q accent=%q: %v", cfg.Theme, cfg.Accent, err)
+		}
+	}
+	check(store.Get().Theme, "indigo")
+	for _, accent := range []string{"violet", "teal", "green", "rose", "indigo", "amber"} {
+		if _, err := handle(command{Action: "appearance", Value: "system", State: accent}); err != nil {
+			t.Fatal(err)
+		}
+		check("system", accent)
+	}
+	if _, err := handle(command{Action: "appearance", Value: "light"}); err != nil {
+		t.Fatal(err)
+	}
+	check("light", "amber")
+
+	// Block the temporary file to simulate a failed save without changing the original.
+	if err := os.Mkdir(store.Path()+".tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle(command{Action: "appearance", Value: "dark", State: "teal"}); err == nil {
+		t.Fatal("save failure not reported")
+	}
+	check("light", "amber")
+}
+
+func TestDesktopToggleDisconnect(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	before, err := store.Update(func(c *config.Config) { c.ServerURL = "https://example.invalid" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, disconnect := range []bool{true, false} {
+		if _, err := handle(command{Action: "toggle", ID: "disconnect", Flag: disconnect}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.LoadFromPath(store.Path(), "")
+		if err != nil || cfg.Disconnect != disconnect || cfg.ServerURL != before.ServerURL || cfg.Token != before.Token {
+			t.Fatal("disconnect changed saved connection settings", err)
+		}
+		v, err := handle(command{Action: "snapshot"})
+		if err != nil || v.(objectMap)["disconnect"] != disconnect || v.(objectMap)["online"] != !disconnect {
+			t.Fatal("disconnect not reflected in snapshot", err)
+		}
+	}
+}
+
 func TestDesktopIndependentPanels(t *testing.T) {
 	store, handle := newDesktopTestHost(t)
 	initial := store.Get()
@@ -105,7 +162,8 @@ func TestDesktopRejectsInvalidPreferences(t *testing.T) {
 		{Action: "limits", Value: `{"lanPort":80,"cacheDays":-1,"cacheMB":100,"relayThreads":9}`},
 		{Action: "limits", Value: `{"lanPort":80,"cacheDays":1,"cacheMB":1,"relayThreads":9}`},
 		{Action: "limits", Value: `{"lanPort":80,"cacheDays":1,"cacheMB":100,"relayThreads":100}`},
-		{Action: "appearance", Value: "unknown"},
+		{Action: "appearance", Value: "unknown", State: "rose"},
+		{Action: "appearance", Value: "dark", State: "unknown"},
 		{Action: "hide", ID: before.DeviceID, Flag: true},
 		{Action: "settings", Address: filepath.Join(filepath.Dir(store.Path()), "STAGING", "files")},
 		{Action: "settings", Address: filepath.Dir(store.Path()), Value: "ftp://example.invalid"},
@@ -113,6 +171,9 @@ func TestDesktopRejectsInvalidPreferences(t *testing.T) {
 		if _, err := handle(q); err == nil || !reflect.DeepEqual(before, store.Get()) {
 			t.Fatalf("invalid %s accepted or partially applied", q.Action)
 		}
+	}
+	if saved, err := config.LoadFromPath(store.Path(), ""); err != nil || !reflect.DeepEqual(before, saved) {
+		t.Fatal("invalid preference changed saved configuration", err)
 	}
 }
 

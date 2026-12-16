@@ -332,7 +332,7 @@ func main() {
 
 	resolveTargetByID := func(ctx context.Context, preferredID string, allowActiveDiscovery bool) (protocol.DeviceInfo, bool) {
 		cfg := store.Network()
-		if allowActiveDiscovery {
+		if allowActiveDiscovery && (preferredID == "" || cfg.Allowed(preferredID)&config.Local != 0) {
 			fresh := discoverAndCacheLANPeers(ctx, cfg)
 			if d, ok := chooseTarget(cfg, relayClient.Status().Devices, fresh, preferredID); ok && d.LANFound {
 				return d, true
@@ -402,26 +402,8 @@ func main() {
 		}
 
 		res, err := outSender.SendFiles(runCtx, target, paths, protocol.SyncSourceShare)
-		if err != nil {
-			var apiErr *sender.APIError
-			needWaitForPhone := errors.Is(err, sender.ErrLANProbe) ||
-				(errors.As(err, &apiErr) && (apiErr.Code == "TARGET_OFFLINE_TOO_LARGE" || apiErr.Code == "OFFLINE_QUOTA_FULL"))
-
-			if needWaitForPhone {
-				if errors.Is(err, sender.ErrLANProbe) {
-					trayApp.ShowNotification("AirClip 等待局域网直连", "安全连接失败，未上传公网。请保持手机 AirClip 在前台，15 秒内将重试。")
-				} else {
-					trayApp.ShowNotification(
-						"AirClip 文件超过服务器缓冲上限",
-						"请 15 秒内打开手机端 AirClip 首页，打开后将自动开始在线/局域网传输",
-					)
-				}
-				waitedTarget, found := waitForPhoneAvailable(runCtx, target.DeviceID, target.LANOnly)
-				if found {
-					res, err = outSender.SendFiles(runCtx, waitedTarget, paths, protocol.SyncSourceShare)
-				}
-			}
-		}
+		// The sender owns retries per item. Starting the whole batch again would
+		// lose checkpoints and risk delivering completed items twice.
 
 		if err != nil {
 			log.Printf("send files to %s failed: %v", target.Hint(), err)
@@ -503,15 +485,6 @@ func main() {
 		}
 
 		res, sendErr = sendOnce(target)
-		if errors.Is(sendErr, sender.ErrLANProbe) {
-			trayApp.ShowNotification(
-				"AirClip 等待手机端接收",
-				"请 15 秒内打开手机端 AirClip 首页，打开后将自动开始传输",
-			)
-			if waitedTarget, found := waitForPhoneAvailable(runCtx, target.DeviceID, target.LANOnly); found {
-				res, sendErr = sendOnce(waitedTarget)
-			}
-		}
 
 		if sendErr != nil {
 			log.Printf("manual push (%s) to %s failed: %v", content.Kind, target.Hint(), sendErr)
@@ -552,6 +525,31 @@ func main() {
 		})
 	}
 
+	// Route control is independent of the selected file transports. Log state
+	// transitions so a persistent outage does not flood the six-second poll.
+	var routeLogMu sync.Mutex
+	var lastRouteError string
+	syncServerRoutes := func() {
+		if store.Network().ServerURL == "" {
+			return
+		}
+		err := store.SyncRoutes(runCtx)
+		if runCtx.Err() != nil {
+			return
+		}
+		routeLogMu.Lock()
+		defer routeLogMu.Unlock()
+		if err != nil {
+			if msg := err.Error(); msg != lastRouteError {
+				log.Printf("通道策略同步失败，稍后自动重试：%s", msg)
+				lastRouteError = msg
+			}
+		} else if lastRouteError != "" {
+			log.Print("通道策略同步已恢复")
+			lastRouteError = ""
+		}
+	}
+
 	desk := &desktop{}
 	home := func() { desk.open(runCtx, "home") }
 	desk.handle = desktopHandler(runCtx, desk, store, appDir, cacheDir, history, func() []protocol.DeviceInfo {
@@ -561,7 +559,7 @@ func main() {
 		syncCtx, cancel := context.WithTimeout(runCtx, 2*time.Second)
 		outSender.SyncLANRoutes(syncCtx, routePeers(store.Get(), found))
 		cancel()
-		_ = store.SyncRoutes(runCtx)
+		syncServerRoutes()
 	}, sendFilesSmart, handleManualPushClipboard, func() string {
 		addrs := getLANAddrs()
 		first := ""
@@ -728,7 +726,7 @@ func main() {
 					store.PeerPolicy(peer.DeviceID)
 				}
 			}
-			_ = store.SyncRoutes(runCtx)
+			syncServerRoutes()
 			select {
 			case <-runCtx.Done():
 				return

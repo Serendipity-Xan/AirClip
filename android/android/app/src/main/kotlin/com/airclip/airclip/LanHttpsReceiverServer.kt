@@ -98,6 +98,8 @@ class LanHttpsReceiverServer private constructor(
     private class MultipartSession(
         val id: String,
         val meta: AirClipReceiverSink.IncomingMeta,
+        // A new route may already own this batch/index when a stale session expires.
+        val job: TransferTasks.Job,
         val tempFile: File,
         val raf: RandomAccessFile,
         val channel: FileChannel,
@@ -218,7 +220,8 @@ class LanHttpsReceiverServer private constructor(
 
     private fun releaseSessionTransferState(sess: MultipartSession) {
         if (sess.stateReleased.compareAndSet(false, true)) {
-            TransferTasks.get(sess.meta)?.finish(false)
+            if (sess.job.active) sess.job.fail("局域网接收中断，请让发送方重新发送", null)
+            else if (sess.job.state == "cancelled") sess.job.finish(false)
             onTransferStateChange?.invoke(false)
         }
     }
@@ -242,8 +245,9 @@ class LanHttpsReceiverServer private constructor(
         while (it.hasNext()) {
             val entry = it.next()
             val sess = entry.value
-            val task=TransferTasks.get(sess.meta)
-            if (task?.state=="cancelled" || (now - maxOf(sess.lastActivityMs.get(),task?.seen?:0L) > idleTimeoutMs)) {
+            val task = sess.job
+            if (!task.active || TransferTasks.get(sess.meta) !== task ||
+                now - maxOf(sess.lastActivityMs.get(), task.seen) > idleTimeoutMs) {
                 if (sessions.remove(entry.key, sess)) {
                     sess.closeAndDeleteTemp()
                     releaseSessionTransferState(sess)
@@ -265,6 +269,7 @@ class LanHttpsReceiverServer private constructor(
                 val rawIn = BufferedInputStream(s.inputStream, IO_BUFFER_BYTES)
                 val rawOut = s.outputStream
 
+                val peerAddress = "${s.inetAddress.hostAddress}:${s.port}"
                 // HTTP/1.1 Keep-Alive loop: reuse TLS socket across multiple chunks / requests
                 while (running.get()) {
                     s.soTimeout = 30_000
@@ -349,7 +354,7 @@ class LanHttpsReceiverServer private constructor(
                             onActivity()
                             onTransferStateChange?.invoke(true)
                             try {
-                                handleLanPush(headers, rawIn, rawOut, clientWantsKeepAlive)
+                                handleLanPush(headers, rawIn, rawOut, clientWantsKeepAlive, localRoute(peerAddress))
                             } finally {
                                 onTransferStateChange?.invoke(false)
                                 onActivity()
@@ -359,7 +364,7 @@ class LanHttpsReceiverServer private constructor(
                         method == "POST" && path == "/api/v1/lan/multipart/init" -> {
                             val drained = drainEmptyOrSmallBody(headers, rawIn)
                             onActivity()
-                            handleMultipartInit(headers, rawOut, clientWantsKeepAlive && drained)
+                            handleMultipartInit(headers, rawOut, clientWantsKeepAlive && drained, localRoute(peerAddress))
                         }
 
                         path.startsWith("/api/v1/lan/multipart/") -> {
@@ -411,7 +416,8 @@ class LanHttpsReceiverServer private constructor(
         headers: Map<String, String>,
         rawIn: BufferedInputStream,
         rawOut: OutputStream,
-        clientWantsKeepAlive: Boolean
+        clientWantsKeepAlive: Boolean,
+        route: String
     ): Boolean {
         val fromId = headers["x-airclip-from-id"].orEmpty()
         val fromName = AirClipNet.urlDecodeHeader(headers["x-airclip-from-name"].orEmpty())
@@ -459,7 +465,7 @@ class LanHttpsReceiverServer private constructor(
             filename = filename,
             mimeType = mime,
             size = contentLength ?: declaredSize,
-            mode = "lan",
+            mode = route,
             syncSource = syncSource
         )
 
@@ -470,7 +476,7 @@ class LanHttpsReceiverServer private constructor(
         if (outcome.ok) {
             val resp = JSONObject().apply {
                 put("ok", true)
-                put("mode", "lan")
+                put("mode", route)
                 put("bytes", outcome.bytesReceived)
             }.toString()
             sendJson(rawOut, 200, "OK", resp, keepAlive = canKeepAlive)
@@ -487,7 +493,8 @@ class LanHttpsReceiverServer private constructor(
     private fun handleMultipartInit(
         headers: Map<String, String>,
         rawOut: OutputStream,
-        canKeepAlive: Boolean
+        canKeepAlive: Boolean,
+        route: String
     ): Boolean {
         val kind = headers["x-airclip-kind"].orEmpty().ifBlank { "file" }.lowercase(Locale.ROOT)
         if (kind == "text") {
@@ -565,7 +572,7 @@ class LanHttpsReceiverServer private constructor(
             filename = filename,
             mimeType = mime,
             size = totalSize,
-            mode = "lan",
+            mode = route,
             syncSource = syncSource
         )
 
@@ -590,6 +597,7 @@ class LanHttpsReceiverServer private constructor(
         val sess = MultipartSession(
             id = transferId,
             meta = incoming,
+            job = TransferTasks.receive(context, incoming),
             tempFile = tempFile,
             raf = raf,
             channel = raf.channel,
@@ -598,7 +606,6 @@ class LanHttpsReceiverServer private constructor(
             chunkCount = chunkCount,
             startedAtMs = now
         )
-        TransferTasks.receive(context,incoming)
         sessions[transferId] = sess
         onTransferStateChange?.invoke(true)
         publishSessionProgress(sess, bytesDone = 0L, force = true)
@@ -606,7 +613,7 @@ class LanHttpsReceiverServer private constructor(
         val resp = JSONObject().apply {
             put("ok", true)
             put("transfer_id", transferId)
-            put("mode", "lan")
+            put("mode", route)
             put("chunk_size", chunkSize)
             put("chunk_count", chunkCount)
         }.toString()
@@ -775,7 +782,7 @@ class LanHttpsReceiverServer private constructor(
         sess.touch()
         if (newlyReceived) {
             val totalDone = sess.bytesReceived.addAndGet(expectedLen.toLong())
-            TransferTasks.get(sess.meta)?.progress(totalDone)
+            sess.job.progress(totalDone)
             publishSessionProgress(sess, bytesDone = totalDone, force = false)
         }
 
@@ -826,10 +833,11 @@ class LanHttpsReceiverServer private constructor(
                 wLock.unlock()
             }
 
-            val job=TransferTasks.get(sess.meta)
-            job?.await()
+            val job = sess.job
+            job.await()
+            check(TransferTasks.get(sess.meta) === job) { "传输已切换到新连接" }
             val outcome = fileCommitter(sess.meta, sess.tempFile, sess.startedAtMs)
-            job?.finish(outcome.ok)
+            if (outcome.ok) job.finish(true) else job.fail(outcome.error ?: "接收文件保存失败", null)
             runCatching { sess.tempFile.delete() }
             releaseSessionTransferState(sess)
             onActivity()
@@ -837,7 +845,7 @@ class LanHttpsReceiverServer private constructor(
                 val resp = JSONObject().apply {
                     put("ok", true)
                     put("transfer_id", transferId)
-                    put("mode", "lan")
+                    put("mode", sess.meta.mode)
                     put("bytes", outcome.bytesReceived)
                 }.toString()
                 sendJson(rawOut, 200, "OK", resp, keepAlive = canKeepAlive)
@@ -905,7 +913,7 @@ class LanHttpsReceiverServer private constructor(
                 bytesDone = bytesDone,
                 bytesTotal = sess.totalSize,
                 speedBps = speedBps,
-                route = "lan",
+                route = sess.meta.mode,
                 peerName = sess.meta.fromDeviceName.ifBlank { "电脑" },
                 force = force
             )

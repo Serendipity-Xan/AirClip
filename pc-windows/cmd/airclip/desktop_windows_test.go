@@ -1,13 +1,36 @@
 package main
 
 import (
+	"airclip/pc-windows/assets"
+	"airclip/pc-windows/internal/version"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestDesktopDocument(t *testing.T) {
+	const key = "test-window-key"
+	page := desktopDocument(key)
+	for _, marker := range []string{"__ICON__", "__KEY__", "__VERSION__", "/*APP*/"} {
+		if strings.Contains(page, marker) {
+			t.Errorf("unresolved template marker %s", marker)
+		}
+	}
+	if !strings.Contains(page, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(assets.IconPNG256)) {
+		t.Error("desktop must use the original AirClip icon")
+	}
+	if !strings.Contains(page, desktopSettings) || !strings.Contains(page, `const appVersion = "`+version.String()+`"`) {
+		t.Error("desktop settings or release version missing")
+	}
+	if !strings.Contains(page, strings.NewReplacer("__KEY__", key, "__VERSION__", version.String()).Replace(desktopJS)) {
+		t.Error("desktop bridge script missing or altered")
+	}
+}
 
 // An opt-in smoke test runs the real WebView with an isolated local profile
 // and a synthetic host. It never starts discovery or reads the user's settings.
@@ -19,7 +42,24 @@ func TestDesktopRenderer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--desktop-ui")
-	cmd.Env = append(os.Environ(), "LOCALAPPDATA="+t.TempDir(), "APPDATA="+t.TempDir())
+	profile := t.TempDir()
+	cmd.Env = append(os.Environ(), "LOCALAPPDATA="+profile, "APPDATA="+profile)
+	// WebView2 helper processes may briefly retain the metrics file after
+	// the host exits. Only retry cleanup of this test's own profile.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			err := os.RemoveAll(profile)
+			if err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Error(err)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
 	input, _ := cmd.StdinPipe()
 	output, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr
@@ -29,7 +69,6 @@ func TestDesktopRenderer(t *testing.T) {
 	defer cmd.Wait()
 	defer input.Close()
 	dec, enc := json.NewDecoder(output), json.NewEncoder(input)
-	defer cancel()
 	pages := []string{"home", "live", "devices", "settings"}
 	focus := 0
 	for focus < len(pages) {

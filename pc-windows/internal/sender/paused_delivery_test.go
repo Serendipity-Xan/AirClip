@@ -64,7 +64,7 @@ func TestMultipartPauseWithoutReplay(t *testing.T) {
 					return io.NopCloser(bytes.NewReader(body[off : off+n])), nil
 				}}
 			result := make(chan error, 1)
-			go func() { _, err := s.pushLANItem(ctx, cfg, target, addr, client, item); result <- err }()
+			go func() { _, err := s.pushLANItem(ctx, cfg, target, addr, protocol.ModeLAN, client, item); result <- err }()
 			for i := 0; i < 4; i++ {
 				select {
 				case <-started:

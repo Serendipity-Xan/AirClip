@@ -115,7 +115,14 @@ func (s *Server) syncRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	out := map[string]pairRoute{}
+	// Endpoint IDs belong to storage only. Some desktop clients interpret
+	// a/b as numeric counters, which are carried separately in policies.
+	type routeMeta struct {
+		Revision int64  `json:"rev"`
+		Mask     int    `json:"mask"`
+		Waiting  string `json:"waiting"`
+	}
+	out := map[string]routeMeta{}
 	policies := map[string]routePolicy{}
 	for _, p := range rows {
 		peer := p.A
@@ -135,8 +142,7 @@ func (s *Server) syncRoutes(w http.ResponseWriter, r *http.Request) {
 				p.Waiting = ""
 			}
 		}
-		p.Policy, p.Other = routePolicy{}, routePolicy{}
-		out[peer] = p
+		out[peer] = routeMeta{Revision: p.Revision, Mask: p.Mask, Waiting: p.Waiting}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"routes": out, "version": 2, "policies": policies})
 }

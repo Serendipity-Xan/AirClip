@@ -1,10 +1,12 @@
 package config
 
 import (
+	"airclip/pc-windows/internal/directhttp"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -96,6 +98,15 @@ func (s *Store) Network() Config {
 	}
 	return c
 }
+
+// The server's original routes.a/b are string device IDs. Only policies.a/b
+// are counters. Never decode server metadata into the local Route struct.
+type routeMeta struct {
+	Revision int64  `json:"rev"`
+	Mask     int    `json:"mask"`
+	Waiting  string `json:"waiting"`
+}
+
 func (s *Store) SyncRoutes(ctx context.Context) error {
 	c := s.Network()
 	if c.ServerURL == "" || c.Token == "" {
@@ -106,6 +117,9 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 	changes := map[string]map[string]int64{}
 	policies := make(map[string]Policy)
 	for id, r := range c.Routes {
+		if !validRoutePeer(c.DeviceID, id) {
+			continue
+		}
 		edit := r.Edit
 		if r.Revision == 0 && r.Source != "" {
 			edit = r.Effective()
@@ -118,22 +132,32 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 	body, _ := json.Marshal(map[string]any{"device": c.DeviceID, "changes": changes, "version": 2, "policies": policies})
 	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.ServerURL, "/")+"/api/v1/routes", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return errors.New("通道同步服务器地址无效")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := directhttp.Client.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A URL error can include the full configured endpoint.
+		return errors.New("无法连接通道同步服务，请检查网络和服务器地址")
 	}
 	defer resp.Body.Close()
 	var answer struct {
-		Version  int               `json:"version"`
-		Policies map[string]Policy `json:"policies"`
-		Routes   map[string]Route  `json:"routes"`
+		Version  int                  `json:"version"`
+		Policies map[string]Policy    `json:"policies"`
+		Routes   map[string]routeMeta `json:"routes"`
 	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer) != nil || answer.Routes == nil {
-		return errors.New("通道同步不可用，请检查服务端版本")
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("通道同步失败，服务器返回 HTTP %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer); err != nil {
+		return fmt.Errorf("通道同步响应解析失败: %w", err)
+	}
+	if answer.Routes == nil || answer.Version >= 2 && answer.Policies == nil {
+		return errors.New("通道同步响应缺少策略数据，请检查服务端版本")
 	}
 	next := maps.Clone(c.Routes)
 	if next == nil {
@@ -142,13 +166,13 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 	if answer.Version >= 2 {
 		now := time.Now().UnixMilli()
 		for id, p := range answer.Policies {
-			if !p.valid(c.DeviceID, id) {
-				continue
+			meta := answer.Routes[id]
+			if !p.valid(c.DeviceID, id) || meta.Revision < 0 {
+				return errors.New("通道同步响应中的策略无效")
 			}
 			r := merge(next[id], c.DeviceID, id, p, now)
-			meta := answer.Routes[id]
 			r.Revision = meta.Revision
-			if r.Effective() == p.Mask && meta.Waiting == id {
+			if r.policy(c.DeviceID, id) == p && meta.Waiting == id {
 				r.Waiting = id
 			}
 			next[id] = r
@@ -159,8 +183,8 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 			continue
 		}
 		r := next[id]
-		if p.Mask < 1 || p.Mask > 7 || p.Revision < 0 || id == c.DeviceID || id == "" {
-			continue
+		if p.Mask < 1 || p.Mask > 7 || p.Revision < 0 || !validRoutePeer(c.DeviceID, id) {
+			return errors.New("通道同步响应中的通道记录无效")
 		}
 		// Legacy servers may lose their revision history. Rebase dirty edits
 		// without overwriting what was selected on this computer.
@@ -184,7 +208,10 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 			r.Edit = 0
 		}
 		r.Revision = p.Revision
-		r.Waiting = p.Waiting
+		r.Waiting = ""
+		if p.Waiting == id {
+			r.Waiting = id
+		}
 		next[id] = r
 	}
 	if answer.Version < 2 {
@@ -199,10 +226,20 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 	if maps.Equal(c.Routes, next) {
 		return nil
 	}
-	_, err = s.Update(func(v *Config) {
-		if v.Token == c.Token && v.ServerURL == c.ServerURL && !v.Disconnect && maps.Equal(v.Routes, c.Routes) {
-			v.Routes = next
+	_, err = s.updateIf(func(v *Config) bool {
+		if v.DeviceID != c.DeviceID || v.Token != c.Token || v.ServerURL != c.ServerURL || v.Disconnect {
+			return false
 		}
+		// LAN handshakes, other polls and local edits may finish during the POST.
+		// Only defer the affected peer to the next poll, never roll it back.
+		changed := false
+		for id, row := range next {
+			if before := c.Routes[id]; row != before && v.Routes[id] == before {
+				v.put(id, row)
+				changed = true
+			}
+		}
+		return changed
 	})
 	return err
 }

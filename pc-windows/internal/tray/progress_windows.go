@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"syscall"
 	"time"
 	"unsafe"
@@ -190,7 +191,17 @@ func (p *progressPanel) tick() {
 	if p.handle == 0 {
 		return
 	}
-	vs := transfer.Snapshot()
+	// Failed rows and retries belong to the desktop task list. Do not keep
+	// a permanently stalled progress window for a completed or failed batch.
+	var vs []transfer.View
+	for _, v := range transfer.Snapshot() {
+		if v.State != transfer.Failed {
+			vs = append(vs, v)
+		}
+	}
+	if !slices.ContainsFunc(vs, func(v transfer.View) bool { return v.State != transfer.Done }) {
+		vs = nil
+	}
 	if len(vs) == 0 && !p.opened && !p.active {
 		return
 	}

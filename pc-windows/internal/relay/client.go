@@ -72,7 +72,7 @@ type Client struct {
 
 	mu            sync.RWMutex
 	status        Status
-	inFlightPull  map[string]struct{}
+	inFlightPull  map[string]*relayPull // nil marks a legacy v1 pull
 	completedPull map[string]time.Time
 
 	reconfigCh chan struct{}
@@ -83,7 +83,7 @@ type Client struct {
 // NewClient creates a new VPS Relay client.
 func NewClient(opts Options) *Client {
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil, // Ignore proxy environment variables.
 		DialContext: (&net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -91,12 +91,13 @@ func NewClient(opts Options) *Client {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   relayPrefetch + 2,
 	}
 	return &Client{
 		opts: opts,
 		// No overall client Timeout so large streamed files don't abort mid-download.
 		httpClient:    &http.Client{Transport: transport},
-		inFlightPull:  make(map[string]struct{}),
+		inFlightPull:  make(map[string]*relayPull),
 		completedPull: make(map[string]time.Time),
 		reconfigCh:    make(chan struct{}, 1),
 	}
@@ -120,6 +121,14 @@ func (c *Client) Close() {
 
 // NotifyConfigChanged signals the client to tear down any stale connection and reconnect immediately.
 func (c *Client) NotifyConfigChanged() {
+	cfg := c.opts.GetConfig()
+	c.mu.RLock()
+	for _, p := range c.inFlightPull {
+		if p != nil && !p.allowed(cfg) {
+			p.cancel()
+		}
+	}
+	c.mu.RUnlock()
 	select {
 	case c.reconfigCh <- struct{}{}:
 	default:
@@ -261,11 +270,12 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 	}
 
 	dialer := websocket.Dialer{
-		Proxy:            http.ProxyFromEnvironment,
+		Proxy:            nil, // Ignore proxy environment variables.
 		HandshakeTimeout: 15 * time.Second,
 	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+cfg.Token)
+	headers.Set("X-AirClip-Relay", "2")
 
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if resp != nil && resp.Body != nil {
@@ -391,7 +401,16 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		case "incoming_transfer":
 			if msg.Transfer != nil {
 				tr := *msg.Transfer
-				go c.pullTransfer(ctx, cfg, tr)
+				if tr.RelayV == 2 {
+					// A WS reconnect must not tear down a resumable HTTP pull.
+					c.wg.Add(1)
+					go func() {
+						defer c.wg.Done()
+						c.pullTransfer(clientCtx, cfg, tr)
+					}()
+				} else {
+					go c.pullTransfer(ctx, cfg, tr)
+				}
 			}
 
 		case "p2p_offer":
@@ -466,6 +485,10 @@ func (c *Client) drainPendingItems(ctx context.Context, cfg config.Config, items
 }
 
 func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta protocol.TransferMeta) {
+	if meta.RelayV >= 2 && !validRelayMeta(meta, cfg.DeviceID) {
+		c.logf("ignore invalid relay metadata %q", meta.TransferID)
+		return
+	}
 	if !c.opts.GetConfig().Accept(meta.FromDeviceID, meta.BatchID, meta.BatchTotal, config.Relay) {
 		if c.opts.Store == nil {
 			return
@@ -495,7 +518,11 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 		}
 		delete(c.completedPull, meta.TransferID)
 	}
-	c.inFlightPull[meta.TransferID] = struct{}{}
+	var p *relayPull
+	if meta.RelayV == 2 {
+		p = newRelayPull(ctx, c, cfg, meta)
+	}
+	c.inFlightPull[meta.TransferID] = p
 	c.mu.Unlock()
 
 	defer func() {
@@ -503,6 +530,11 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 		delete(c.inFlightPull, meta.TransferID)
 		c.mu.Unlock()
 	}()
+
+	if p != nil {
+		p.run()
+		return
+	}
 
 	pullURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/pull/" + url.PathEscape(meta.TransferID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pullURL, nil)

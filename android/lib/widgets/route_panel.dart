@@ -32,6 +32,9 @@ class RoutePanel extends StatelessWidget {
       }
       return result?['ok'] == true;
     } on PlatformException {
+      if (request == _revision) {
+        state.value = {...state.value, 'ok': false, 'serverError': '通道设置读写失败'};
+      }
       return false;
     } on MissingPluginException {
       return false;
@@ -49,11 +52,16 @@ class RoutePanel extends StatelessWidget {
     if (mask & 2 != 0) 'P2P 直连',
     if (mask & 4 != 0) '公网中转',
   ].join(' → ');
-  static String description(AirClipConfig config, String? id) {
+  static String description(AirClipConfig config, String? id, {bool showError = true}) {
     final source = row(id)['source'];
     final label = names(mask(config, id));
     if (row(id)['conflict'] != null) return '$label · 两端都改过，请选择';
-    return source == null ? label : '$label · 来自$source';
+    final detail = source == null ? label : '$label · 来自$source';
+    final error = state.value['serverError'];
+    if (showError && error != null && state.value['disconnect'] != true) {
+      return '$detail · $error';
+    }
+    return row(id)['pending'] == true ? '$detail · 待同步确认' : detail;
   }
 
   static Future<void> edit(
@@ -86,7 +94,11 @@ class RoutePanel extends StatelessWidget {
             children: [
               Text(name, style: Theme.of(ctx).textTheme.titleLarge),
               const SizedBox(height: 5),
-              const Text('保存后本机立即生效，连接后自动同步到对方。已开始的批次继续使用原通道。'),
+              const Text('保存后本机立即生效，已开始的批次继续使用原通道。'),
+              if (cfg.hasServerUrl)
+                Text(state.value['disconnect'] == true
+                    ? '已完全断开服务器，当前仅通过局域网同步设置。'
+                    : '即使只选局域网直连，也会通过服务器同步通道设置。'),
               if (conflict != null) ...[
                 const SizedBox(height: 12),
                 const Text('两端都修改过设置，无法确定先后。请选择要保留的设置，或在下方重新调整。'),
@@ -104,7 +116,7 @@ class RoutePanel extends StatelessWidget {
                   ),
               ],
               for (final (bit, title, hint) in const [
-                (1, '局域网直连', '先自动发现，再试手填地址'),
+                (1, '局域网直连', '开启手机 USB 网络共享后优先走有线，拔线后切换公网需确认'),
                 (2, 'P2P 直连', '服务器协助连接，文件在两端直传'),
                 (4, '公网中转', '经服务器传输，支持离线暂存'),
               ])
@@ -209,7 +221,7 @@ class RoutePanel extends StatelessWidget {
             ListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(rows[id]['name'] ?? '已配对设备'),
-              subtitle: Text(description(config, id)),
+              subtitle: Text(description(config, id, showError: false)),
               trailing: const Icon(Icons.chevron_right),
               onTap: () =>
                   edit(context, id, rows[id]['name'] ?? '已配对设备', config),
@@ -222,8 +234,8 @@ class RoutePanel extends StatelessWidget {
               value: disconnected,
               onChanged: (v) => sync({'disconnect': v}),
             ),
-          if (config.hasServerUrl && !disconnected && data['ok'] == false)
-            const Text('本机设置已生效，连接恢复后会自动重试同步。'),
+          if (config.hasServerUrl && !disconnected && data['serverError'] != null)
+            Text('${data['serverError']}，将自动重试。'),
         ],
       );
     },

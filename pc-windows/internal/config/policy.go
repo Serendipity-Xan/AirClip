@@ -28,8 +28,11 @@ func (c Config) defaultMask() int {
 	}
 	return Local | Direct | Relay
 }
+func validRoutePeer(me, peer string) bool {
+	return peer != "" && me != peer && len(peer) <= 160 && strings.TrimSpace(peer) == peer && !strings.ContainsRune(peer, 0)
+}
 func (p Policy) valid(me, peer string) bool {
-	return peer != "" && me != peer && len(peer) <= 160 && !strings.ContainsRune(peer, 0) && p.Mask >= 1 && p.Mask <= 7 && p.A >= 0 && p.B >= 0 && p.A < 1<<60 && p.B < 1<<60 && p.At >= 0 && (p.Source == me || p.Source == peer)
+	return validRoutePeer(me, peer) && p.Mask >= 1 && p.Mask <= 7 && p.A >= 0 && p.B >= 0 && p.A < 1<<60 && p.B < 1<<60 && p.At >= 0 && (p.Source == me || p.Source == peer)
 }
 func (r Route) policy(me, peer string) Policy {
 	p := Policy{r.Effective(), r.A, r.B, r.At, r.Source}
@@ -55,16 +58,14 @@ func (c *Config) put(peer string, r Route) {
 	c.Routes[peer] = r
 }
 func (c *Config) SetRoute(peer string, mask int, address string) {
-	if peer == "" || peer == c.DeviceID || mask < 1 || mask > 7 {
+	if !validRoutePeer(c.DeviceID, peer) || mask < 1 || mask > 7 {
 		return
 	}
 	r := c.Routes[peer]
 	r.Address = address
 	p := r.policy(c.DeviceID, peer)
-	if p.Mask == 0 {
-		p = Policy{Mask: c.defaultMask(), Source: c.DeviceID}
-		r.apply(p)
-	}
+	// An explicit first save counts even if it matches the default. Only
+	// automatic discovery below may initialize a pair with zero counters.
 	if mask != p.Mask || r.Conflict != 0 {
 		p.A = max(p.A, r.OtherA)
 		p.B = max(p.B, r.OtherB)
@@ -83,13 +84,14 @@ func (c *Config) SetRoute(peer string, mask int, address string) {
 }
 func (s *Store) PeerPolicy(peer string) Policy {
 	c := s.Get()
-	if peer == "" || peer == c.DeviceID || len(peer) > 160 || strings.ContainsRune(peer, 0) {
+	if !validRoutePeer(c.DeviceID, peer) {
 		return Policy{}
 	}
 	if c.Routes[peer].Effective() == 0 {
 		c, _ = s.Update(func(v *Config) {
-			if r := v.Routes[peer]; r.Effective() == 0 && v.Token == c.Token {
-				v.SetRoute(peer, v.defaultMask(), r.Address)
+			if r := v.Routes[peer]; r.Effective() == 0 && v.Token == c.Token && v.DeviceID == c.DeviceID {
+				r.apply(Policy{Mask: v.defaultMask(), Source: v.DeviceID})
+				v.put(peer, r)
 			}
 		})
 	}

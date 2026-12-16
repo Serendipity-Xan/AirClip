@@ -18,6 +18,8 @@
 
 ## 🇨🇳 中文文档
 
+**代理与 VPN**　从 1.5.0-preview.1+9 起，Windows 和 Android 客户端默认直连，不使用环境变量或系统 HTTP 代理。仅允许代理上网的网络可能无法连接中转服务。VPN 和 TUN 仍可接管系统流量。若要让 AirClip 单独直连，可在代理软件的规则模式下为 Windows 添加前置规则 `PROCESS-NAME,AirClip.exe,DIRECT`，或在 Android VPN 的分应用设置中排除 AirClip。重新启动客户端后，在代理软件中核对实际出口。
+
 ### 项目简介
 
 **AirClip** 专为解决「手机截图、批量照片、大视频和剪贴板传电脑繁琐」而生：在手机相册或截屏界面点 **系统分享 → AirClip**，内容自动通过 **局域网直连 → 公网 P2P 打洞直连 → 自建公网多路并发中转** 投递到电脑，直接写入 Windows 剪贴板（`Ctrl+V` 即粘贴，原生兼容 DeskBox 等剪贴板历史工具）；同时支持电脑向手机反向发送文件与双向剪贴板同步。
@@ -96,6 +98,8 @@ flutter build apk --release --split-per-abi
 ---
 
 ## 🇺🇸 English
+
+**Proxies and VPNs**　Starting with 1.5.0-preview.1+9, Windows and Android clients ignore HTTP proxy settings and proxy environment variables. Proxy-only networks may block relay access. VPN and TUN routing still applies. For a direct route, use a high-priority `PROCESS-NAME,AirClip.exe,DIRECT` rule in compatible Windows proxies or exclude AirClip in your Android VPN. Restart AirClip and verify the route in your proxy client.
 
 ### Overview
 

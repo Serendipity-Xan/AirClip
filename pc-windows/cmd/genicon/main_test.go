@@ -39,7 +39,7 @@ func TestBuildICOAndSYSO(t *testing.T) {
 	if secName := string(bytes.TrimRight(syso[20:28], "\x00")); secName != ".rsrc" {
 		t.Fatalf("COFF section = %q, want .rsrc", secName)
 	}
-	wantRelocs := uint16(len(frames) + 2) // N RT_ICON + 1 RT_GROUP_ICON + 1 RT_MANIFEST
+	wantRelocs := uint16(len(frames) + 3) // RT_ICON + RT_GROUP_ICON + RT_VERSION + RT_MANIFEST
 	if gotRelocs := binary.LittleEndian.Uint16(syso[52:54]); gotRelocs != wantRelocs {
 		t.Fatalf("COFF relocations = %d, want %d", gotRelocs, wantRelocs)
 	}

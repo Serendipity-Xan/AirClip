@@ -73,7 +73,7 @@ object ForegroundReceiverManager {
     private var lanServer: LanHttpsReceiverServer? = null
     private var udpResponder: LanUdpDiscoveryResponder? = null
     private var okHttpClient: OkHttpClient? = null
-    private var webSocket: WebSocket? = null
+    @Volatile private var webSocket: WebSocket? = null
     private var certFp: String = ""
     private var activeLanToken: String = ""
     private var activeLanDeviceName: String = ""
@@ -300,7 +300,7 @@ object ForegroundReceiverManager {
                 }
 
                 if (useVps) {
-                    okHttpClient = OkHttpClient.Builder()
+                    okHttpClient = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
                         .connectTimeout(10, TimeUnit.SECONDS)
                         .readTimeout(0, TimeUnit.MILLISECONDS)
                         .pingInterval(25, TimeUnit.SECONDS)
@@ -389,7 +389,7 @@ object ForegroundReceiverManager {
         if (base.isEmpty()) return
 
         if (okHttpClient == null) {
-            okHttpClient = OkHttpClient.Builder()
+            okHttpClient = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .pingInterval(25, TimeUnit.SECONDS)
@@ -405,6 +405,7 @@ object ForegroundReceiverManager {
         val request = Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer ${config.token}")
+            .header("X-AirClip-Relay", "2")
             .build()
 
         activeWsUrl = base
@@ -434,7 +435,9 @@ object ForegroundReceiverManager {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleWsMessage(text)
+                if (webSocket === this@ForegroundReceiverManager.webSocket) {
+                    handleWsMessage(text, base, config.token)
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -442,11 +445,11 @@ object ForegroundReceiverManager {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                onWsDisconnected(null)
+                if (webSocket === this@ForegroundReceiverManager.webSocket) onWsDisconnected(null)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                onWsDisconnected(t.message)
+                if (webSocket === this@ForegroundReceiverManager.webSocket) onWsDisconnected(t.message)
             }
         })
     }
@@ -472,7 +475,13 @@ object ForegroundReceiverManager {
         mainHandler.postDelayed(reconnectRunnable, delay)
     }
 
-    private fun handleWsMessage(raw: String) {
+    // TransferTasks already invokes retry callbacks on its own worker.
+    internal fun retryRelayReceive(retry: () -> Unit) {
+        onTransferStarted()
+        try { retry() } finally { onTransferFinished() }
+    }
+
+    private fun handleWsMessage(raw: String, wsBase: String, wsToken: String) {
         val ctx = appContext ?: return
         val p = prefs ?: return
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
@@ -508,7 +517,7 @@ object ForegroundReceiverManager {
                                         meta = item.copy(mode = item.mode.ifBlank { "offline" }),
                                         postNotification = true
                                     )
-                                    if (res.isSuccess && !res.getOrThrow().skipped) {
+                                    if (item.relayVersion == 1 && res.isSuccess && !res.getOrThrow().skipped) {
                                         AirClipNet.ackRelayItem(base, cfg.token, item.transferId)
                                     }
                                 }
@@ -531,7 +540,7 @@ object ForegroundReceiverManager {
                     try {
                         if (!Routes.canPull(p.loadConfig(), meta)) Routes.syncServer(p)
                         val cfg = p.loadConfig()
-                        if (!cfg.effectiveVpsEnabled) return@execute
+                        if (cfg.normalizedServerUrl() != wsBase || cfg.token != wsToken) return@execute
                         val base = cfg.normalizedServerUrl()
                         val res = AirClipNet.pullRelayItem(
                             context = ctx,
@@ -636,7 +645,8 @@ object ForegroundReceiverManager {
                     lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() },
                     lanReachable = if (cfg.effectiveLanEnabled) (prev?.lanReachable ?: false) else false,
                     lanLatencyMs = if (cfg.effectiveLanEnabled) (prev?.lanLatencyMs ?: -1L) else -1L,
-                    bestLanAddr = if (cfg.effectiveLanEnabled) prev?.bestLanAddr.orEmpty() else ""
+                    bestLanAddr = if (cfg.effectiveLanEnabled) prev?.bestLanAddr.orEmpty() else "",
+                    bestLanUsb = cfg.effectiveLanEnabled && prev?.bestLanUsb == true
                 )
             )
         }

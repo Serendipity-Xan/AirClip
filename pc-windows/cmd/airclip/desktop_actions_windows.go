@@ -2,6 +2,7 @@ package main
 
 import (
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/qr"
 	"airclip/pc-windows/internal/sender"
@@ -26,12 +27,22 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 		dir := receiveDir(root, c)
 		switch q.Action {
 		case "snapshot":
-			rows := desktopDevices(c, peers())
+			devices := peers()
+			rows := desktopDevices(c, devices)
+			var tethered *bool
+			if q.State == "devices" {
+				ready, matches := lan.USBStatus()
+				tethered = &ready
+				if ready {
+					markUSBDevices(rows, devices, matches)
+				}
+			}
 			h.Lock()
 			version := h.version
 			h.Unlock()
 			return objectMap{
-				"devices": rows, "target": c.DefaultTargetID, "id": c.DeviceID, "name": c.DeviceName, "theme": c.Theme,
+				"devices": rows, "usbTethered": tethered, "target": c.DefaultTargetID, "id": c.DeviceID, "name": c.DeviceName,
+				"theme": c.Theme, "accent": c.Accent,
 				"server": c.ServerURL, "disconnect": c.Disconnect, "online": !c.Disconnect && c.ServerURL != "" && online(),
 				"dir": dir, "configPath": store.Path(), "tasks": transfer.Snapshot(), "page": desk.takePage(), "version": version,
 				"filesKey": c.FilesKey, "clipboardKey": c.ClipboardKey, "dragKey": c.QuickSendHotkey, "dragEnabled": c.HotkeyEnabled,
@@ -58,6 +69,8 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			return nil, h.clear(q.Version, recycleFile)
 		case "clean":
 			return cleanStaging(cache)
+		case "resolve":
+			return nil, transfer.Resolve(q.ID, q.State)
 		case "control":
 			if q.State == transfer.Running || q.State == transfer.Paused || q.State == transfer.Cancelled {
 				transfer.Apply(q.IDs, q.State, q.Whole)

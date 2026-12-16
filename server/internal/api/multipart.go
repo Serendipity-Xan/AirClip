@@ -195,6 +195,7 @@ func (s *Server) startMultipartJanitor() {
 			case <-s.shutdownCh:
 				return
 			case <-ticker.C:
+				s.relayV2.cleanExpired()
 				if removed := s.CleanExpiredMultipart(); removed > 0 {
 					s.logger.Info("cleaned abandoned multipart sessions", "removed", removed)
 				}

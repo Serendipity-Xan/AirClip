@@ -516,12 +516,13 @@ func buildPNGICO(frames []iconFrame) []byte {
 
 // ---------------------------------------------------------------------------
 // Pure-Go Windows x64 COFF (.syso) Resource Object Writer
-// Embeds RT_ICON (3), RT_GROUP_ICON (14), and RT_MANIFEST (24).
+// Embeds RT_ICON (3), RT_GROUP_ICON (14), RT_VERSION (16) and RT_MANIFEST (24).
 // ---------------------------------------------------------------------------
 
 const (
 	rtIcon      = 3
 	rtGroupIcon = 14
+	rtVersion   = 16
 	rtManifest  = 24
 	langEnUS    = 0x0409
 
@@ -618,6 +619,7 @@ func buildAMD64RsrcSYSO(frames []iconFrame, manifest []byte) []byte {
 		langID:  langEnUS,
 		data:    buildGroupIconData(frames),
 	})
+	leaves = append(leaves, rsrcLeaf{resType: rtVersion, resID: 1, langID: langEnUS, data: buildVersionInfo()})
 	if len(manifest) > 0 {
 		leaves = append(leaves, rsrcLeaf{
 			resType: rtManifest,

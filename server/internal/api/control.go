@@ -73,6 +73,9 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		s.controls.byKey[key] = current
 	}
 	s.controls.Unlock()
+	if reply == "cancelled" {
+		s.relayV2.cancelTask(key)
+	}
 	var abort *multipartSession
 	s.multipartMu.Lock()
 	for id, m := range s.multipart {

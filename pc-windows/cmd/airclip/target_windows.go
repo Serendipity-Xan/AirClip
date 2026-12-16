@@ -2,6 +2,10 @@ package main
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+
+	"airclip/pc-windows/internal/lan"
 
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
@@ -23,6 +27,15 @@ func peerList(cfg config.Config, remote, local []protocol.DeviceInfo, includeHid
 		}
 		if d.Platform == "" {
 			d.Platform = prev.Platform
+		}
+		// A Wi-Fi broadcast can arrive without its USB counterpart. Keep only
+		// tether candidates advertised by the same online, pinned identity.
+		if prev.Online && d.LANCertFP != "" && strings.EqualFold(prev.LANCertFP, d.LANCertFP) {
+			for _, addr := range prev.LANAddrs {
+				if !slices.Contains(d.LANAddrs, addr) && lan.IsUSBPeer(addr) {
+					d.LANAddrs = append(slices.Clone(d.LANAddrs), addr)
+				}
+			}
 		}
 		d.Online = prev.Online
 		d.LANFound = true

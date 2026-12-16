@@ -15,9 +15,10 @@ data class RoutePolicy(val mask: Int, val a: Long, val b: Long, val at: Long, va
             val a = obj.optLong("a", -1)
             val b = obj.optLong("b", -1)
             val source = obj.optString("source")
-            if (mask !in 1..7 || a !in 0 until Long.MAX_VALUE || b !in 0 until Long.MAX_VALUE ||
-                source != own && source != peer) return null
-            return RoutePolicy(mask, a, b, obj.optLong("at"), source)
+            val at = obj.optLong("at")
+            if (mask !in 1..7 || a !in 0L until (1L shl 60) || b !in 0L until (1L shl 60) ||
+                at < 0 || source != own && source != peer) return null
+            return RoutePolicy(mask, a, b, at, source)
         }
     }
 }
@@ -32,7 +33,7 @@ data class PairRoute(
     val conflict: RoutePolicy? = null
 ) {
     fun json() = JSONObject().put("rev", rev).put("mask", mask).put("edit", edit)
-        .put("address", address).put("policy", policy?.json()).put("conflict", conflict?.json())
+        .put("waiting", waiting).put("address", address).put("policy", policy?.json()).put("conflict", conflict?.json())
 
     fun changed(own: String, peer: String, bits: Int, now: Long): PairRoute {
         val a = maxOf(policy?.a ?: 0L, conflict?.a ?: 0L)
@@ -59,11 +60,14 @@ data class PairRoute(
 
     /** Legacy servers only have sequence numbers. Never discard an unacknowledged local change. */
     fun legacy(own: String, peer: String, revision: Long, bits: Int): PairRoute {
-        if (revision < rev || bits !in 1..7) return this
+        if (bits !in 1..7) return this
+        if (revision < rev || revision == rev && policy != null && bits != mask) {
+            return copy(rev = revision, edit = mask, waiting = "")
+        }
         if (edit != 0 && bits != edit) return copy(rev = revision)
         if (mask == bits && policy != null) return copy(rev = revision, edit = 0)
         if (policy != null && (revision == rev || conflict != null)) return this
-        return changed(own, peer, bits, 0).copy(rev = revision, edit = 0)
+        return changed(peer, own, bits, 0).copy(rev = revision, edit = 0)
     }
 
     companion object {
@@ -71,7 +75,7 @@ data class PairRoute(
             val policy = RoutePolicy.read(v.optJSONObject("policy"), own, peer)
             val edit = v.optInt("edit").takeIf { it in 1..7 } ?: 0
             val row = PairRoute(rev = v.optLong("rev"), mask = policy?.mask ?: v.optInt("mask"), edit = edit,
-                address = v.optString("address"), policy = policy,
+                waiting = v.optString("waiting"), address = v.optString("address"), policy = policy,
                 conflict = RoutePolicy.read(v.optJSONObject("conflict"), own, peer))
             if (policy != null) return row
             val migrated = if (row.mask in 1..7) row.changed(own, peer, row.mask, 0).copy(edit = 0) else row

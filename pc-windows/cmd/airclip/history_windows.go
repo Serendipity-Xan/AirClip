@@ -58,6 +58,7 @@ func cleanStaging(current string) (receiver.CleanupStats, error) {
 
 type entry struct {
 	Batch, Name, Peer, Route, Path, Identity string
+	Fallback                                 string `json:",omitempty"`
 	Size                                     int64
 	Sending                                  bool
 	At                                       time.Time
@@ -115,7 +116,7 @@ func (h *journal) add(items ...entry) {
 	}
 }
 func (h *journal) sent(v transfer.View) {
-	h.add(entry{Batch: v.Batch, Name: v.Name, Peer: v.Peer, Route: v.Route, Size: v.Size, Sending: true, At: time.Now()})
+	h.add(entry{Batch: v.Batch, Name: v.Name, Peer: v.Peer, Route: v.Route, Fallback: v.Fallback, Size: v.Size, Sending: true, At: time.Now()})
 }
 func (h *journal) received(ev receiver.DeliveryEvent) {
 	row := entry{Batch: ev.BatchID, Peer: ev.FromDeviceName, Route: ev.Mode, At: time.Now()}

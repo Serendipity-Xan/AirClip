@@ -54,12 +54,21 @@ func newTestEnv(t *testing.T, modifyCfg func(*config.Config)) *testEnv {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	ts := httptest.NewServer(srv.Handler())
+	// net/http stops tracking upgraded connections. Wait for their deferred
+	// device-store writes before TempDir removes the isolated data directory.
+	var sockets sync.WaitGroup
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			sockets.Add(1)
+			defer sockets.Done()
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
 	t.Cleanup(func() {
 		ts.CloseClientConnections()
 		srv.Shutdown()
 		ts.Close()
-		time.Sleep(50 * time.Millisecond)
+		sockets.Wait()
 	})
 	return &testEnv{
 		t:      t,
@@ -161,8 +170,8 @@ func TestHealthAndAuthRejection(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode health: %v", err)
 	}
-	if protocol.Version != "1.4.0" {
-		t.Fatalf("protocol.Version = %q, want 1.4.0", protocol.Version)
+	if protocol.Version != "1.5.0" {
+		t.Fatalf("protocol.Version = %q, want 1.5.0", protocol.Version)
 	}
 	if !health.OK || health.Version != protocol.Version {
 		t.Fatalf("unexpected health response: %+v", health)

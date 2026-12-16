@@ -273,6 +273,7 @@ void main() {
       );
       await tester.pumpWidget(
         MaterialApp(
+          theme: AirClipTheme.build(cfg.seedColor, Brightness.light),
           home: SettingsPage(
             config: cfg,
             hasNotificationPermission: true,
@@ -311,9 +312,43 @@ void main() {
       expect(find.byType(TextField), findsNothing);
 
       await tester.tap(find.text('连接与配对'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      final subpage = find.ancestor(
+        of: find.byType(BackButton),
+        matching: find.byType(Scaffold),
+      );
+      final width = tester.getSize(subpage).width;
+      final initialX = tester.getTopLeft(subpage).dx;
+      expect(initialX, inExclusiveRange(0, width * 0.1));
+      // The short entrance keeps moving without a long tail at the left edge.
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(tester.getTopLeft(subpage).dx, inExclusiveRange(0, initialX));
+      expect(
+        find.ancestor(of: subpage, matching: find.byType(DecoratedBoxTransition)),
+        findsNothing,
+      );
       await tester.pumpAndSettle();
+      expect(tester.getTopLeft(subpage).dx, 0);
       expect(find.text('扫码配对'), findsOneWidget);
       expect(find.byType(TextField), findsAtLeastNWidgets(2));
+
+      // After crossing touch slop, the page should track the finger linearly.
+      final drag = await tester.startGesture(const Offset(1, 200));
+      await drag.moveBy(const Offset(30, 0));
+      await tester.pump();
+      final start = tester.getTopLeft(subpage).dx;
+      await drag.moveBy(Offset(width * 0.25, 0));
+      await tester.pump();
+      expect(tester.getTopLeft(subpage).dx - start, closeTo(width * 0.25, 1));
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(subpage).dx, 0);
+
+      await tester.dragFrom(const Offset(1, 200), Offset(width * 0.8, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('扫码配对'), findsNothing);
+      expect(find.text('设置'), findsOneWidget);
     },
   );
 

@@ -10,9 +10,11 @@ import 'pages/media_picker_page.dart';
 import 'pages/qr_scanner_page.dart';
 import 'pages/settings_page.dart';
 import 'services/native_bridge.dart';
+import 'theme/airclip_page_route.dart';
 import 'theme/airclip_theme.dart';
 import 'widgets/fl_capsule_nav.dart';
 import 'widgets/route_panel.dart';
+import 'widgets/transfer_tasks.dart' show WanConfirmation;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,6 +48,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   String? _pendingInstallUri;
   String? _pendingInstallFilename;
   bool _installDialogOpen = false;
+  final _wanConfirmation = WanConfirmation();
   int _batches = 0;
   Timer? _monitor, _hideNotice;
   OverlayEntry? _notice;
@@ -66,8 +69,10 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       final tasks =
           await const MethodChannel(
             'com.airclip/native',
-          ).invokeListMethod<Map>('transferTasks') ??
+          ).invokeListMethod<Map<Object?, Object?>>('transferTasks') ??
           [];
+      if (!mounted) return;
+      _wanConfirmation.update(_navKey.currentState, tasks);
       final count = tasks
           .where((r) => r['state'] != 'done')
           .map((r) => r['batch'])
@@ -149,7 +154,10 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                 e.value.deviceId != _devices[e.key].deviceId ||
                 e.value.name != _devices[e.key].name ||
                 e.value.online != _devices[e.key].online ||
-                e.value.lanReachable != _devices[e.key].lanReachable,
+                e.value.lanReachable != _devices[e.key].lanReachable ||
+                e.value.usbReachable != _devices[e.key].usbReachable ||
+                e.value.bestLanAddr != _devices[e.key].bestLanAddr ||
+                e.value.lanLatencyMs != _devices[e.key].lanLatencyMs,
           );
 
       if (changed) {
@@ -594,9 +602,9 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         _devices = summary.devices;
       });
       if (!silent) {
-        final lanCount = summary.devices.where((d) => d.lanReachable).length;
-        if (lanCount > 0) {
-          _showSnack('局域网直连就绪 · 发现 $lanCount 台设备');
+        final directMessage = summary.directProbeMessage;
+        if (directMessage != null) {
+          _showSnack(directMessage);
         } else if (summary.vpsReachable) {
           _showSnack(
             '公网连接正常 (${summary.vpsLatencyMs}ms) · 发现 ${summary.devices.length} 台设备',
@@ -637,7 +645,10 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     final nav = _navKey.currentState;
     if (nav == null) return;
     final scanned = await nav.push<String>(
-      MaterialPageRoute(builder: (_) => const QrScannerPage()),
+      AirClipPageRoute<String>(
+        backgroundColor: Colors.black,
+        builder: (_) => const QrScannerPage(),
+      ),
     );
     if (!mounted || scanned == null || scanned.isEmpty) return;
     if (scanned == '__PASTE__') {
@@ -700,7 +711,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
 
     final targetId = _effectiveTargetId();
     final selectedUris = await nav.push<List<String>>(
-      MaterialPageRoute(
+      AirClipPageRoute<List<String>>(
         builder: (_) => MediaPickerPage(
           targetName: _effectiveTargetName(),
           onFallbackSystemPicker: () {

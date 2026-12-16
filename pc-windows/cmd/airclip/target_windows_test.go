@@ -8,6 +8,18 @@ import (
 	"testing"
 )
 
+func TestUSBPresenceRequiresLocalDiscovery(t *testing.T) {
+	peers := []protocol.DeviceInfo{
+		{DeviceID: "phone", LANFound: true, LANAddrs: []string{"wifi", "usb"}},
+		{DeviceID: "other", Online: true, LANAddrs: []string{"usb"}},
+	}
+	rows := desktopDevices(config.Config{}, peers)
+	markUSBDevices(rows, peers, func(addr string) bool { return addr == "usb" })
+	if rows[0]["presence"] != "已发现 USB 地址" || rows[1]["presence"] == "已发现 USB 地址" {
+		t.Fatal(rows)
+	}
+}
+
 func TestPeerPresenceAndStrictRouting(t *testing.T) {
 	cfg := config.Config{DeviceID: "pc", Token: "test", ServerURL: "https://example.test"}
 	remote := []protocol.DeviceInfo{{DeviceID: "pc", Online: true}, {DeviceID: "old", Name: "Phone"}, {DeviceID: "new", Name: "Phone"}}

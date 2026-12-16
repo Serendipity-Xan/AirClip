@@ -130,7 +130,7 @@ func EffectiveMultipartWorkers(fileSize int64, maxThreads int, kind string) int 
 
 // PushResult summarizes a completed single or batch outbound transfer.
 type PushResult struct {
-	Mode       string // "lan" | "p2p" | "stream" | "offline"
+	Mode       string // "usb" | "lan" | "p2p" | "stream" | "offline"
 	TransferID string
 	BatchID    string
 	Bytes      int64
@@ -190,6 +190,8 @@ func FriendlyError(err error) string {
 // RouteLabel returns a Chinese label for a transfer route mode.
 func RouteLabel(mode string) string {
 	switch mode {
+	case protocol.ModeUSB:
+		return "USB 有线"
 	case protocol.ModeLAN:
 		return "局域网直连"
 	case protocol.ModeP2P:
@@ -258,7 +260,10 @@ type Sender struct {
 	getConfig          func() config.Config
 	store              *config.Store
 	relayClient        *http.Client
+	legacyRelay        legacyRelayCache
 	p2pOfferClient     *http.Client
+	isUSBPeer          func(string) bool
+	discoverLAN        func(context.Context, string, int, time.Duration) []protocol.DeviceInfo
 	lanProbeTimeout    time.Duration
 	disableP2P         bool
 	p2pSTUNServers     []string
@@ -276,7 +281,7 @@ func New(getConfig func() config.Config, stores ...*config.Store) *Sender {
 	// Disable HTTP/2 multiplexing (TLSNextProto empty non-nil map + ForceAttemptHTTP2=false)
 	// so Tier 3 parallel workers open genuinely independent TCP sockets across high-RTT WAN links.
 	relayTransport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil, // Ignore proxy environment variables.
 		DialContext: (&net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -293,7 +298,7 @@ func New(getConfig func() config.Config, stores ...*config.Store) *Sender {
 		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 	}
 	offerTransport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil, // Ignore proxy environment variables.
 		DialContext: (&net.Dialer{
 			Timeout:   3 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -307,6 +312,8 @@ func New(getConfig func() config.Config, stores ...*config.Store) *Sender {
 		store:           store,
 		relayClient:     &http.Client{Transport: relayTransport},
 		p2pOfferClient:  &http.Client{Transport: offerTransport},
+		isUSBPeer:       lan.IsUSBPeer,
+		discoverLAN:     lan.DiscoverPeers,
 		lanProbeTimeout: DefaultLANProbeTimeout,
 	}
 }
@@ -468,7 +475,7 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 
 	items := make([]uploadItem, 0, len(resolved))
 	for i, filePath := range resolved {
-		info, err := os.Stat(filePath)
+		info, err := relaySourceInfo(filePath)
 		if err != nil {
 			return PushResult{}, fmt.Errorf("无法读取文件 %s: %w", filepath.Base(filePath), err)
 		}
@@ -484,6 +491,7 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 			filename:   filename,
 			mimeType:   mimeType,
 			size:       info.Size(),
+			source:     info,
 			syncSource: normSource,
 			openBody: func() (io.ReadCloser, error) {
 				f, err := os.Open(p)
@@ -529,8 +537,16 @@ func (s *sectionFileCloser) Close() error {
 	return s.file.Close()
 }
 
+// Shared by the items even when a policy change re-selects a partial batch.
+// Manual retries inherit the need for consent, never a previous approval.
+type batchAttempt struct {
+	usedUSB, confirmedWAN bool
+}
+
 type uploadItem struct {
+	attempt    *batchAttempt
 	task       *transfer.Task
+	source     os.FileInfo
 	batchID    string
 	batchIndex int
 	batchTotal int
@@ -549,8 +565,13 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 	if target.DeviceID == s.getConfig().DeviceID {
 		return PushResult{}, errors.New("不能发送给本机")
 	}
+	attempt := &batchAttempt{}
 	for i := range items {
 		it := &items[i]
+		if it.attempt != nil && it.attempt.usedUSB {
+			attempt.usedUSB = true
+		}
+		it.attempt = attempt
 		it.task = transfer.Begin(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true)
 	}
 	res, err := s.routeBatch(ctx, target, batchID, items)
@@ -559,10 +580,21 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 	}
 	cancelled := 0
 	for _, it := range items {
-		if it.task.State() == transfer.Cancelled {
+		switch it.task.State() {
+		case transfer.Cancelled:
 			cancelled++
+		case transfer.Done, transfer.Failed:
+			// A relay session may already have its own resume callback.
+			continue
+		default:
+			if err == nil {
+				it.task.Finish(true)
+				continue
+			}
+			it.task.Fail(FriendlyError(err), func() {
+				_, _ = s.sendBatch(context.Background(), target, batchID, []uploadItem{it})
+			})
 		}
-		it.task.Finish(err == nil)
 	}
 	if cancelled == len(items) {
 		return PushResult{}, transfer.ErrCancelled
@@ -579,7 +611,13 @@ func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, bat
 	if cfg.Hidden(target.DeviceID) {
 		return PushResult{}, errors.New("目标已在本机隐藏，请重新选择设备")
 	}
-	lanAddr := s.prepareRoute(ctx, cfg, &target)
+	for _, it := range items {
+		it.task.Note("正在检查局域网连接和通道设置")
+	}
+	lanAddr, probedUSB := s.prepareRoute(ctx, cfg, &target)
+	if ctx.Err() != nil {
+		return PushResult{}, ctx.Err()
+	}
 	current := s.getConfig()
 	if cfg.Token != current.Token || cfg.DeviceID != current.DeviceID || current.Hidden(target.DeviceID) {
 		return PushResult{}, errors.New("设备或配对信息已更改，请重新选择设备")
@@ -597,32 +635,66 @@ func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, bat
 	if target.LANOnly && lanAddr == "" {
 		return PushResult{}, fmt.Errorf("目标 %s %w", target.Hint(), ErrLANProbe)
 	}
-	if lanAddr != "" && isValidCertFP(target.LANCertFP) {
-		lanRes, completedBytes, remaining, lanErr := s.sendBatchLAN(ctx, cfg, target, batchID, lanAddr, items)
-		if lanErr == nil {
-			return lanRes, nil
+	attempt := items[0].attempt
+	remaining := items
+	var completed int64
+	for lanAddr != "" {
+		mode := protocol.ModeLAN
+		if probedUSB && !s.isUSBPeer(lanAddr) {
+			// The interface vanished during policy sync. Never dial the old
+			// tether address via a different route without a fresh probe.
+			attempt.usedUSB = true
+			probedUSB = false
+			lanAddr = s.alternateLAN(ctx, cfg, target, lanAddr)
+			if lanAddr == "" && target.LANOnly {
+				return PushResult{}, ErrLANProbe
+			}
+			continue
+		}
+		if probedUSB || s.isUSBPeer(lanAddr) {
+			mode = protocol.ModeUSB
+			attempt.usedUSB = true
+		}
+		res, written, pending, err := s.sendBatchLAN(ctx, cfg, target, batchID, lanAddr, mode, remaining)
+		if err == nil {
+			res.Bytes += completed
+			res.Count = len(items)
+			return res, nil
 		}
 		var apiErr *APIError
-		if errors.Is(lanErr, transfer.ErrCancelled) || target.LANOnly || strings.TrimSpace(cfg.ServerURL) == "" || errors.As(lanErr, &apiErr) || ctx.Err() != nil {
-			return PushResult{}, lanErr
+		var pathErr *os.PathError
+		if errors.Is(err, transfer.ErrCancelled) || errors.As(err, &apiErr) || errors.As(err, &pathErr) || ctx.Err() != nil {
+			return PushResult{}, err
 		}
-		// Continue only unconfirmed items, using the batch's original policy.
-		if len(remaining) < len(items) && len(remaining) > 0 {
-			remRes, err := s.routeWAN(ctx, cfg, target, batchID, remaining)
-			if err != nil {
-				return PushResult{}, err
+		remaining = pending
+		completed += written
+		if mode == protocol.ModeUSB {
+			probedUSB = false
+			for _, it := range remaining {
+				it.task.Note("USB 连接中断，正在检查其他局域网地址")
 			}
-			remRes.Bytes += completedBytes
-			remRes.Count = len(items)
-			return remRes, nil
+			lanAddr = s.alternateLAN(ctx, cfg, target, lanAddr)
+			if lanAddr != "" && !s.isUSBPeer(lanAddr) {
+				continue
+			}
 		}
+		if target.LANOnly {
+			return PushResult{}, fmt.Errorf("%s已中断，未转公网，请恢复连接后重试", RouteLabel(mode))
+		}
+		break
 	}
-
-	if strings.TrimSpace(cfg.ServerURL) == "" {
-		return PushResult{}, errors.New("局域网直连不可达且未配置中转服务器地址")
+	if attempt.usedUSB && !attempt.confirmedWAN {
+		if err := s.confirmAfterUSB(ctx, cfg, target, remaining); err != nil {
+			return PushResult{}, err
+		}
+		attempt.confirmedWAN = true
 	}
-
-	return s.routeWAN(ctx, cfg, target, batchID, items)
+	res, err := s.routeWAN(ctx, cfg, target, batchID, remaining)
+	if err == nil {
+		res.Bytes += completed
+		res.Count = len(items)
+	}
+	return res, err
 }
 func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
 	allowed := cfg.Allowed(target.DeviceID)
@@ -630,13 +702,26 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 	// replacement of the server/account still forbids a new WAN connection.
 	unchanged := func() bool {
 		now := s.getConfig()
-		return !now.Disconnect && now.ServerURL == cfg.ServerURL && now.Token == cfg.Token && now.DeviceID == cfg.DeviceID
+		return !now.Disconnect && !now.Hidden(target.DeviceID) && now.ServerURL == cfg.ServerURL && now.Token == cfg.Token && now.DeviceID == cfg.DeviceID &&
+			(!items[0].attempt.usedUSB || now.Allowed(target.DeviceID) == allowed)
 	}
-	if !unchanged() {
+	if ctx.Err() != nil {
+		return PushResult{}, ctx.Err()
+	}
+	if target.LANOnly || !unchanged() {
 		return PushResult{}, errors.New("通道已更改，请重发")
 	}
+	var reason string
+	var sent p2p.BatchResult
 	// Tier 2: P2P UDP domestic direct tunnel when target is online and LAN failed.
-	if allowed&config.Direct != 0 && target.Online && !s.disableP2P {
+	switch {
+	case allowed&config.Direct == 0:
+		reason = "当前通道设置未启用 P2P 直连"
+	case !target.Online:
+		reason = "对方公网离线，无法建立 P2P 直连"
+	case s.disableP2P:
+		reason = "本机已停用 P2P 直连"
+	default:
 		p2pItems := make([]p2p.SendItem, len(items))
 		for i, it := range items {
 			p2pItems[i] = p2p.SendItem{
@@ -675,15 +760,6 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 			PunchTimeout:     s.p2pPunchTimeout,
 			OfferHTTPTimeout: s.p2pOfferTimeout,
 		})
-		if err != nil && (routeRejected(err) || allowed&config.Relay == 0 || !unchanged()) {
-			return PushResult{}, err
-		}
-		if err != nil && p2pRes.Count > 0 && p2pRes.Count < len(items) {
-			res, sendErr := s.sendBatchRelay(ctx, cfg, target, batchID, items[p2pRes.Count:])
-			res.Count += p2pRes.Count
-			res.Bytes += p2pRes.Bytes
-			return res, sendErr
-		}
 		if err == nil {
 			return PushResult{
 				Mode:       protocol.ModeP2P,
@@ -697,25 +773,43 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 		if ctx.Err() != nil {
 			return PushResult{}, ctx.Err()
 		}
-		// Seamless fallback to Tier 3 on target offline (409), answer timeout (504), or punch failure.
+		if routeRejected(err) || errors.Is(err, transfer.ErrCancelled) || p2pRes.Count >= len(items) {
+			return PushResult{}, err
+		}
+		sent = p2pRes
+		items = items[sent.Count:]
+		reason = p2p.FailureReason(err)
 	}
-
+	for _, it := range items {
+		it.task.Fallback(reason)
+	}
 	if allowed&config.Relay == 0 || !unchanged() {
-		return PushResult{}, errors.New("直连不可用或通道已更改，未转公网中转")
+		return PushResult{}, fmt.Errorf("%s，未转公网中转", reason)
 	}
-	return s.sendBatchRelay(ctx, cfg, target, batchID, items)
+	for _, it := range items {
+		it.task.Note("正在连接公网中转")
+	}
+	res, err := s.sendBatchRelay(ctx, cfg, target, batchID, items)
+	res.Count += sent.Count
+	res.Bytes += sent.Bytes
+	return res, err
 }
 
-func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID, lanAddr string, items []uploadItem) (PushResult, int64, []uploadItem, error) {
+func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID, lanAddr, mode string, items []uploadItem) (PushResult, int64, []uploadItem, error) {
+	if mode == protocol.ModeUSB {
+		var stop context.CancelFunc
+		ctx, stop = s.watchUSB(ctx, lanAddr)
+		defer stop()
+	}
 	lanClient := newPinnedLANClient(target.LANCertFP, 0)
 	defer lanClient.CloseIdleConnections()
 
 	if len(items) == 1 {
-		res, err := s.pushLANItem(ctx, cfg, target, lanAddr, lanClient, items[0])
+		res, err := s.pushLANItem(ctx, cfg, target, lanAddr, mode, lanClient, items[0])
 		if err != nil {
 			return PushResult{}, 0, items, err
 		}
-		res.Mode = protocol.ModeLAN
+		res.Mode = mode
 		res.BatchID = batchID
 		res.Count = 1
 		res.TargetName = displayTargetName(target)
@@ -759,7 +853,7 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 					if batchCtx.Err() != nil {
 						return
 					}
-					res, err := s.pushLANItem(batchCtx, cfg, target, lanAddr, lanClient, items[idx])
+					res, err := s.pushLANItem(batchCtx, cfg, target, lanAddr, mode, lanClient, items[idx])
 					stateMu.Lock()
 					if err != nil {
 						if firstErr == nil {
@@ -788,7 +882,7 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 				firstErr = ctx.Err()
 				break
 			}
-			res, err := s.pushLANItem(ctx, cfg, target, lanAddr, lanClient, items[idx])
+			res, err := s.pushLANItem(ctx, cfg, target, lanAddr, mode, lanClient, items[idx])
 			if err != nil {
 				firstErr = err
 				break
@@ -812,11 +906,15 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 		}
 	}
 
+	if firstErr == nil && len(remaining) > 0 {
+		// The USB watcher may cancel before a worker takes its first job.
+		firstErr = ctx.Err()
+	}
 	if firstErr != nil {
 		return PushResult{}, totalBytes, remaining, firstErr
 	}
 	return PushResult{
-		Mode:       protocol.ModeLAN,
+		Mode:       mode,
 		TransferID: lastTID,
 		BatchID:    batchID,
 		Bytes:      totalBytes,
@@ -857,8 +955,8 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 	}
 	return res, err
 }
-func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr string, client *http.Client, item uploadItem) (PushResult, error) {
-	return item.controlled(ctx, client, "https://"+lanAddr+"/api/v1/lan/control", cfg.Token, protocol.ModeLAN, func(ctx context.Context) (PushResult, error) {
+func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr, mode string, client *http.Client, item uploadItem) (PushResult, error) {
+	return item.controlled(ctx, client, "https://"+lanAddr+"/api/v1/lan/control", cfg.Token, mode, func(ctx context.Context) (PushResult, error) {
 		workers := EffectiveLANMultipartWorkers(item.size, item.kind)
 		if workers > 1 && item.openRange != nil {
 			return s.pushLANMultipart(ctx, cfg, target, lanAddr, client, item, workers)
@@ -1046,19 +1144,9 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 	if concurrency < 1 {
 		concurrency = 1
 	}
-	perFileMax := maxThreads / 2
-	if perFileMax < 1 {
-		perFileMax = 1
-	}
-	if perFileMax > 4 {
-		perFileMax = 4
-	}
-	if maxThreads == 1 {
-		perFileMax = 1
-	}
-
-	batchCtx, cancelBatch := context.WithCancel(ctx)
-	defer cancelBatch()
+	// Divide the upload budget across active files. A failed upload must
+	// not cancel unrelated transfers or strand queued tasks.
+	perFileMax := maxThreads / concurrency
 
 	type fileResult struct {
 		res PushResult
@@ -1071,35 +1159,32 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 	}
 	close(jobs)
 
-	var firstErrMu sync.Mutex
-	var firstErr error
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for idx := range jobs {
-				if batchCtx.Err() != nil {
+				if ctx.Err() != nil {
 					return
 				}
-				res, err := s.pushRelayItem(batchCtx, cfg, target, items[idx], perFileMax)
+				res, err := s.pushRelayItem(ctx, cfg, target, items[idx], perFileMax)
 				results[idx] = fileResult{res: res, err: err}
-				if err != nil {
-					firstErrMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-						cancelBatch()
-					}
-					firstErrMu.Unlock()
-					return
-				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
-
-	if firstErr != nil {
-		return PushResult{}, firstErr
+	if err := ctx.Err(); err != nil {
+		return PushResult{}, err
+	}
+	var rejected error
+	for _, r := range results {
+		if routeRejected(r.err) {
+			rejected = r.err
+		} else if r.err != nil {
+			return PushResult{}, r.err
+		}
+	}
+	if rejected != nil {
+		return PushResult{}, rejected
 	}
 
 	var totalBytes int64
@@ -1126,15 +1211,21 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 }
 
 func (s *Sender) pushRelayItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, maxThreads int) (PushResult, error) {
+	if target.Online && item.kind != protocol.KindText && item.size > 0 && item.openRange != nil && !s.legacyRelay.contains(cfg.ServerURL) {
+		u := relayUpload{sender: s, cfg: cfg, target: target, item: item, workers: NormalizeRelayMaxThreads(maxThreads), count: (item.size-1)/MultipartChunkSize + 1}
+		return u.send(ctx)
+	}
 	return item.controlled(ctx, s.relayClient, strings.TrimRight(cfg.ServerURL, "/")+"/api/v1/relay/control", cfg.Token, protocol.ModeStream, func(ctx context.Context) (PushResult, error) {
-		// Adaptive multipart: only files > 2 MiB with effective workers > 1 use multipart; smaller files & text use single-stream push.
-		effectiveWorkers := EffectiveMultipartWorkers(item.size, maxThreads, item.kind)
-		if effectiveWorkers > 1 && item.openRange != nil {
-			return s.pushMultipart(ctx, cfg, target, item, effectiveWorkers)
-		}
-		relayURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/push"
-		return s.doPush(ctx, cfg, target, relayURL, s.relayClient, item, false)
+		return s.pushRelayLegacy(ctx, cfg, target, item, maxThreads)
 	})
+}
+
+func (s *Sender) pushRelayLegacy(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, maxThreads int) (PushResult, error) {
+	if workers := EffectiveMultipartWorkers(item.size, maxThreads, item.kind); workers > 1 && item.openRange != nil {
+		return s.pushMultipart(ctx, cfg, target, item, workers)
+	}
+	relayURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/push"
+	return s.doPush(ctx, cfg, target, relayURL, s.relayClient, item, false)
 }
 
 func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, workers int) (PushResult, error) {
@@ -1409,15 +1500,20 @@ func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.
 	}, nil
 }
 
-// probeLAN concurrently probes all target.LANAddrs via GET /api/v1/lan/ping (300ms timeout,
-// TLS certificate pinned to target.LANCertFP) and returns the fastest reachable host:port.
 func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
+	addr, _ := s.probeLANRoute(ctx, target)
+	return addr
+}
+
+// Race pinned pings in a single timeout window. Keep the first ordinary LAN
+// response in reserve until every USB candidate has failed or timed out.
+func (s *Sender) probeLANRoute(ctx context.Context, target protocol.DeviceInfo) (string, bool) {
 	if len(target.LANAddrs) == 0 || !isValidCertFP(target.LANCertFP) {
-		return ""
+		return "", false
 	}
 	cfg := s.getConfig()
 	if strings.TrimSpace(cfg.Token) == "" {
-		return ""
+		return "", false
 	}
 
 	timeout := s.lanProbeTimeout
@@ -1432,17 +1528,26 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 
 	client := newPinnedLANClient(target.LANCertFP, timeout)
 	defer client.CloseIdleConnections()
-	winnerCh := make(chan string, 1)
-	var wg sync.WaitGroup
-
+	type result struct {
+		addr string
+		usb  bool
+	}
+	replies := make(chan result, len(target.LANAddrs))
+	seen := make(map[string]bool)
+	pendingUSB := 0
 	for _, rawAddr := range target.LANAddrs {
 		addr := strings.TrimSpace(rawAddr)
-		if addr == "" {
+		if addr == "" || seen[addr] {
 			continue
 		}
-		wg.Add(1)
+		seen[addr] = true
+		usb := s.isUSBPeer(addr)
+		if usb {
+			pendingUSB++
+		}
 		go func(hostPort string) {
-			defer wg.Done()
+			reply := result{usb: usb}
+			defer func() { replies <- reply }()
 			pingURL := "https://" + hostPort + "/api/v1/lan/ping"
 			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, pingURL, nil)
 			if err != nil {
@@ -1467,38 +1572,30 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 			if ping.DeviceID != "" && target.DeviceID != "" && ping.DeviceID != target.DeviceID {
 				return
 			}
-			select {
-			case winnerCh <- hostPort:
-				cancel()
-			default:
-			}
+			reply.addr = hostPort
 		}(addr)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case addr := <-winnerCh:
-		return addr
-	case <-done:
+	var ordinary string
+	for range len(seen) {
 		select {
-		case addr := <-winnerCh:
-			return addr
-		default:
-			return ""
-		}
-	case <-probeCtx.Done():
-		select {
-		case addr := <-winnerCh:
-			return addr
-		default:
-			return ""
+		case r := <-replies:
+			if r.usb {
+				pendingUSB--
+				if r.addr != "" && s.isUSBPeer(r.addr) {
+					return r.addr, true
+				}
+			} else if ordinary == "" {
+				ordinary = r.addr
+			}
+			if pendingUSB == 0 && ordinary != "" {
+				return ordinary, false
+			}
+		case <-probeCtx.Done():
+			return ordinary, false
 		}
 	}
+	return ordinary, false
 }
 
 func newPinnedLANClient(expectedFP string, timeout time.Duration) *http.Client {

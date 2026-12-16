@@ -24,6 +24,53 @@ class RoutePolicyTest {
     )
 
     @Test
+    fun lanOnlyDataStillSyncsUnlessDisconnected() {
+        val row = PairRoute().changed("phone", "pc", LAN, 100).copy(address = "10.0.0.2:18443")
+        val c = cfg(routes = mapOf("pc" to row)).copy(allowVps = false)
+        assertEquals(LAN, c.allowed("pc"))
+        assertEquals(true, Routes.canSyncServer(c))
+        assertEquals(false, Routes.canSyncServer(c.copy(disconnected = true)))
+        assertEquals(false, Routes.canSyncServer(c.copy(serverUrl = "")))
+        assertEquals(false, Routes.canSyncServer(c.copy(token = "")))
+        val request = Routes.request(c)
+        assertEquals(false, request.toString().contains(row.address))
+        val meta = JSONObject().put("a", "pc").put("b", "phone").put("rev", 1).put("mask", LAN).put("waiting", "pc")
+        val reply = JSONObject().put("version", 2).put("routes", JSONObject().put("pc", meta))
+            .put("policies", request.getJSONObject("policies"))
+        val waiting = Routes.mergeServer(c, reply).getValue("pc")
+        assertEquals(0, waiting.edit)
+        assertEquals("pc", waiting.waiting)
+        assertEquals(waiting, PairRoute.read(waiting.json(), "phone", "pc"))
+        meta.put("waiting", "")
+        val ack = Routes.mergeServer(c.copy(routes = mapOf("pc" to waiting)), reply).getValue("pc")
+        assertEquals("", ack.waiting)
+        assertEquals(row.address, ack.address)
+    }
+
+    @Test
+    fun inFlightPollCannotUndoLocalEditOrBlockAnotherPeer() {
+        val sent = cfg()
+        val saved = PairRoute().changed("phone", "pc", DIRECT, 200)
+        val c = sent.copy(routes = mapOf("pc" to saved))
+        val reply = JSONObject("""{"version":2,"routes":{"pc":{"rev":1,"mask":4},"other":{"rev":2,"mask":1}},
+            "policies":{"pc":{"a":1,"b":0,"mask":4,"source":"pc","at":100},
+                        "other":{"a":1,"b":0,"mask":1,"source":"other","at":100}}}""")
+        val rows = Routes.mergeServer(c, reply, sent)
+        assertEquals(saved, rows["pc"])
+        assertEquals(LAN, rows["other"]?.mask)
+    }
+
+    @Test
+    fun legacyResetRequeuesExistingPolicy() {
+        val row = PairRoute().changed("phone", "pc", LAN, 100).copy(rev = 5, edit = 0)
+        val c = cfg(routes = mapOf("pc" to row))
+        val reset = Routes.mergeServer(c, JSONObject().put("routes", JSONObject())).getValue("pc")
+        assertEquals(0L, reset.rev)
+        assertEquals(LAN, reset.edit)
+        assertEquals(row.policy, reset.policy)
+    }
+
+    @Test
     fun adoptsPcDefaultAndPreservesExistingConfig() {
         val pcDefault = RoutePolicy(mask = LAN, a = 0, b = 0, at = 0, source = "pc")
         val fresh = PairRoute().merge(pcDefault, 1_800_000_000_000L)

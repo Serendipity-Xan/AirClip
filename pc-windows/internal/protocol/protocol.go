@@ -35,6 +35,7 @@ const (
 	KindText  = "text"
 
 	ModeLAN     = "lan"
+	ModeUSB     = "usb"
 	ModeP2P     = "p2p"
 	ModeStream  = "stream"
 	ModeOffline = "offline"
@@ -104,6 +105,8 @@ type TransferMeta struct {
 	Mode           string `json:"mode"`
 	SyncSource     string `json:"sync_source,omitempty"`
 	CreatedAt      int64  `json:"created_at"`
+	RelayV         int    `json:"relay_v,omitempty"`
+	ChunkSize      int    `json:"chunk_size,omitempty"`
 }
 
 // WSHello is sent as the first WebSocket frame after connecting.

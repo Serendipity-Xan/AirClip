@@ -218,6 +218,7 @@ class DeviceInfo {
     required this.lanReachable,
     required this.lanLatencyMs,
     required this.bestLanAddr,
+    this.usbReachable = false,
   });
 
   final String deviceId;
@@ -230,6 +231,7 @@ class DeviceInfo {
   final bool lanReachable;
   final int lanLatencyMs;
   final String bestLanAddr;
+  final bool usbReachable;
 
   factory DeviceInfo.fromMap(Map<Object?, Object?> map) {
     final rawAddrs = map['lan_addrs'];
@@ -241,6 +243,8 @@ class DeviceInfo {
         }
       }
     }
+    final reachable = map['lan_reachable'] == true;
+    final bestAddr = (map['best_lan_addr'] as String?)?.trim() ?? '';
     return DeviceInfo(
       deviceId: (map['device_id'] as String?) ?? '',
       name: (map['name'] as String?) ?? '未命名设备',
@@ -249,9 +253,11 @@ class DeviceInfo {
       lanAddrs: addrs,
       lanCertFp: (map['lan_cert_fp'] as String?) ?? '',
       lastSeen: ((map['last_seen'] as num?) ?? 0).toInt(),
-      lanReachable: (map['lan_reachable'] as bool?) ?? false,
+      lanReachable: reachable,
       lanLatencyMs: ((map['lan_latency_ms'] as num?) ?? -1).toInt(),
-      bestLanAddr: (map['best_lan_addr'] as String?) ?? '',
+      bestLanAddr: bestAddr,
+      usbReachable:
+          reachable && bestAddr.isNotEmpty && map['usb_reachable'] == true,
     );
   }
 
@@ -282,13 +288,14 @@ class TransferRecord {
     this.syncSource = 'share',
     this.textPreview,
     this.savedUri,
+    this.fallback,
   });
 
   final String id;
   final int timestamp;
   final String targetId;
   final String targetName;
-  final String route; // "lan" | "p2p" | "stream" | "offline" | "failed"
+  final String route; // "usb" | "lan" | "p2p" | "stream" | "offline" | "failed"
   final int fileCount;
   final int totalBytes;
   final String primaryKind; // "image" | "video" | "file" | "text"
@@ -299,12 +306,14 @@ class TransferRecord {
   final String syncSource; // "share" | "clipboard"
   final String? textPreview;
   final String? savedUri;
+  final String? fallback;
 
   bool get isReceived => direction == 'received';
   bool get isClipboard => syncSource == 'clipboard';
   bool get isP2P => route == 'p2p';
 
   String get routeDisplayLabel => switch (route) {
+    'usb' => 'USB 有线',
     'lan' => '局域网直连',
     'p2p' => 'P2P 国内直连',
     'stream' => '公网流式',
@@ -334,6 +343,7 @@ class TransferRecord {
       syncSource: (map['sync_source'] as String?) ?? 'share',
       textPreview: (preview != null && preview.isNotEmpty) ? preview : null,
       savedUri: (uri != null && uri.isNotEmpty) ? uri : null,
+      fallback: map['fallback'] as String?,
     );
   }
 }
@@ -526,6 +536,18 @@ class ProbeSummary {
   final int udpDiscoveredCount;
   final List<DeviceInfo> devices;
 
+  String? get directProbeMessage {
+    final direct = devices.where((d) => d.lanReachable);
+    final usbCount = direct.where((d) => d.usbReachable).length;
+    final lanCount = direct.length - usbCount;
+    if (usbCount == 0 && lanCount == 0) return null;
+    final counts = [
+      if (usbCount > 0) 'USB 有线 $usbCount 台',
+      if (lanCount > 0) '局域网 $lanCount 台',
+    ];
+    return '直连探测成功 · ${counts.join(' · ')}';
+  }
+
   factory ProbeSummary.fromMap(Map<Object?, Object?> map) {
     final rawDevices = map['devices'] as List? ?? const [];
     final devices = rawDevices
@@ -585,7 +607,7 @@ class TransferProgress {
   final int bytesDone;
   final int bytesTotal; // <= 0 if unknown
   final int speedBps;
-  final String route; // "lan" | "p2p" | "stream" | "offline" | ""
+  final String route; // "usb" | "lan" | "p2p" | "stream" | "offline" | ""
   final String peerName;
   final bool completed;
   final String? error;
