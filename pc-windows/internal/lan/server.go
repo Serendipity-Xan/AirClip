@@ -365,7 +365,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		OK:       true,
 		DeviceID: cfg.DeviceID,
 		Name:     cfg.DeviceName,
-		Platform: protocol.PlatformWindows,
+		Platform: protocol.LocalPlatform(),
 	})
 }
 

@@ -53,7 +53,7 @@ type pendingBatch struct {
 }
 
 // Aggregator buffers incoming transfers, manages atomic vs immediate batch delivery,
-// writes to the Windows clipboard, and triggers asynchronous cache cleanup.
+// writes to the clipboard, and triggers asynchronous cache cleanup.
 type Aggregator struct {
 	cache             *CacheManager
 	clip              clipboard.Writer
@@ -363,21 +363,13 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 		event.Err = a.clip.WriteText(first.text)
 	} else if len(items) == 1 && first.meta.Kind == protocol.KindImage && cfg.SingleImageMode == config.SingleImageBitmap {
 		event.Paths = []string{first.path}
-		imgBytes, readErr := os.ReadFile(first.path)
-		if readErr == nil {
-			a.echoGuard.Suppress(clipboard.HashImageBytes(imgBytes))
-			if dibErr := a.clip.WriteImageDIB(imgBytes); dibErr == nil {
-				event.WrittenAs = "bitmap"
-			} else {
-				// Graceful fallback to CF_HDROP if image format cannot be decoded (e.g. HEIC/AVIF/SVG).
-				event.WrittenAs = "files"
-				a.echoGuard.Suppress(clipboard.HashFiles([]string{first.path}))
-				event.Err = a.clip.WriteFiles([]string{first.path})
-			}
+		if err := a.writeImage(first.path); err == nil {
+			event.WrittenAs = "bitmap"
 		} else {
+			// Keep the original file available even if the native decoder rejects it.
 			event.WrittenAs = "files"
-			a.echoGuard.Suppress(clipboard.HashFiles([]string{first.path}))
-			event.Err = a.clip.WriteFiles([]string{first.path})
+			a.echoGuard.Suppress(clipboard.HashFiles(event.Paths))
+			event.Err = a.clip.WriteFiles(event.Paths)
 		}
 	} else {
 		paths := make([]string, 0, len(items))
@@ -403,6 +395,18 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 		a.onDelivered(event)
 	}
 	a.TriggerCleanup()
+}
+
+func (a *Aggregator) writeImage(path string) error {
+	if native, ok := a.clip.(clipboard.ImageFileWriter); ok {
+		return native.WriteImageFile(path)
+	}
+	imgBytes, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	a.echoGuard.Suppress(clipboard.HashImageBytes(imgBytes))
+	return a.clip.WriteImageDIB(imgBytes)
 }
 
 func summarizeKinds(items []receivedItem) string {

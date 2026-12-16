@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -51,6 +52,13 @@ func TestLoadOrCreateCertAndFingerprint(t *testing.T) {
 	if b2.Fingerprint != b1.Fingerprint {
 		t.Fatalf("reloaded fingerprint mismatch: %q vs %q", b2.Fingerprint, b1.Fingerprint)
 	}
+}
+
+func expectedPlatform() string {
+	if runtime.GOOS == "darwin" {
+		return "macos"
+	}
+	return "windows"
 }
 
 func TestUDPDiscoveryHMACAndResponder(t *testing.T) {
@@ -101,7 +109,7 @@ func TestUDPDiscoveryHMACAndResponder(t *testing.T) {
 	if err := json.Unmarshal(buf[:n], &reply); err != nil {
 		t.Fatalf("unmarshal discovery reply: %v", err)
 	}
-	if reply.DeviceID != cfg.DeviceID || reply.Name != cfg.DeviceName || reply.LANPort != 18443 || reply.LANCertFP != certFP || reply.Nonce != nonce {
+	if reply.Platform != expectedPlatform() || reply.DeviceID != cfg.DeviceID || reply.Name != cfg.DeviceName || reply.LANPort != 18443 || reply.LANCertFP != certFP || reply.Nonce != nonce {
 		t.Fatalf("unexpected discovery reply: %+v", reply)
 	}
 	wantSig := ComputeReplySig(token, nonce, cfg.DeviceID, certFP)
@@ -202,7 +210,7 @@ func TestLANServerPingAndPushAuthAndStreaming(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !pingRes.OK || pingRes.DeviceID != cfg.DeviceID || pingRes.Platform != "windows" {
+	if resp.StatusCode != http.StatusOK || !pingRes.OK || pingRes.DeviceID != cfg.DeviceID || pingRes.Platform != expectedPlatform() {
 		t.Fatalf("unexpected ping response (status=%d): %+v", resp.StatusCode, pingRes)
 	}
 

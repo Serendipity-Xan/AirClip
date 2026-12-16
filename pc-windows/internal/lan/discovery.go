@@ -337,7 +337,7 @@ func BuildDiscoveryReply(cfg config.Config, lanPort int, certFP string, nonceHex
 	return protocol.DiscoveryReply{
 		DeviceID:  cfg.DeviceID,
 		Name:      cfg.DeviceName,
-		Platform:  protocol.PlatformWindows,
+		Platform:  protocol.LocalPlatform(),
 		LANPort:   lanPort,
 		LANCertFP: certFP,
 		Nonce:     nonceHex,
