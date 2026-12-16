@@ -5,12 +5,17 @@ import (
 	"golang.org/x/sys/windows"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
+var pipeAttempt atomic.Uint64
+
 func TestExplorerHandoff(t *testing.T) {
-	name, _ := windows.UTF16PtrFromString(fmt.Sprintf(`\\.\pipe\AirClip.Test.%d`, os.Getpid()))
+	// The server lives for the test process. A repeated run must not send
+	// the next batch to a listener from a previous invocation in that PID.
+	name, _ := windows.UTF16PtrFromString(fmt.Sprintf(`\\.\pipe\AirClip.Test.%d.%d`, os.Getpid(), pipeAttempt.Add(1)))
 	ready := make(chan struct{})
 	batches := make(chan []string, 2)
 	go serveExplorer(name, ready, func(_ string, paths []string) { batches <- paths })
