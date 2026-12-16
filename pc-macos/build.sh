@@ -26,7 +26,7 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags='-s -w' \
     -o "$helper" ./cmd/airclip-mac
 )
-xcrun swiftc -swift-version 5 -target arm64-apple-macosx13.0 -O \
+xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 -O \
   -framework AppKit Sources/*.swift -o "$executable"
 
 icons="$work/AirClip.iconset"
