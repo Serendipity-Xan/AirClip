@@ -95,12 +95,22 @@ struct DesktopSmoke {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         sample.waitUntilExit()
         let own = String(getpid())
+        var child: pid_t?
         for row in String(decoding: data, as: UTF8.self).split(separator: "\n") {
             let fields = row.split(separator: " ", maxSplits: 4)
             if fields.count == 5 && (fields[1] == own || (fields[0] == own && fields[4].hasSuffix("airclip-core"))) {
+                if fields[0] == own { child = Int32(fields[1]) }
                 print(fields[1] == own ? "AppKit" : "Go", fields[2], fields[3])
             }
         }
+        // Exit only this test app's own Go child while the main window is closed.
+        guard let pid = child, pid > 1, Darwin.kill(pid, SIGTERM) == 0 else {
+            throw NSError(domain: "Desktop", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing test helper"])
+        }
+        try await wait("Recover from helper exit without reopening the window") {
+            d.core !== oldCore && d.state?.auto == true && d.window == nil
+        }
+        print("Verified background recovery after helper exit")
         d.showWindow()
         try await wait("Reopen") { d.loaded && !d.rendering }
         try await check(d, "!!document.querySelector('#drop')")

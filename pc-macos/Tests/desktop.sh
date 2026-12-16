@@ -27,6 +27,22 @@ done
 ps -o pid=,rss=,pcpu=,comm= -p "$pid"
 helper=$(pgrep -P "$pid" -x airclip-core)
 ps -o pid=,rss=,pcpu=,comm= -p "$helper"
+# Direct second launches must leave the original process and its helper intact.
+"$app/Contents/MacOS/AirClip" &
+second=$!
+for i in {1..10}; do
+  if ! kill -0 "$second" 2>/dev/null; then break; fi
+  sleep 1
+done
+if kill -0 "$second" 2>/dev/null; then
+  kill "$second"
+  echo 'Unexpected second app instance'
+  exit 1
+fi
+wait "$second"
+kill -0 "$pid"
+kill -0 "$helper"
+echo 'Verified single instance'
 kill "$pid"
 wait "$pid" || test $? -eq 143
 trap - EXIT
