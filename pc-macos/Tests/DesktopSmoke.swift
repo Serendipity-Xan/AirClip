@@ -58,7 +58,22 @@ struct DesktopSmoke {
         d.menuNeedsUpdate(menu)
         precondition(menu.items.count >= 10)
         let snapshot = d.snapshot()
-        precondition(snapshot["qr"] == nil && snapshot["text"] == nil && snapshot["paths"] == nil)
+        precondition(snapshot["qr"] == nil && snapshot["text"] == nil && snapshot["paths"] == nil && snapshot["uri"] == nil)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let marker = "airclip://pair?dummy=private-smoke-check"
+        let beforeCopy = d.journal.records.count
+        d.copyPairURI(marker, board: board)
+        precondition(board.string(forType: .string) == marker)
+        precondition(board.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
+        for allowFiles in [false, true] {
+            precondition(Clipboard.read(allowFiles: allowFiles, board: board).payload["kind"] as? String == "empty")
+        }
+        d.copyPairURI("invalid", board: board)
+        precondition(board.string(forType: .string) == marker && d.journal.records.count == beforeCopy)
+        let afterCopy = try JSONSerialization.data(withJSONObject: d.snapshot())
+        precondition(!String(decoding: afterCopy, as: UTF8.self).contains("private-smoke-check"))
+        try await wait("Clipboard notice rendered") { !d.rendering }
         try await check(d, "document.querySelectorAll('nav button').length === 4 && document.querySelector('#drop') !== null && document.images[0].naturalWidth > 0")
         try await check(d, "document.querySelectorAll('.home > div')[1].offsetLeft > document.querySelectorAll('.home > div')[0].offsetLeft")
         let previous = d.notice
@@ -78,6 +93,12 @@ struct DesktopSmoke {
         try await check(d, "document.documentElement.classList.contains('dark')")
         try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'auto',value:'false'}); true")
         try await wait("Swift -> Go settings round trip") { d.state?.auto == false && !d.rendering }
+        try await check(d, "post('singleImageMode','','file'); post('batchMode','','immediate'); post('accent','','teal'); true")
+        try await wait("Clipboard delivery preferences") {
+            d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate" && !d.rendering
+        }
+        try await check(d, "document.querySelector('[data-action=nav3]').click(); !!document.querySelector('.reception [data-action=directory]') && !!document.querySelector('.reception [data-action=open]') && !!document.querySelector('[data-action=accent][data-value=teal][aria-pressed=true]')")
+        try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
         let oldCore = d.core
         weak var previousView = d.web
         d.window?.close()
@@ -110,9 +131,19 @@ struct DesktopSmoke {
         try await wait("Recover from helper exit without reopening the window") {
             d.core !== oldCore && d.state?.auto == true && d.window == nil
         }
+        precondition(!oldCore.running && d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate")
         print("Verified background recovery after helper exit")
         d.showWindow()
         try await wait("Reopen") { d.loaded && !d.rendering }
         try await check(d, "!!document.querySelector('#drop')")
+        let recovered = d.core
+        for _ in 0..<30 {
+            weak var view = d.web
+            d.window?.close()
+            try await wait("Release prior page") { view == nil && d.window == nil }
+            d.showWindow()
+            try await wait("Reopen page without restarting service") { d.loaded && !d.rendering }
+            precondition(d.core === recovered && recovered.running)
+        }
     }
 }

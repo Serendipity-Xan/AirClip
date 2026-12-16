@@ -31,6 +31,12 @@ p, small, .sub { font-size: 13px; }
 .tile { background-color: var(--raised); background-color: color-mix(in srgb, currentColor 12%, transparent); border-radius: 11px; }
 .tile.pdf { color: var(--danger); background: var(--negative); font-weight: 700; font-size: 11px; }
 
+.wait { padding: 8px 14px; border-radius: 12px; background: var(--raised); margin-bottom: 14px; }
+.reception .actions { flex-shrink: 0; }
+.limit { display: grid; gap: 5px; margin-bottom: 12px; }
+.limit input { width: 100%; min-width: 0; border-radius: 8px; padding: 8px; background: var(--field); color: var(--text); }
+.tabs.options { display: flex; flex-wrap: wrap; }
+.tabs.options button { flex: 1 0 auto; }
 /* AppKit supplies the title bar and its native controls. */
 aside { width: clamp(76px, 8.8vw, 96px); background: var(--rail); padding: 26px 8px 14px; display: flex; flex-direction: column; align-items: center; gap: 28px; overflow-y: auto; }
 nav { flex: 1; display: flex; flex-direction: column; gap: 9px; width: 100%; }
@@ -76,6 +82,16 @@ section:not(.dashboard) > header { margin-bottom: 20px; }
 .list .actions > button { font-size: 13px; }
 .empty { color: var(--sub); min-height: 128px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; text-align: center; }
 .task { font-variant-numeric: tabular-nums; }
+.task input[data-task] { width: 17px; height: 17px; flex: none; cursor: pointer; accent-color: var(--accent); }
+.task input[data-task]:disabled { cursor: default; }
+.task-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 8px; }
+.task-tools button { padding: 5px 7px; font-size: 13px; }
+.task-tools small { margin-inline: auto 6px; }
+.task-failures { margin-bottom: 14px; }
+.task-failures .row { flex-wrap: wrap; }
+.task-failures .grow { flex-basis: 150px; }
+.task-failures .actions { margin-left: auto; }
+.task-failures p { overflow-wrap: anywhere; }
 .task .actions button, .recent .actions button { padding: 6px; }
 .task .actions { flex-wrap: nowrap; }
 .task .actions svg { stroke-width: 2.3; width: 16px; height: 16px; }
@@ -93,6 +109,7 @@ section:not(.dashboard) > header { margin-bottom: 20px; }
 .recent > .record { min-height: 73px; padding-inline: 16px; }
 .record time { color: var(--sub); font-size: 12.5px; }
 .record h3 { font-size: 14px; }
+.record[aria-current] { background: var(--raised); box-shadow: inset 4px 0 var(--accent); }
 .record p { font-size: 12px; }
 .record .actions { max-width: 49%; }
 .location { margin-top: 14px; min-height: 49px; padding: 7px 12px 7px var(--inset); border-radius: 14px; font-size: 13px; color: var(--sub); }
@@ -111,6 +128,10 @@ dialog::backdrop { background: #080b213d; }
 dialog > button { margin: 16px auto 0; }
 dialog > .actions { justify-content: flex-end; margin-top: 18px; }
 dialog label + label { border-top: 1px solid var(--line); }
+dialog label[for=deviceName] { display: block; margin: 16px 0 6px; font-weight: 500; }
+#deviceName { user-select: text; -webkit-user-select: text; }
+dialog > .device-options { border-top: 1px solid var(--line); padding-top: 12px; justify-content: flex-start; }
+.peer .actions { flex-shrink: 0; max-width: 100%; }
 #hint { color: var(--danger); }
 @media (max-height: 625px), (max-width: 910px) {
   :root { --gap: 16px; --inset: 14px; }
@@ -166,6 +187,7 @@ dialog label + label { border-top: 1px solid var(--line); }
   .quick { padding-inline: 6px; }
   .quick strong { font-size: 13px; white-space: normal; }
   .recent > .row { padding-inline: 8px; gap: 6px; }
-  .recent .tile { display: none; }
+  .recent .tile, .task .tile { display: none; }
+  .task .row { gap: 6px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::after { transition: none !important; } }

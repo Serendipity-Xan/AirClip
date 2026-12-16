@@ -4,12 +4,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app=$1
+xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
+  Sources/Notifications.swift Tests/NotificationTests.swift -o "$RUNNER_TEMP/notification-tests"
+"$RUNNER_TEMP/notification-tests"
 probe="$RUNNER_TEMP/DesktopSmoke.app"
 cp -R "$app" "$probe"
 sources=()
 for src in Sources/*.swift; do
   if [[ $src != Sources/main.swift ]]; then sources+=("$src"); fi
 done
+xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
+  "${sources[@]}" Tests/QuickSendTests.swift -o "$RUNNER_TEMP/quick-send-tests"
+"$RUNNER_TEMP/quick-send-tests"
 bin="$probe/Contents/MacOS/AirClip"
 xcrun swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
   "${sources[@]}" Tests/DesktopSmoke.swift -o "$bin"

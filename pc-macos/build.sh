@@ -30,7 +30,7 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
     -o "$helper" ./cmd/airclip-mac
 )
 xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 -O \
-  -framework AppKit -framework WebKit -framework ServiceManagement Sources/*.swift -o "$executable"
+  -framework AppKit -framework WebKit -framework ServiceManagement -framework Carbon Sources/*.swift -o "$executable"
 
 icons="$work/AirClip.iconset"
 mkdir "$icons"

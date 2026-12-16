@@ -18,11 +18,20 @@ final class FileDropView: NSView {
 
     required init?(coder: NSCoder) { fatalError("Programmatic views only") }
 
+    static func isLocalFile(_ url: URL) -> Bool {
+        url.isFileURL && ["", "localhost"].contains(url.host?.lowercased() ?? "") &&
+            url.path.hasPrefix("/") && !url.path.contains("\0")
+    }
+
     static func paths(from pasteboard: NSPasteboard) -> [String] {
+        let legacy = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        if pasteboard.availableType(from: [.fileURL]) == nil,
+           let paths = pasteboard.propertyList(forType: legacy) as? [String],
+           paths.allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) { return paths }
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
               urls.count == pasteboard.pasteboardItems?.count,
-              urls.allSatisfy({ $0.isFileURL && $0.path.hasPrefix("/") }) else { return [] }
+              urls.allSatisfy({ isLocalFile($0) }) else { return [] }
         return urls.map(\.path)
     }
 
@@ -73,6 +82,19 @@ final class FileDropView: NSView {
     }
 }
 
+// Both orders must observe a fresh Finder drag. A modifier alone, a click or
+// stale URLs left on the drag pasteboard cannot reopen the overlay.
+struct DragTrigger {
+    private var initialCount: Int?
+    mutating func begin(count: Int) { initialCount = count }
+    mutating func end() { initialCount = nil }
+    mutating func match(count: Int, file: Bool, modifiers: Bool) -> Bool {
+        guard let initial = initialCount, count != initial, file, modifiers else { return false }
+        end()
+        return true
+    }
+}
+
 private final class DeliveryPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -93,7 +115,8 @@ final class DropZone: NSObject {
     private var monitors: [Any] = []
     private var timer: Timer?
     private var shortcut: NSEvent.ModifierFlags = [.control, .shift]
-    private var dragStartCount: Int?
+    private var trigger = DragTrigger()
+    private var probe: Timer?
     private var dragging = false
     private var openedByShortcut = false
     private var cancelled = false
@@ -155,9 +178,25 @@ final class DropZone: NSObject {
     func stop() {
         for monitor in monitors { NSEvent.removeMonitor(monitor) }
         monitors.removeAll()
-        dragStartCount = nil
+        endProbe()
         cancelled = false
         hide()
+    }
+
+    private func endProbe() {
+        probe?.invalidate()
+        probe = nil
+        trigger.end()
+    }
+
+    private func checkDrag(_ flags: NSEvent.ModifierFlags) {
+        guard !cancelled, !dragging, NSEvent.pressedMouseButtons & 1 != 0 else { endProbe(); return }
+        guard flags.intersection(Self.supported) == shortcut else { return }
+        let board = NSPasteboard(name: .drag)
+        guard trigger.match(count: board.changeCount, file: board.availableType(from: [.fileURL]) != nil,
+                            modifiers: true) else { return }
+        endProbe()
+        present(forDrag: true)
     }
 
     private func observe(_ event: NSEvent) {
@@ -165,18 +204,28 @@ final class DropZone: NSObject {
         case .leftMouseDown:
             cancelled = false
             // A previous drag can leave file types on the drag pasteboard.
-            dragStartCount = NSPasteboard(name: .drag).changeCount
+            endProbe()
+            trigger.begin(count: NSPasteboard(name: .drag).changeCount)
         case .leftMouseUp:
-            dragStartCount = nil
+            endProbe()
             if dragging { finishDrag() }
         case .leftMouseDragged, .flagsChanged:
-            guard !cancelled, !dragging, NSEvent.pressedMouseButtons & 1 != 0,
-                  event.modifierFlags.intersection(Self.supported) == shortcut else { return }
-            let board = NSPasteboard(name: .drag)
-            guard board.changeCount != dragStartCount, board.availableType(from: [.fileURL]) != nil else { return }
-            present(forDrag: true)
+            guard !cancelled, !dragging, NSEvent.pressedMouseButtons & 1 != 0 else { return }
+            // Finder can publish the pasteboard after the last drag event, or
+            // consume flagsChanged in its tracking loop. Probe only while held.
+            if probe == nil {
+                let watch = Timer(timeInterval: 0.06, target: self, selector: #selector(probeDrag(_:)), userInfo: nil, repeats: true)
+                RunLoop.main.add(watch, forMode: .common)
+                probe = watch
+            }
+            checkDrag(event.modifierFlags)
         default: break
         }
+    }
+
+    @objc private func probeDrag(_ sender: Timer) {
+        guard Self.hasPermission else { stop(); return }
+        checkDrag(NSEvent.modifierFlags)
     }
 
     // An explicit menu action also works with Input Monitoring disabled.
@@ -222,6 +271,7 @@ final class DropZone: NSObject {
             if !dragging && ProcessInfo.processInfo.systemUptime >= hideAt { hide() }
             return
         }
+        guard Self.hasPermission else { stop(); return }
         if CGEventSource.keyState(.combinedSessionState, key: 53) { // Escape
             cancelled = true
             hide()
@@ -298,7 +348,8 @@ final class DropZone: NSObject {
                 self.onDrop(peer.id, paths)
             }
             addLabel(peer.name, in: card, y: 39, size: 15, bold: true)
-            addLabel("\(peer.platform) · \(peer.id.suffix(6))", in: card, y: 15, size: 12)
+            let label = peer.online == false ? "离线 · 等待 15 秒" : peer.platform
+            addLabel("\(label) · \(peer.id.suffix(6))", in: card, y: 15, size: 12)
             root.addSubview(card)
         }
         panel.contentView = root

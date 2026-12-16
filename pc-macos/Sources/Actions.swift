@@ -17,20 +17,39 @@ extension AppDelegate {
             }
         case "devices":
             let list = event.devices ?? []
-            if message == "正在探测局域网设备…" { report("探测完成 · \(list.count) 台在线") }
-            if list == devices.online { return }
-            devices.update(list)
-        case "paired": zone.stop(); devices.reset(); journal.forgetText(); configureZone()
+            let first = !receivedDevices
+            receivedDevices = true
+            let changed = first || devices.known != list || devices.preferred != event.target
+            devices.update(list, preferred: event.target)
+            if message == "正在探测局域网设备…" { report("探测完成 · \(devices.online.count) 台在线") }
+            if let paths = launchFiles {
+                launchFiles = nil
+                send(paths, to: devices.selected)
+            }
+            if !changed { return }
+        case "waiting":
+            waitID = event.id ?? ""
+            waitTarget = event.target ?? ""
+            if !waitID.isEmpty { report("正在等待指定设备上线，最多 15 秒。") }
+        case "retried", "retryRejected":
+            if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
+        case "pairURI": copyPairURI(event.uri); return
+        case "paired": launchFiles = nil; zone.stop(); devices.reset(); journal.forgetText(); configureZone()
         case "status", "error":
             if event.event == "status", clipboardFailure, event.message?.hasPrefix("已收到") == true {
                 clipboardFailure = false
                 report("已收到内容，但写入剪贴板失败，请在传输记录中重试复制。", error: true)
             } else { report(event.message ?? "", error: event.event == "error") }
             return
-        case "transfer": journal.update(event, group: devices.group)
+        case "transfer":
+            journal.update(event, group: devices.group)
+            if event.id != nil {
+                notifications.transfer(phase: event.phase, direction: event.direction, message: event.message,
+                    recordID: journal.records.first?.id, background: inBackground)
+            }
         case "read":
             guard let id = event.id else { return }
-            let value = Clipboard.read(allowFiles: false)
+            let value = Clipboard.read(allowFiles: event.allowFiles == true)
             core.enqueue {
                 var reply = value.payload
                 reply["op"] = "clipboard"
@@ -88,7 +107,7 @@ extension AppDelegate {
 
     @objc func sendClipboard() {
         guard let target = devices.destination?.id else { offline(); return }
-        let value = Clipboard.read(allowFiles: true)
+        let value = Clipboard.read(allowFiles: true, allowFolders: true)
         if case .files(let paths) = value { send(paths, to: target); return }
         report("正在准备剪贴板内容…")
         core.enqueue { [weak self] in
@@ -106,11 +125,11 @@ extension AppDelegate {
     @objc func sendFiles() {
         guard let target = devices.destination?.id else { offline(); return }
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
         panel.prompt = "发送"
-        panel.message = "发送至 " + (devices.destination?.name ?? "")
+        panel.message = "发送至 " + (devices.destination?.name ?? "") + " · 文件夹会打包为 ZIP"
         let group = devices.group
         showWindow()
         guard let window = window else { return }
@@ -121,15 +140,14 @@ extension AppDelegate {
         }
     }
 
-    func offline() { report("目标设备未在线，请打开对方 AirClip 首页并重新选择设备。", error: true) }
+    func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
-    func send(_ paths: [String], to id: String) {
-        guard !id.isEmpty, devices.online.contains(where: { $0.id == id }) else { offline(); return }
-        guard !paths.isEmpty, paths.allSatisfy({ path in
-            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-            return attrs?[.type] as? FileAttributeType == .typeRegular && FileManager.default.isReadableFile(atPath: path)
-        }) else { report("请选择可读取的普通文件。文件夹、链接或丢失的文件无法发送。", error: true); return }
-        core.send(["op": "send", "target": id, "kind": "files", "paths": paths])
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false) {
+        guard state != nil, devices.peer(id) != nil else { offline(); return }
+        // File inspection and folder streaming run in the helper, off AppKit's main thread.
+        guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
+        if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
+        core.send(["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths])
     }
 
     func saveSettings(dir: String? = nil, auto: Bool? = nil) {
@@ -161,8 +179,25 @@ extension AppDelegate {
         report("无法打开接收文件夹，请重新选择。", error: true)
     }
 
+    func controlTransfers(_ op: String, _ id: String, _ value: String) {
+        guard state != nil, let command = journal.control(op, id: id, value: value) else { return }
+        core.send(command)
+    }
+
+    func finishRetry(_ id: String, accepted: Bool) {
+        guard retrying.remove(id) != nil else { return }
+        if accepted { journal.removeFailure(id, retried: true) }
+    }
+
     func recordAction(_ op: String, _ id: String) {
         guard let row = journal.records.first(where: { $0.id == id }) else { return }
+        if op == "dismiss" {
+            guard !retrying.contains(id), row.state == "failed" else { return }
+            journal.removeFailure(id)
+            render()
+            return
+        }
+        if op == "retry" && (state == nil || retrying.contains(id) || !row.canRetry(group: devices.group)) { return }
         if op == "copy", let text = journal.text(id) {
             let ok = Clipboard.publish(kind: "text", paths: [], text: text)
             report(ok ? "已复制文本" : "无法写入剪贴板", error: !ok)
@@ -174,16 +209,26 @@ extension AppDelegate {
         let url = URL(fileURLWithPath: row.path)
         switch op {
         case "retry":
-            guard row.sending, row.state != "success", row.group == devices.group else { return }
-            guard let window = window, let peer = devices.online.first(where: { $0.id == row.target }) else { offline(); return }
+            guard let window = window, window.attachedSheet == nil, let peer = devices.peer(row.target) else { offline(); return }
+            let attributes = try? FileManager.default.attributesOfItem(atPath: row.path)
+            guard let type = attributes?[.type] as? FileAttributeType, type == .typeDirectory || type == .typeRegular else {
+                report("只允许重新发送普通文件或文件夹。", error: true); return
+            }
             let panel = NSAlert()
             panel.messageText = "重新发送至 \(peer.name) · \(peer.id.suffix(6))？"
-            panel.informativeText = "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
+            panel.informativeText = type == .typeDirectory
+                ? "将重新打包文件夹「\(url.lastPathComponent)」中的全部当前内容，包括上次发送后新增或修改的文件。请确认这些内容均可发送，且对方未收到完整文件。"
+                : "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
             panel.addButton(withTitle: "取消")
             panel.addButton(withTitle: "重新发送")
             panel.beginSheetModal(for: window) { [weak self] result in
-                guard result == .alertSecondButtonReturn, let self = self, row.group == self.devices.group else { return }
-                self.send([row.path], to: row.target)
+                guard result == .alertSecondButtonReturn, let self = self, self.state != nil,
+                      self.journal.records.contains(where: { $0.id == id && $0.canRetry(group: self.devices.group) }) else { return }
+                let current = try? FileManager.default.attributesOfItem(atPath: row.path)
+                guard current?[.type] as? FileAttributeType == type else {
+                    self.report("源文件类型已变化，请重新选择。", error: true); return
+                }
+                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory)
             }
         case "openFile":
             if !NSWorkspace.shared.open(url) { report("无法打开文件。", error: true) }

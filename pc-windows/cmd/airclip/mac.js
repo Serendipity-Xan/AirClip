@@ -27,15 +27,40 @@ function documentIcon(name) {
   const kind = fileKind(name);
   return tile(kind, {image: 'blue', movie: 'purple', note: 'good', file: 'accent'}[kind]);
 }
-function taskRow(t) {
-  const {done, size, pct, state} = transferSummary([t]);
-  const paused = t.State === 'paused';
-  const pause = paused ? command('resume', t.ID, '继续', 'play') : command('pause', t.ID, '暂停', 'pause');
+let detail = '', highlighted = '';
+const selected = new Set();
+const isLive = t => t.State === 'running' || t.State === 'paused';
+const rowID = g => detail ? g[0].ID : g[0].Batch || g[0].ID;
+function taskRows() {
+  const groups = new Map();
+  for (const task of s.tasks) {
+    const key = task.Batch || task.ID;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(task);
+  }
+  const live = [...groups.values()].filter(g => g.some(isLive));
+  if (detail) {
+    const batch = live.find(g => g[0].Batch === detail);
+    if (batch) return batch.map(t => [t]);
+    detail = '';
+    selected.clear();
+  }
+  return page ? live : live.slice(0, 1);
+}
+function taskRow(group) {
+  const {t, done, size, pct, state, active} = transferSummary(group);
+  const many = !detail && t.Batch && (t.Total > 1 || group.length > 1);
+  const name = t.Name + (many ? ` 等 ${Math.max(t.Total || 0, group.length)} 个文件` : '');
+  const key = rowID(group);
+  const select = page ? `<input type="checkbox" data-task="${esc(key)}" aria-label="选择 ${esc(name)}" ${selected.has(key) ? 'checked' : ''} ${active.length ? '' : 'disabled'}>` : '';
+  const pause = t.State === 'paused' ? command('resume', t.ID, '继续', 'play') : command('pause', t.ID, '暂停', 'pause');
+  const controls = many ? command('detail', t.Batch, '详情') : !isLive(t) ? '' :
+    (t.Pausable && !t.RemotePaused ? pause : '') + (t.Cancellable ? command('cancel', t.ID, '取消传输', 'close') : '');
   return `<article class="task">
-    <div class="row">${documentIcon(t.Name)}<div class="grow">
-      <h3 class="cut" title="${esc(t.Name)}">${esc(t.Name)}</h3>
-      <p class="cut">${t.Sending ? '发送至' : '来自'} ${esc(t.Peer)}${page ? ` · ${esc(route(t.Route))}` : ''}</p></div>
-      <div class="actions">${t.Pausable ? pause : ''}${t.Cancellable ? command('cancel', t.ID, '取消传输', 'close') : ''}</div></div>
+    <div class="row">${select}${documentIcon(t.Name)}<div class="grow">
+      <h3 class="cut" title="${esc(name)}">${esc(name)}</h3>
+      <p class="cut">${t.Sending ? '发送至' : '来自'} ${esc(t.Peer)}${page ? ` · ${esc(route(active[0]?.Route || t.Route))}` : ''}</p></div>
+      <div class="actions">${controls}</div></div>
     <div role="progressbar" aria-label="传输进度" aria-valuenow="${pct}" class="track"><i style="width:${pct}%"></i></div>
     <div class="row sub"><strong>${pct}%</strong><span class="grow">${bytes(done)} / ${bytes(size)}</span><span>${state}</span></div>
   </article>`;
@@ -48,23 +73,28 @@ function recordRow(r, mini = false) {
   const controls = (r.CanOpen && !mini ? action('openFile', '打开文件') : '') +
     (r.CanOpen ? action('reveal', '在 Finder 中显示', 'folder') : '') +
     (r.CanCopy ? action('copy', '重新复制', 'copy') : '') +
-    (r.CanRetry && !mini ? action('retry', '重试') : '');
-  return `<article class="row record">${documentIcon(r.Name)}<div class="grow">
-    <h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)}</h3><p class="cut">${peer} · ${bytes(r.Size)}</p>
+    (r.CanRetry && !mini ? action('retry', '重试') : '') +
+    (r.State === 'failed' && !mini ? action('dismiss', '移除') : '');
+  return `<article class="row record" ${!mini && highlighted === r.ID ? 'aria-current="true"' : ''}>${documentIcon(r.Name)}<div class="grow">
+    <h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)}</h3><p class="cut">${peer} · ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p>
     ${mini ? '' : `<p>${time} · ${esc(route(r.Route))} · ${result}</p>${r.Note ? `<p>${esc(r.Note)}</p>` : ''}`}</div>
     ${mini ? time : ''}${controls ? `<div class="actions">${controls}</div>` : ''}</article>`;
 }
 function liveTasks() {
-  const jobs = page === 0 ? s.tasks.slice(0, 1) : s.tasks;
-  return jobs.map(taskRow).join('') || empty('transfer', '暂无正在传输的任务');
+  return taskRows().map(taskRow).join('') || empty('transfer', '暂无正在传输的任务');
 }
+// Only explicitly pinned offline peers belong in quick lists. The current
+// destination is resolved separately so an offline send never falls back.
+const candidate = d => !d.hidden && (d.available || d.keep);
+const currentDevice = () => s.devices.find(d => !d.hidden && d.id === s.target);
 function connection(device) {
   const online = device?.available && s.lanReady && s.ready;
   const name = device ? nameOf(device) : s.devices.length ? '选择目标设备' : '尚未配对设备';
   const presence = !s.ready ? (s.error ? '服务已停止' : '正在启动') : !s.lanReady ? '局域网不可用' :
     online ? '局域网在线' : device ? '设备离线' : s.devices.length ? '待选择' : '待配对';
   const hint = !device ? (s.devices.length ? '点击选择接收设备' : '首次使用可扫码配对，已有设备组请导入') :
-    (online ? `${s.defaultTarget === device.id ? '默认发送目标' : '当前发送目标'} · 仅局域网` : '请确认两台设备在同一局域网并开启 AirClip');
+    (online ? `${s.defaultTarget === device.id ? '默认发送目标' : '本次发送目标'} · ${esc(device.id.slice(-6))}` :
+      s.lanReady && s.ready ? `仅等待此设备上线 · 最多 15 秒 · ${esc(device.id.slice(-6))}` : '请检查局域网连接');
   return `<div class="connection">
     <div class="bar"><span class="presence ${online ? 'good' : 'sub'}"><i class="dot"></i>${presence}</span>${btn('refresh', '探测', 'radar')}</div>
     <button class="target" data-action="target"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
@@ -73,8 +103,9 @@ function connection(device) {
   </div>`;
 }
 function home() {
-  const device = s.devices.find(d => d.id === s.target);
-  const ready = s.ready && s.lanReady && device?.available;
+  const liveCount = s.tasks.filter(isLive).length;
+  const device = currentDevice();
+  const ready = s.ready && s.lanReady && !!device;
   const recent = s.records.filter(r => !r.Sending && r.State === 'success').slice(0, 3);
   const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '局域网不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
   const card = (action, icon, tone, title, hint) => {
@@ -86,45 +117,128 @@ function home() {
   return `<header><h1>AirClip</h1><small class="grow cut" title="${esc(s.name)}">${esc(s.name)}</small>${status}</header>
     <div class="home"><div>${connection(device)}
       ${heading('发送文件', btn(s.qrReady ? 'pair' : 'import', s.qrReady ? '扫码配对' : '导入配对', s.qrReady ? 'pair' : 'download'))}
-      <div class="grid">${card('picker', 'file', 'good', '选择文件', '支持多选文件')}${card('dropzone', 'upload', 'blue', '拖到这里发送', '从 Finder 拖入')}</div>
+      <div class="grid">${card('picker', 'file', 'good', '选择文件', '多选文件或文件夹（ZIP）')}${card('dropzone', 'upload', 'blue', '拖到这里发送', '从 Finder 拖入')}</div>
       ${heading('剪贴板与收件')}
       <div class="grid">${card('push', 'clip', 'purple', '发送剪贴板', '发送当前剪贴板内容')}${card('open', 'folder', 'accent', '打开接收目录', s.dir)}</div>
     </div><div>
-      ${heading('正在传输', btn('live', '查看全部' + (s.tasks.length > 1 ? ` (${s.tasks.length})` : '')))}
+      ${heading('正在传输', btn('live', '查看全部' + (liveCount > 1 ? ` (${liveCount})` : '')))}
       <div id="live" class="list">${liveTasks()}</div>
       ${heading('最近收到', btn('recent', '全部记录'))}
       <div class="list recent">${recent.map(r => recordRow(r, true)).join('') || empty('inbox', '暂无收件')}</div>
-      <div class="row location">${svg('folder')}<span class="grow cut" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('directory', '更改')}</div>
+      <div class="row location">${svg('folder')}<span class="grow cut" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('open', '打开')}${btn('directory', '修改')}</div>
     </div></div>`;
+}
+function failedTasks() {
+  const failed = s.records.filter(r => r.State === 'failed');
+  if (!failed.length) return '';
+  return heading(`需要处理 · ${failed.length}`) + `<div class="list task-failures">${failed.map(r =>
+    `<article class="row"><div class="grow"><h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)} · ${esc(r.Peer)}</h3>
+     <p class="warn">${esc(r.Note || '传输中断')}</p><p>${bytes(r.Bytes || 0)} / ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p></div>
+     <div class="actions">${command('dismiss', r.ID, '移除')}${r.CanRetry ? command('retry', r.ID, '重试') : ''}</div></article>`).join('')}</div>`;
+}
+function activePanel() {
+  const rows = taskRows();
+  const failures = detail ? '' : failedTasks();
+  if (!rows.length) {
+    selected.clear();
+    return failures || list(empty('transfer', '暂无正在传输的任务'));
+  }
+  const keys = new Set(rows.filter(g => g.some(isLive)).map(rowID));
+  for (const id of selected) if (!keys.has(id)) selected.delete(id);
+  const tools = `<div class="task-tools">${detail ? btn('back', '返回批次') : ''}
+    ${btn('all', selected.size === keys.size ? '取消全选' : '全选')}<small>已选 ${selected.size} 项</small>
+    ${btn('bulkPause', '暂停')}${btn('bulkResume', selected.size ? '继续' : '全部继续')}${btn('bulkCancel', '取消传输', '', 'danger')}</div>`;
+  return failures + tools + `<div id="live" class="list">${rows.map(taskRow).join('')}</div>`;
+}
+function bulkControl(op) {
+  const ids = taskRows().filter(g => selected.has(rowID(g)) || (!selected.size && op === 'resume'))
+    .flat().filter(t => isLive(t) && (op === 'cancel' ? t.Cancellable :
+      t.Pausable && !t.RemotePaused && t.State === (op === 'pause' ? 'running' : 'paused'))).map(t => t.ID);
+  if (!ids.length) return toast(!selected.size && op !== 'resume' ? '请先选择任务' : '没有可执行该操作的任务');
+  const payload = JSON.stringify({ids, whole: !detail});
+  if (op === 'cancel') return modal('取消选中的传输？', '<p>保留发送原件和已完成的文件。</p>', 'cancel',
+    `<div class="actions">${btn('close', '继续传输')}<button class="danger" data-action="confirmBulkCancel" data-value="${esc(payload)}">取消传输</button></div>`);
+  selected.clear();
+  post(op, '', payload);
+  render();
 }
 function transfers() {
   const head = `<header><h1>传输记录</h1>${s.records.length ? btn('clear', '清空记录', 'trash', 'danger') : ''}</header>
     <div class="tabs" role="group" aria-label="传输状态">${tabs.map((title, i) =>
       `<button data-action="tab${i}" aria-pressed="${tab === i}">${title}</button>`).join('')}</div>`;
-  if (tab === 0) return head + `<div id="live" class="list">${liveTasks()}</div>`;
+  if (tab === 0) return head + activePanel();
   const records = s.records.filter(r => r.Sending === (tab === 1));
   return head + list(records.map(r => recordRow(r)).join('') || empty('timer', `暂无${tabs[tab]}记录`));
 }
-function deviceList() {
-  const entries = s.devices.map(d => {
+let showArchived = false;
+function deviceList(manage = false) {
+  const row = d => {
     const current = d.id === s.target, preferred = d.id === s.defaultTarget;
     const select = current ? pill('当前', 'accent', 'check') : command('select', d.id, '选择');
+    const actions = d.hidden ? command('restore', d.id, '恢复显示') : select +
+      command('default', preferred ? '' : d.id, preferred ? '取消默认' : '设为默认') +
+      (manage ? command('manageDevice', d.id, '管理', 'settings') : '');
     return `<div class="row peer">${tile(deviceIcon(d), d.available ? 'good' : 'sub')}
       <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3>
-      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${esc(d.presence || (d.available ? '局域网在线' : '离线'))}</p></div>
-      <div class="actions">${select}${command('default', preferred ? '' : d.id, preferred ? '取消默认' : '设为默认')}</div></div>`;
-  });
-  const missing = s.defaultTarget && !s.devices.some(d => d.id === s.defaultTarget);
-  return heading('目标设备', btn('refresh', '重新探测', 'radar')) + list(entries.join('') || empty('devices', '暂未发现设备，请先配对并连接同一局域网')) +
+      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${d.hidden ? '已隐藏' : d.available ? '局域网在线' : d.keep ? '离线 · 已保留' : '离线'}</p></div>
+      <div class="actions">${actions}</div></div>`;
+  };
+  const entries = s.devices.filter(candidate), archived = s.devices.filter(d => !candidate(d));
+  const manageOld = manage && archived.length ? heading('离线与隐藏', btn('showArchived', showArchived ? '收起' : `管理 (${archived.length})`, 'down')) +
+    (showArchived ? list(archived.map(row).join('')) : '') : '';
+  const missing = s.defaultTarget && !s.devices.some(d => !d.hidden && d.id === s.defaultTarget);
+  return heading('目标设备', btn('refresh', '重新探测', 'radar')) + list(entries.map(row).join('') ||
+    empty('devices', archived.length ? '暂无在线设备' : '暂未发现设备，请先配对并连接同一局域网')) + manageOld +
     (missing ? `<div class="bar"><p>未发现默认设备</p>${command('default', '', '取消默认')}</div>` : '');
 }
 function devices() {
-  const pair = s.qrReady ? settingItem('pair', 'pair', 'blue', '扫码配对', '首次使用时，让手机 AirClip 扫描本机二维码') : '';
+  const pair = s.qrReady ? settingItem('pair', 'pair', 'blue', '扫码配对', '首次使用时，让手机 AirClip 扫描本机二维码') +
+    settingItem('pairURI', 'copy', 'purple', '复制本机配对链接', '链接包含设备组密钥，仅分享给自己的设备') : '';
   return `<header><h1>设备管理</h1></header>` + heading('本机') +
     list(`<div class="row">${tile('computer')}<div class="grow"><h3 class="cut">${esc(s.name)}</h3>
-      <p>${s.joined ? '已加入设备组' : '本机设备组'} · ${s.lanReady ? '局域网直连' : '局域网不可用'}</p></div></div>`) +
-    deviceList() + heading('添加设备') + list(
+      <p>${s.joined ? '已加入设备组' : '本机设备组'} · ${s.lanReady ? '局域网直连' : '局域网不可用'}</p></div>${btn('rename', '改名')}</div>`) +
+    deviceList(true) + heading('添加设备') + list(
       settingItem('import', 'download', 'good', '导入已有设备组', '已在 Windows 配对？请导入原设备组，避免覆盖手机配对') + pair);
+}
+function editDevice(id = '') {
+  const d = s.devices.find(d => d.id === id);
+  if (id && (!d || d.hidden)) return;
+  const options = !d ? '' : `<div class="actions device-options">
+    ${command(d.keep ? 'unpin' : 'pin', id, d.keep ? '取消离线保留' : '离线时保留')}
+    ${command('hide', id, '隐藏设备', '', 'danger')}
+    ${d.available ? '' : command('remove', id, '移除离线记录', '', 'danger')}</div>`;
+  const info = d ? `<p>${esc(d.name)} · ${esc(id.slice(-6))}</p>` : '';
+  modal(d ? '管理设备' : '本机改名', info +
+    field('deviceName', d ? '本机备注' : '设备名称', d ? d.alias || '' : s.name,
+      d ? 'placeholder="留空跟随设备名称"' : '') +
+    `<p>${d ? '备注仅在此 Mac 上显示' : '更改后，同组设备会看到新名称'}，最多 48 个字符。</p><p id="hint" role="alert"></p>`,
+    'device', `<div class="actions">${command('saveName', id, d ? '保存备注' : '保存名称', '', 'primary')}</div>` + options);
+  $('#deviceName').select();
+}
+function confirmDevice(op, id) {
+  const d = s.devices.find(d => d.id === id && !d.hidden);
+  if (!d) return dialog.close();
+  const label = op === 'hide' ? '隐藏设备' : '移除离线记录';
+  const hint = op === 'hide' ? '隐藏后，本机会拒绝与它新建传输，也会拒绝它读取剪贴板。它仍属于设备组，可在「离线与隐藏」中恢复。' :
+    '将清除此设备在本机的记录和偏好。它仍属于设备组，再次上线时可重新发现。';
+  modal(`${label}？`, `<p>${esc(nameOf(d))} · ${esc(id.slice(-6))}</p><p>${hint}</p>`, op,
+    `<div class="actions">${btn('close', '取消')}${command('confirmDevice', id, label, '', 'danger')}</div>`);
+}
+const macAccents = {
+  indigo: ['靛青蓝', '#b9c3ff', '#465aa9'], violet: ['极光紫', '#cebdff', '#6648b9'],
+  teal: ['青碧色', '#80d5c9', '#006b61'], green: ['翡翠绿', '#83d9aa', '#116d48'],
+  rose: ['玫瑰红', '#ffb2be', '#a92a47'], amber: ['琥珀橙', '#ffb86b', '#8c5000'],
+};
+function modeButtons(op, current, pairs) {
+  return `<div class="tabs options">${pairs.map(([value, label]) =>
+    `<button data-action="${op}" data-value="${value}" aria-pressed="${current === value}">${label}</button>`).join('')}</div>`;
+}
+const limits = [['lanPort', '局域网端口', 1, 65535], ['cacheDays', '保留天数', 1, 365], ['cacheMB', '缓存容量（MiB）', 64, 102400]];
+function editLimits() {
+  const fields = limits.map(([key, title, min, max]) => `<label class="limit">${title} · ${min}–${max}
+    <input id="${key}" type="number" min="${min}" max="${max}" value="${Number(s[key])}" required></label>`).join('');
+  modal('端口与缓存', fields + `<p>当前监听端口 ${Number(s.activePort)}。修改端口后请重启 AirClip。</p>`, 'limits',
+    `<p id="hint" role="alert"></p>${btn('saveLimits', '保存', '', 'primary')}`);
 }
 function settings() {
   const keyed = (s.dragKey || 'ctrl+shift').split('+').map(k => modifiers[k]).join(' + ');
@@ -137,12 +251,22 @@ function settings() {
       toggleItem('autostart', 'startup', 'blue', '登录时启动', s.autostart, '登录 Mac 后自动运行 AirClip') +
       (s.approval ? settingItem('loginSettings', 'settings', 'warn', '批准登录项', '前往系统设置允许 AirClip 登录时启动') : '') +
       toggleItem('auto', 'clip', 'purple', '自动写入剪贴板', s.auto, '收到内容后替换当前剪贴板') +
-      settingItem('directory', 'folder', 'accent', '接收目录', s.dir)) +
+      toggleItem('pullPermission', 'file', 'warn', '允许同组设备取走已复制文件', s.allowFilePull, '仅普通文件，包括多选。请只对可信设备开启。')) +
+    heading('单张图片写入方式') + modeButtons('singleImageMode', s.singleImageMode || 'bitmap', [['bitmap','图片'],['file','文件引用']]) +
+    heading('批量接收写入方式') + modeButtons('batchMode', s.batchMode || 'atomic', [['atomic','整批写入'],['immediate','逐项写入']]) +
+    heading('接收与存储') + list(`<div class="row reception">${tile('folder','accent')}<div class="grow"><h3>接收位置</h3><p class="cut">${esc(s.dir)}</p></div>
+      <div class="actions">${btn('open', '打开')}${btn('directory', '修改')}</div></div>` +
+      settingItem('limits','settings','blue','端口与缓存', `监听 ${s.activePort || '—'}${s.lanPort && s.lanPort !== s.activePort ? ` · 设置 ${s.lanPort}` : ''} · ${s.cacheDays || 7} 天 · ${s.cacheMB || 2048} MiB`) +
+      settingItem('clean','trash','warn','清理临时缓存','仅清理一小时前的旧会话，保留已接收文件') +
+      settingItem('configuration','folder','sub','打开配置目录', `AirClip ${s.version || ''}`)) +
+    heading('快捷发送') + list(settingItem('editSendKeys','key','accent','全局快捷键', s.keysError || `访达选中项 ${s.filesKey || '未设置'} · 剪贴板 ${s.clipboardKey || '未设置'}`) +
+      settingItem('finderSettings','settings','blue','访达右键发送','在系统的服务设置中管理「通过 AirClip 发送」')) +
     heading('悬浮投递', btn('dropzone', '打开投递浮窗', 'window')) + list(
-      toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '先从 Finder 拖动文件，再按下组合键。浮窗出现后即可松开按键。') +
+      toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '拖动时按下组合键，浮窗出现后松开按键。若先按 Control 弹出右键菜单，请先拖动。') +
       settingItem('keys', 'key', 'accent', '触发组合键', keyed) + access) +
     '<p class="note">输入监控用于在拖动期间检测组合键。无需此权限也能手动打开投递浮窗，或直接拖到主窗口、菜单栏图标。</p>' +
-    heading('外观') + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>`;
+    heading('外观') + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>` +
+    heading('强调色') + modeButtons('accent', s.accent || 'indigo', Object.entries(macAccents).map(([id, [name]]) => [id,name]));
 }
 function modal(title, content, action, extra = '') {
   dialog.innerHTML = `<div class="bar"><h2 id="title">${title}</h2>${tool('close', '关闭', 'close')}</div>${content}${extra}`;
@@ -152,31 +276,57 @@ function modal(title, content, action, extra = '') {
   post('modal', '', true);
 }
 dialog.onclose = () => { if (!dialog.open) post('modal', '', false); };
+function editSendKeys() {
+  const flags = ['Ctrl', 'Shift', 'Option', 'Cmd'];
+  const combinations = Array.from({length: 15}, (_, i) =>
+    flags.filter((_, bit) => ((i + 1) & (1 << bit))).join('+')).filter(key => key !== 'Shift');
+  const keys = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', ...Array.from({length: 12}, (_, i) => `F${i + 1}`)];
+  const options = (choices, selected) => choices.map(name =>
+    `<option value="${name}"${selected === name ? ' selected' : ''}>${name || '停用'}</option>`).join('');
+  function row(id, title, current, suggested) {
+    const parts = (current || '').split('+');
+    const key = parts.pop() || suggested;
+    return `<h3>${title}</h3><div class="row">
+      <select id="${id}Modifiers" aria-label="${title}的修饰键">${options(['', ...combinations], parts.join('+'))}</select>
+      <select id="${id}" aria-label="${title}的主键">${options(keys, key)}</select></div>`;
+  }
+  modal('全局发送快捷键', '<p>关窗后仍有效，按下即发送到当前设备。按美式键盘键位选择，修饰键选「停用」即可关闭。</p>' +
+    row('filesKey', '发送 Finder 选中的文件', s.filesKey, 'S') +
+    '<p>首次使用请允许自动化访问 Finder。未选中文件时不会发送剪贴板。</p>' +
+    row('clipboardKey', '发送剪贴板', s.clipboardKey, 'V'), 'sendKeys',
+    `<p role="alert" id="keyError">${esc(s.keysError || '')}</p>${btn('saveSendKeys', '保存快捷键', '', 'primary')}`);
+}
 function editKeys() {
   const active = (s.dragKey || 'ctrl+shift').split('+');
   const checks = Object.entries(modifiers).map(([id, title]) => check(id, title, active.includes(id)));
   modal('触发组合键', checks.join(''), 'keys', `<p id="hint" role="alert"></p>${btn('saveKeys', '保存组合键', '', 'primary')}`);
 }
 function enableControls(root) {
-  if (!s.ready) root.querySelectorAll('[data-action=refresh],[data-action=directory],[data-action=open],[data-action=import],[data-action=retry],[data-toggle=auto]').forEach(button => button.disabled = true);
+  if (!s.ready) root.querySelectorAll('[data-action=rename],[data-action=pairURI],[data-action=manageDevice],[data-action=restore],[data-action=select],[data-action=default]').forEach(b => b.disabled = true);
+  if (!s.ready) root.querySelectorAll('[data-action=refresh],[data-action=directory],[data-action=open],[data-action=import],[data-action=retry],[data-toggle=auto],[data-toggle=pullPermission],[data-action=clean],[data-action=limits],[data-action=batchMode],[data-action=singleImageMode]').forEach(button => button.disabled = true);
 }
 function render() {
   const failed = !s.ready && s.error;
   const banner = failed ? `<div class="row error"><span class="grow">${esc(s.message || '服务未运行')}</span>${btn('restart', '重新启动', 'refresh')}</div>` : '';
   section.setAttribute('aria-busy', !s.ready && !s.error);
   section.classList.toggle('dashboard', page === 0);
-  section.innerHTML = banner + [home, transfers, devices, settings][page]();
+  const waiting = s.waitID ? `<div class="row wait" role="status"><span class="grow cut">等待 ${esc(s.waitingFor)} 上线 · 最多 15 秒</span>${command('cancelWait', s.waitID, '取消等待')}</div>` : '';
+  section.innerHTML = banner + waiting + [home, transfers, devices, settings][page]();
   enableControls(section);
   all('nav button').forEach((b, i) => {
     if (page === i) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
   });
-  $('.count').textContent = s.tasks.length || '';
+  $('.count').textContent = s.tasks.filter(isLive).length || '';
 }
-function navigate(next, filter = 0) {
+function navigate(next, filter = 0, record = '') {
   if (dialog.open) dialog.close();
+  if (next !== 2) showArchived = false;
   page = next;
   tab = filter;
+  highlighted = record;
+  detail = '';
+  selected.clear();
   render();
   main.scrollTop = 0;
 }
@@ -188,13 +338,93 @@ function action({action: op, id, value}) {
     case 'live': return navigate(1);
     case 'recent': return navigate(1, 2);
     case 'close': return dialog.close();
+    case 'showArchived': showArchived = !showArchived; return render();
+    case 'rename': return editDevice();
+    case 'manageDevice': return editDevice(id);
+    case 'saveName': {
+      const text = $('#deviceName').value.trim();
+      if ((!text && !id) || [...text].length > 48 || /[\x00-\x1f\x7f]|airclip:\/\/pair/i.test(text)) {
+        $('#hint').textContent = '请检查名称，最多 48 个字符，本机名称不能为空。';
+        return;
+      }
+      dialog.close();
+      return post(id ? 'alias' : 'rename', id, text);
+    }
+    case 'pin': case 'unpin': dialog.close(); return post(op, id);
+    case 'hide': case 'remove': return confirmDevice(op, id);
+    case 'confirmDevice': {
+      const mode = dialog.dataset.mode;
+      dialog.close();
+      const peer = s.devices.find(d => d.id === id && !d.hidden);
+      if (!peer || (mode === 'remove' && peer.available)) return toast('设备状态已变化，请重新确认。', true);
+      if (mode === 'hide' || mode === 'remove') post(mode, id);
+      return;
+    }
     case 'target':
-      if (!s.devices.length) return navigate(2);
+      if (!s.devices.some(candidate)) return navigate(2);
       return modal('选择设备', `<div id="targets">${deviceList()}</div>`, 'target', btn('nav2', '管理与配对设备', 'devices'));
+    case 'detail':
+    case 'back':
+      page = 1;
+      tab = 0;
+      detail = op === 'back' ? '' : id;
+      selected.clear();
+      main.scrollTop = 0;
+      return render();
+    case 'all': {
+      const keys = taskRows().filter(g => g.some(isLive)).map(rowID);
+      if (selected.size === keys.length) selected.clear();
+      else keys.forEach(key => selected.add(key));
+      return render();
+    }
+    case 'bulkPause': return bulkControl('pause');
+    case 'bulkResume': return bulkControl('resume');
+    case 'bulkCancel': return bulkControl('cancel');
+    case 'confirmBulkCancel':
+      dialog.close();
+      selected.clear();
+      post('cancel', '', value);
+      return render();
+    case 'dismiss':
+      return modal('移除失败任务？', '<p>仅移除此条失败记录，发送原件和已完成的文件会保留。</p>', 'dismiss',
+        `<div class="actions">${btn('close', '保留')}${command('confirmDismiss', id, '移除', '', 'danger')}</div>`);
+    case 'confirmDismiss': dialog.close(); return post('dismiss', id);
     case 'cancel':
       return modal('取消这次传输？', '<p>发送原件和已完成的文件会保留。</p>', 'cancel',
         `<div class="actions">${btn('close', '继续传输')}${command('confirmCancel', id, '取消传输', '', 'danger')}</div>`);
     case 'confirmCancel': dialog.close(); return post('cancel', id);
+    case 'confirmPull': dialog.close(); return post('allowFilePull', '', true);
+    case 'limits': return editLimits();
+    case 'saveLimits': {
+      const data = {};
+      for (const [key, label, min, max] of limits) {
+        const n = $('#' + key).valueAsNumber;
+        if (!Number.isInteger(n) || n < min || n > max) { $('#hint').textContent = `${label}请输入 ${min}–${max} 的整数`; return; }
+        data[key] = n;
+      }
+      dialog.close(); return post('limits', '', JSON.stringify(data));
+    }
+    case 'editSendKeys': return editSendKeys();
+    case 'saveSendKeys': {
+      const read = id => {
+        const prefix = $('#' + id + 'Modifiers').value;
+        return prefix ? prefix + '+' + $('#' + id).value : '';
+      };
+      const value = read('filesKey'), alias = read('clipboardKey');
+      if (value && value === alias) {
+        $('#keyError').textContent = '发送文件和剪贴板的快捷键不能相同。';
+        return;
+      }
+      // Match SendKey's reserved application shortcuts before dismissing the draft.
+      const conflict = [value, alias].find(key => /^Cmd\+[ACVXZWQHMSNOP]$/.test(key));
+      if (conflict) {
+        $('#keyError').textContent = `${conflict} 与常用操作冲突，请改用 Ctrl 或 Option 组合。`;
+        return;
+      }
+      dialog.close();
+      return window.webkit.messageHandlers.airclip.postMessage({op: 'keys', id: '', value, alias,
+        address: s.dragKey || 'ctrl+shift', flag: !!s.dragEnabled});
+    }
     case 'keys': return editKeys();
     case 'saveKeys': {
       const keys = Object.keys(modifiers).filter(k => $('#' + k).checked);
@@ -211,15 +441,24 @@ document.addEventListener('click', event => {
   if (button && !button.disabled) action(button.dataset);
 });
 document.addEventListener('change', ({target}) => {
+  if (target.dataset.task) {
+    if (target.checked) selected.add(target.dataset.task);
+    else selected.delete(target.dataset.task);
+    return render();
+  }
   if (target.dataset.toggle) {
-    post(target.dataset.toggle, '', target.checked);
+    if (target.dataset.toggle === 'pullPermission') {
+      if (target.checked) modal('允许请求已复制的文件？', '<p>同组设备可主动取走你在访达中复制的普通文件，无需逐次确认。你可随时关闭此权限。</p>', 'pull',
+        `<div class="actions">${btn('close','取消')}${btn('confirmPull','允许','','primary')}</div>`);
+      else post('allowFilePull', '', false);
+    } else post(target.dataset.toggle, '', target.checked);
     // The host owns the setting, including approval and permission failures.
     target.checked = !target.checked;
   }
 });
 document.ondragover = document.ondrop = event => event.preventDefault();
 window.airclipDrag = on => {
-  const target = s?.devices.find(d => d.id === s.target);
+  const target = s && currentDevice();
   const overlay = $('#drag');
   overlay.hidden = !on || !target;
   overlay.textContent = overlay.hidden ? '' : `松开发送至 ${nameOf(target)} · ${target.id.slice(-6)}`;
@@ -230,7 +469,10 @@ window.airclipDrag = on => {
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 function updateTheme() {
   const theme = s?.theme || 'system';
-  document.documentElement.classList.toggle('dark', theme === 'dark' || (theme === 'system' && systemTheme.matches));
+  const dark = theme === 'dark' || (theme === 'system' && systemTheme.matches);
+  document.documentElement.classList.toggle('dark', dark);
+  const colors = Object.hasOwn(macAccents, s?.accent) ? macAccents[s.accent] : macAccents.indigo;
+  document.documentElement.style.setProperty('--accent', colors[dark ? 1 : 2]);
 }
 systemTheme.onchange = updateTheme;
 updateTheme();
@@ -253,6 +495,16 @@ window.airclipUpdate = snapshot => {
   if (s.message && s.notice !== lastNotice) toast(s.message, s.error);
   lastNotice = s.notice;
   if (s.page === 'settings') return navigate(3);
+  if (s.page === 'transfers') return navigate(1);
+  if (s.page?.startsWith('record:')) {
+    const record = s.records.find(r => r.ID === s.page.slice(7));
+    if (!record) {
+      navigate(1);
+      return toast('未找到这条传输记录，可能已清除');
+    }
+    navigate(1, record.Sending ? 1 : 2, record.ID);
+    return $('.record[aria-current]')?.scrollIntoView({block: 'center'});
+  }
   if (previous && dialog.open && dialog.dataset.mode === 'target' &&
       ['devices', 'target', 'defaultTarget', 'ready'].some(key => !sameData(previous[key], s[key]))) {
     $('#targets').innerHTML = deviceList();
@@ -260,8 +512,9 @@ window.airclipUpdate = snapshot => {
   }
   if (!previous || !sameData(viewData(previous), viewData(s))) return render();
   if (!$('#live') || sameData(previous.tasks, s.tasks)) return;
+  const rows = taskRows();
   all('#live .task').forEach((node, i) => {
-    const {done, size, pct, state} = transferSummary([s.tasks[i]]);
+    const {done, size, pct, state} = transferSummary(rows[i]);
     const bar = node.querySelector('.track');
     bar.setAttribute('aria-valuenow', pct);
     bar.firstElementChild.style.width = pct + '%';

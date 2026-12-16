@@ -6,6 +6,9 @@ struct Record: Codable {
     let id, name, peer, target, kind, path, group, at: String
     let sending: Bool
     let size: Int64
+    // Optional so history written by earlier previews still decodes.
+    let bytes: Int64?
+    let route: String?
     var state, note: String
 
     init(_ e: CoreEvent, group: String) {
@@ -19,16 +22,23 @@ struct Record: Codable {
         at = ISO8601DateFormatter().string(from: Date())
         sending = e.direction == "send"
         size = e.size ?? 0
+        bytes = e.done
+        route = e.route == "" ? nil : e.route
         state = e.phase ?? "failed"
         note = e.message ?? ""
     }
 
+    func canRetry(group: String) -> Bool {
+        sending && (state == "failed" || state == "cancelled") && group == self.group && !target.isEmpty && !path.isEmpty
+    }
+
     func row(group: String, canCopyText: Bool) -> Command {
         let file = !path.isEmpty && (sending || state == "success")
-        return ["ID": id, "Name": name, "Peer": peer, "At": at, "Route": "lan", "Sending": sending,
+        return ["ID": id, "Name": name, "Peer": peer, "At": at, "Route": route ?? "lan", "Sending": sending,
+                "Bytes": bytes ?? 0,
                 "Size": size, "State": state, "Note": note, "Kind": kind, "CanOpen": file,
                 "CanCopy": file || canCopyText,
-                "CanRetry": file && sending && state != "success" && group == self.group && !target.isEmpty]
+                "CanRetry": canRetry(group: group)]
     }
 }
 
@@ -36,6 +46,10 @@ struct Journal {
     private(set) var records: [Record] = []
     private(set) var active: [String: CoreEvent] = [:]
     private var recentText: [String: String] = [:]
+    // The LAN receiver can see a gap between two files. Retain display-only
+    // completions while the batch is active and briefly across those gaps.
+    private var completed: [String: [Int: Command]] = [:]
+    private var lastBatch: String?
     private let file: URL?
     private let queue = DispatchQueue(label: "AirClip.history")
     var onFailure: (() -> Void)?
@@ -51,11 +65,22 @@ struct Journal {
     mutating func update(_ event: CoreEvent, group: String) {
         guard let id = event.id, let phase = event.phase else { return }
         if phase == "running" || phase == "paused" {
+            if active[id] == nil, lastBatch != event.batch {
+                let live = Set(active.values.compactMap(\.batch))
+                completed = completed.filter { $0.key == event.batch || live.contains($0.key) }
+                lastBatch = event.batch
+            }
             active[id] = event
+            if let batch = event.batch { completed[batch]?.removeValue(forKey: event.index ?? 0) }
         } else {
             active.removeValue(forKey: id)
+            if phase == "success", let batch = event.batch, !batch.isEmpty, (event.total ?? 1) > 1 {
+                completed[batch, default: [:]][event.index ?? 0] = Self.taskRow(event, id: id, done: true)
+                if completed[batch]?.count == event.total { completed.removeValue(forKey: batch) }
+            }
             let record = Record(event, group: group)
-            if record.kind == "text", let value = event.text, value.utf8.count <= 65536 {
+            if phase == "success", record.kind == "text", let value = event.text,
+               value.utf8.count <= 65536, !value.lowercased().contains("airclip://pair") {
                 recentText[record.id] = value
             }
             records.insert(record, at: 0)
@@ -65,6 +90,7 @@ struct Journal {
     }
 
     mutating func interrupt(group: String) {
+        completed.removeAll()
         guard !active.isEmpty else { return }
         for task in active.values {
             var record = Record(task, group: group)
@@ -81,7 +107,17 @@ struct Journal {
 
     mutating func forgetText() { recentText.removeAll() }
 
+    mutating func removeFailure(_ id: String, retried: Bool = false) {
+        guard let index = records.firstIndex(where: { $0.id == id }) else { return }
+        let state = records[index].state
+        guard state == "failed" || (retried && state == "cancelled") else { return }
+        records.remove(at: index)
+        recentText.removeValue(forKey: id)
+        save()
+    }
+
     mutating func clear() {
+        completed.removeAll()
         records.removeAll()
         recentText.removeAll()
         save()
@@ -107,69 +143,127 @@ struct Journal {
         records.map { $0.row(group: group, canCopyText: recentText[$0.id] != nil) }
     }
 
+    private static func taskRow(_ e: CoreEvent, id: String, done: Bool) -> Command {
+        let route = e.route ?? ""
+        return ["ID": id, "Name": e.name ?? "文件", "Peer": e.device ?? "", "State": done ? "done" : (e.phase ?? "running"),
+                "Batch": e.batch ?? id, "Index": e.index ?? 0, "Total": e.total ?? 1,
+                "Sending": e.direction == "send", "Route": route.isEmpty ? "lan" : route, "Size": e.size ?? 0, "Bytes": e.done ?? 0,
+                "Speed": done ? 0 : (e.speed ?? 0), "Note": e.message ?? "", "Cancellable": !done && e.cancellable == true,
+                "Pausable": !done && e.pausable == true, "RemotePaused": !done && e.remotePaused == true]
+    }
+
     var tasks: [Command] {
-        active.keys.sorted().compactMap { id -> Command? in
-            guard let e = active[id] else { return nil }
-            return ["ID": id, "Name": e.name ?? "文件", "Peer": e.device ?? "", "State": e.phase ?? "running",
-                    "Sending": e.direction == "send", "Route": "lan", "Size": e.size ?? 0, "Bytes": e.done ?? 0,
-                    "Speed": e.speed ?? 0, "Note": e.message ?? "", "Cancellable": e.cancellable == true,
-                    "Pausable": e.pausable == true, "RemotePaused": e.remotePaused == true]
+        var batches: [String: [Int: Command]] = [:]
+        for (id, event) in active {
+            let key = event.batch ?? id
+            if batches[key] == nil { batches[key] = completed[key] ?? [:] }
+            batches[key]?[event.index ?? 0] = Self.taskRow(event, id: id, done: false)
         }
+        var rows: [Command] = []
+        for key in batches.keys.sorted() {
+            guard let batch = batches[key] else { continue }
+            rows += batch.keys.sorted().compactMap { batch[$0] }
+        }
+        return rows
+    }
+
+    func control(_ op: String, id: String, value: String) -> Command? {
+        guard ["pause", "resume", "cancel"].contains(op) else { return nil }
+        func allowed(_ id: String) -> Bool {
+            guard let e = active[id] else { return false }
+            if op == "cancel" { return e.cancellable == true }
+            return e.pausable == true && e.remotePaused != true && e.phase == (op == "pause" ? "running" : "paused")
+        }
+        if !id.isEmpty { return value.isEmpty && allowed(id) ? ["op": op, "id": id] : nil }
+        struct Selection: Decodable {
+            let ids: [String]
+            let whole: Bool
+        }
+        guard let selection = try? JSONDecoder().decode(Selection.self, from: Data(value.utf8)) else { return nil }
+        let ids = Set(selection.ids.filter(allowed))
+        guard !ids.isEmpty else { return nil }
+        return ["op": op, "ids": ids.sorted(), "whole": selection.whole]
     }
 }
 
 struct Devices {
-    private(set) var online: [Device] = []
     private(set) var known: [Device] = []
-    private(set) var selected: String
-    private(set) var preferred: String
+    private(set) var selected = ""
+    private(set) var preferred = ""
     private(set) var group: String
     private let defaults: UserDefaults
 
     init(_ defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        preferred = defaults.string(forKey: "defaultTarget") ?? ""
-        selected = preferred.isEmpty ? defaults.string(forKey: "lastTarget") ?? "" : preferred
         group = defaults.string(forKey: "group") ?? "initial"
-        if let data = defaults.data(forKey: "known"), let list = try? JSONDecoder().decode([Device].self, from: data) {
-            known = list
+    }
+
+    // The helper owns persisted peers. Migrate preview.2 only once, and never
+    // elevate its last one-off selection into a permanent default.
+    static func legacySettings(_ defaults: UserDefaults = .standard) -> Command {
+        guard let data = defaults.data(forKey: "known"),
+              let list = try? JSONDecoder().decode([Device].self, from: data) else { return [:] }
+        let target = defaults.string(forKey: "defaultTarget") ?? ""
+        return ["legacyDevices": list.map { ["id": $0.id, "name": $0.name, "platform": $0.platform] },
+                "legacyTarget": target]
+    }
+
+    private func clearLegacy() {
+        for key in ["known", "defaultTarget", "lastTarget"] where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
         }
     }
 
-    var destination: Device? { online.first { $0.id == selected } }
-
-    mutating func update(_ list: [Device]) {
-        online = list
-        let merged = list + known.filter { old in !list.contains { $0.id == old.id } }
-        if merged != known {
-            known = Array(merged.prefix(max(64, list.count)))
-            defaults.set(try? JSONEncoder().encode(known), forKey: "known")
-        }
-        if selected.isEmpty && known.count == 1 && list.count == 1 { select(list[0].id) }
+    private func display(_ device: Device) -> Device {
+        guard let alias = device.alias, !alias.isEmpty else { return device }
+        return Device(id: device.id, name: alias, platform: device.platform, online: device.online)
     }
 
-    mutating func select(_ id: String, persist: Bool = false) {
-        guard (persist && id.isEmpty) || known.contains(where: { $0.id == id }) else { return }
-        if persist {
-            preferred = id
-            defaults.set(id, forKey: "defaultTarget")
+    var online: [Device] { known.filter { $0.hidden != true && $0.online == true }.map(display) }
+    var targets: [Device] {
+        known.filter { $0.hidden != true && ($0.online == true || $0.keep == true) }.map(display)
+    }
+
+    func peer(_ id: String) -> Device? {
+        guard !id.isEmpty else { return nil }
+        return known.first { $0.id == id && $0.hidden != true }.map(display)
+    }
+
+    // A selected device can wait for discovery. Never substitute a live peer.
+    var destination: Device? { peer(selected) }
+
+    mutating func update(_ list: [Device], preferred target: String? = nil) {
+        guard let target = target else {
+            // The helper stopped. Keep the selection for its next snapshot,
+            // but prevent sends and edits until the group has been verified.
+            known = []
+            return
         }
-        if !id.isEmpty {
-            selected = id
-            defaults.set(id, forKey: "lastTarget")
+        clearLegacy()
+        known = list
+        if target != preferred {
+            preferred = target
+            if !target.isEmpty { selected = target }
         }
+        if peer(selected) == nil { selected = "" }
+    }
+
+    mutating func select(_ id: String) {
+        guard peer(id) != nil else { return }
+        selected = id
     }
 
     mutating func reset() {
-        for key in ["known", "defaultTarget", "lastTarget"] { defaults.removeObject(forKey: key) }
+        clearLegacy()
         defaults.set(UUID().uuidString, forKey: "group")
         self = Devices(defaults)
     }
 
     var rows: [Command] {
         known.map { device in
-            let live = online.contains { $0.id == device.id }
+            let live = device.online == true
             return ["id": device.id, "name": device.name, "platform": device.platform, "lan": live,
+                    "alias": device.alias ?? "", "keep": device.keep == true, "hidden": device.hidden == true,
                     "online": live, "available": live, "presence": live ? "局域网在线" : "离线"]
         }
     }

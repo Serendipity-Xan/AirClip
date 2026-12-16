@@ -133,7 +133,14 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         return ["name": state?.name ?? "AirClip", "version": state?.version ?? "", "server": false,
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qr != nil,
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
-                "theme": theme, "devices": devices.rows, "defaultTarget": devices.preferred,
+                "theme": theme, "accent": defaults.string(forKey: "accent") ?? "indigo",
+                "devices": devices.rows, "defaultTarget": devices.preferred,
+                "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
+                "waitID": waitID, "waitingFor": devices.peer(waitTarget)?.name ?? String(waitTarget.suffix(6)),
+                "lanPort": state?.lanPort ?? 0, "activePort": state?.activePort ?? 0,
+                "cacheDays": state?.cacheDays ?? 7, "cacheMB": state?.cacheMB ?? 2048,
+                "singleImageMode": state?.singleImageMode ?? "bitmap", "batchMode": state?.batchMode ?? "atomic",
+                "allowFilePull": state?.allowFilePull == true,
                 "target": devices.selected, "tasks": journal.tasks, "records": journal.rows(group: devices.group),
                 "dragEnabled": dragEnabled, "dragKey": dragKey, "permission": DropZone.hasPermission,
                 "autostart": login == .enabled, "approval": login == .requiresApproval,
@@ -178,11 +185,33 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "import": importPair()
         case "open": openFolder()
         case "directory": chooseFolder()
-        case "select", "default": devices.select(id, persist: op == "default"); render()
-        case "pause", "resume", "cancel":
-            guard let task = journal.active[id], op == "cancel" ? task.cancellable == true : task.pausable == true else { return }
-            core.send(["op": op, "id": id])
-        case "copy", "openFile", "reveal", "retry": recordAction(op, id)
+        case "select": devices.select(id); render()
+        case "default", "rename", "alias", "pin", "unpin", "hide", "restore", "remove", "pairURI": deviceAction(op, id, value)
+        case "cancelWait" where id == waitID: cancelWait()
+        case "pause", "resume", "cancel": controlTransfers(op, id, value)
+        case "copy", "openFile", "reveal", "retry", "dismiss": recordAction(op, id)
+        case "accent" where ["indigo", "violet", "teal", "green", "rose", "amber"].contains(value):
+            defaults.set(value, forKey: op); render()
+        case "keys":
+            guard let drag = request["address"] as? String, DropZone.modifiers(drag) != nil,
+                  let enabled = request["flag"] as? Bool, let clipboard = request["alias"] as? String,
+                  quickSend.save(files: value, clipboard: clipboard) else { return }
+            defaults.set(drag, forKey: "dragKey"); defaults.set(enabled, forKey: "dragEnabled")
+            configureZone(); render()
+        case "finderSettings": quickSend.openServiceSettings()
+        case "allowFilePull" where state != nil:
+            core.send(["op": "clipboardSettings", op: value == "true"])
+        case "batchMode", "singleImageMode":
+            if state != nil { core.send(["op": "clipboardSettings", op: value]) }
+        case "limits":
+            guard state != nil, let limits = try? JSONDecoder().decode([String: Int].self, from: Data(value.utf8)),
+                  let port = limits["lanPort"], let days = limits["cacheDays"], let size = limits["cacheMB"] else { return }
+            core.send(["op": op, "lanPort": port, "cacheDays": days, "cacheMB": size])
+        case "clean" where state != nil: core.send(["op": op])
+        case "configuration":
+            guard let folder = try? Core.supportFolder(), NSWorkspace.shared.open(folder) else {
+                report("无法打开配置目录。", error: true); return
+            }
         case "clear": clearHistory()
         case "theme" where ["system", "light", "dark"].contains(value):
             defaults.set(value, forKey: op); applyTheme(); render()

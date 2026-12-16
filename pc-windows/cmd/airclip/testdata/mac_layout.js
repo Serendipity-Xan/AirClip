@@ -36,7 +36,7 @@
   const model = {
     ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
     name: '我的 MacBook', dir: '~/Downloads/AirClip', theme: 'light', version: '1.0',
-    auto: true, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
+    auto: true, allowFilePull: false, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
     devices: [device, {...device, id: 'two', name: '平板'}], tasks: [task],
     records: [...records, {...records[0], ID: 'sent', Name: '待重试.zip', State: 'failed', Sending: true, CanRetry: true}],
   };
@@ -64,7 +64,11 @@
       const [left, right] = document.querySelectorAll('.home > div');
       assert((right.offsetLeft > left.offsetLeft) === (innerWidth >= 660), 'wrong home layout');
       await shot('mac-home-' + suffix);
-      click('nav1'); click('tab1'); await shot('mac-sent-' + suffix);
+      click('nav1');
+      update({tasks:[{...task, Batch:'two', Total:2}, {...task, Batch:'two', Total:2, ID:'other'}]});
+      await shot('mac-live-' + suffix);
+      click('detail'); await shot('mac-detail-' + suffix);
+      update(); click('tab1'); await shot('mac-sent-' + suffix);
       click('nav2'); await shot('mac-devices-' + suffix);
       click('nav3'); await shot('mac-settings-' + suffix);
     }
@@ -92,14 +96,122 @@
     update({tasks: [{...task, State: 'paused'}]}); click('resume'); expect('resume', 'job');
     click('cancel'); click('close'); assert(!requests.length, 'cancel without confirmation');
     click('cancel'); click('confirmCancel'); expect('cancel', 'job');
+    click('retry'); expect('retry', 'sent');
+    click('dismiss'); click('close'); assert(!requests.length, 'dismiss without confirmation');
+    click('dismiss'); click('confirmDismiss'); expect('dismiss', 'sent');
+    const finished = {...task, ID:'done', Batch:'set', Total:3, State:'done', Size:100, Bytes:100, Speed:0};
+    const first = {...task, ID:'first', Batch:'set', Total:3, Size:100, Bytes:20};
+    const second = {...first, ID:'second', Bytes:30};
+    const remote = {...task, ID:'remote', State:'paused', RemotePaused:true, Pausable:false};
+    const batch = [finished, first, second, remote];
+    const expectGroup = (op, ids, whole) => expect(op, '', JSON.stringify({ids, whole}));
+    update({tasks:batch});
+    assert(document.querySelectorAll('.task').length === 2 && find('.track').getAttribute('aria-valuenow') === '50', 'batch summary');
+    click('bulkPause'); click('bulkCancel'); assert(!requests.length && !find('dialog[open]'), 'empty selection accepted');
+    find('[data-task=set]').click();
+    update({tasks:[finished, first, {...second, Bytes:60}, remote]});
+    assert(find('[data-task=set]').checked && find('.track').getAttribute('aria-valuenow') === '60', 'batch tick lost selection');
+    click('bulkPause'); expectGroup('pause', ['first','second'], true);
+    update({tasks:[finished, {...first, State:'paused'}, second, remote]});
+    click('bulkResume'); expectGroup('resume', ['first'], true);
+    click('detail');
+    assert(document.querySelectorAll('.task').length === 3 && find('[data-task=done]').disabled, 'detail includes wrong rows');
+    find('[data-task=second]').click(); click('bulkPause'); expectGroup('pause', ['second'], false);
+    click('all'); click('bulkCancel'); click('close'); assert(!requests.length, 'bulk cancel without confirmation');
+    click('bulkCancel'); update({tasks:[remote]}); click('confirmBulkCancel'); expectGroup('cancel', ['first','second'], false);
+    assert(!button('back') && !button('resume') && !find('[data-task=remote]').checked, 'stale detail or remote control');
+    update({tasks:batch}); click('detail'); click('back'); click('all'); click('bulkCancel'); click('confirmBulkCancel');
+    expectGroup('cancel', ['first','second','remote'], true);
+    update({tasks:[], records:[{...records[0], State:'failed', Note:'<b id="unsafe">failed</b>'}]});
+    assert(!button('retry') && button('dismiss') && !find('#unsafe'), 'unsafe receive failure');
+    update({page:'record:received1'});
+    assert(button('tab2').ariaPressed === 'true' && find('.record[aria-current]').innerText.includes(records[1].Name), 'notification receipt');
+    update({page:'record:sent'});
+    assert(button('tab1').ariaPressed === 'true' && find('.record[aria-current]').innerText.includes('待重试'), 'notification sent');
+    update({page:'record:removed'});
+    assert(button('tab0').ariaPressed === 'true' && !find('.record[aria-current]'), 'deleted notification target');
+    click('nav0'); update({page:'transfers'}); assert(button('tab0').ariaPressed === 'true', 'transfers navigation');
     click('tab1'); click('retry'); expect('retry', 'sent');
     click('tab2');
     assert(document.querySelectorAll('.record').length === 3 && !button('retry'), 'wrong record filter');
     for (const action of ['copy','openFile','reveal']) { click(action); expect(action, 'received0'); }
     click('clear'); expect('clear');
     click('nav2'); click('import'); expect('import');
+    click('rename');
+    for (const value of ['  ', '名'.repeat(49)]) {
+      find('#deviceName').value = value; click('saveName');
+      assert(find('dialog[open] #hint').innerText && !requests.length, 'invalid name accepted');
+    }
+    find('#deviceName').value = '  书房电脑  '; click('saveName'); expect('rename', '', '书房电脑');
+    click('pairURI'); expect('pairURI');
+    assert(!document.body.innerText.includes('airclip://'), 'pairing secret on page');
+    const offline = {...device, available: false, presence: '离线', alias: '我的手机'};
+    const other = {...device, id: 'two'}, hidden = {...device, id: 'hidden', hidden: true};
+    const stale = {...offline, id: 'stale', alias: ''};
+    update({devices: [offline, other, hidden, stale]});
+    assert(!find('section [data-id=hidden]') && !find('section [data-id=stale]') && !find('section [data-id=phone]'), 'old devices clutter list');
+    click('showArchived');
+    click('manageDevice', '[data-id=phone]');
+    assert(find('#deviceName').value === offline.alias, 'alias not editable');
+    find('#deviceName').value = ''; click('saveName'); expect('alias', 'phone');
+    click('manageDevice', '[data-id=two]'); find('#deviceName').value = '备用手机';
+    click('saveName'); expect('alias', 'two', '备用手机');
+    click('manageDevice', '[data-id=phone]'); click('pin'); expect('pin', 'phone');
+    click('manageDevice', '[data-id=phone]'); click('hide'); click('close');
+    assert(!requests.length, 'hide without confirmation');
+    click('manageDevice', '[data-id=phone]'); click('hide'); click('confirmDevice'); expect('hide', 'phone');
+    click('restore'); expect('restore', 'hidden');
+    click('manageDevice', '[data-id=stale]'); click('remove'); click('confirmDevice'); expect('remove', 'stale');
+    click('manageDevice', '[data-id=stale]'); click('remove');
+    update({devices: [offline, other, hidden, {...stale, available: true}]});
+    click('confirmDevice'); assert(!requests.length, 'removed a newly online device');
+    update({devices: [offline, other, hidden, stale]});
+    click('nav0');
+    assert(find('.target').innerText.includes(offline.alias) && find('.connection').innerText.includes('15 秒'), 'offline target hint');
+    click('picker'); expect('picker', 'phone'); click('push'); expect('push', 'phone');
+    window.airclipDrag(true);
+    assert(find('#drag').innerText.includes(offline.alias) && find('#drag').innerText.includes('phone'), 'drag target lost alias or ID');
+    window.airclipDrag(false);
+    click('target');
+    assert(!find('dialog [data-id=hidden]') && !find('dialog [data-id=stale]'), 'unavailable candidate');
+    update({devices: [other, {...stale, keep: true}, hidden], target: hidden.id, defaultTarget: ''});
+    assert(button('picker').disabled && button('push').disabled, 'hidden target was replaced');
+    click('select', '[data-id=stale]'); expect('select', 'stale');
+    click('nav2'); click('manageDevice', '[data-id=stale]'); click('unpin'); expect('unpin', 'stale');
+    update({ready: false, qrReady: false});
+    assert(!button('pairURI') && button('rename').disabled, 'pairing enabled while unavailable');
+    update();
     click('nav3'); click('permission'); expect('permission');
     find('[data-toggle=auto]').click(); expect('auto', '', 'false');
+    update({waitID:'w1', waitingFor:'<img id="unsafe">', activePort:1234, lanPort:4567, cacheDays:7, cacheMB:2048});
+    assert(!find('#unsafe') && find('.wait').innerText.includes('15 秒'), 'unsafe wait panel');
+    click('cancelWait'); expect('cancelWait','w1');
+    for (const op of ['open','directory','finderSettings','configuration','clean']) {click(op);expect(op);}
+    click('limits');
+    for (const [key,min,max] of [['lanPort',1,65535],['cacheDays',1,365],['cacheMB',64,102400]]) {
+      for (const value of [min-1,max+1,1.2,'']) {
+        find('#'+key).value=value;click('saveLimits');
+        assert(find('#hint').innerText && !requests.length,'bad limits accepted');
+      }
+      find('#'+key).value=max;
+    }
+    click('saveLimits');expect('limits','',JSON.stringify({lanPort:65535,cacheDays:365,cacheMB:102400}));
+    assert(!find('[data-toggle=pullPermission]').disabled, 'pull preference unavailable');
+    find('[data-toggle=pullPermission]').click();assert(find('dialog[open] [data-action=confirmPull]'), 'missing pull consent');
+    click('close');assert(!requests.length && !find('[data-toggle=pullPermission]').checked,'enabled without consent');
+    find('[data-toggle=pullPermission]').click();click('confirmPull');expect('allowFilePull','','true');
+    update({allowFilePull:true});find('[data-toggle=pullPermission]').click();expect('allowFilePull','','false');
+    click('batchMode','[data-value=immediate]');expect('batchMode','','immediate');
+    click('singleImageMode','[data-value=file]');expect('singleImageMode','','file');
+    for (const theme of ['light','dark','system']) {
+      const colors=new Set();
+      for (const accent of ['indigo','violet','teal','green','rose','amber']) {
+        click('accent',`[data-value=${accent}]`);expect('accent','',accent);update({theme,accent});
+        colors.add(getComputedStyle(document.documentElement).getPropertyValue('--accent'));
+      }
+      assert(colors.size===6,'missing accent');
+    }
+    update();
     find('[data-toggle=dragEnabled]').click(); expect('dragEnabled', '', 'false');
     find('[data-toggle=autostart]').click(); expect('autostart', '', 'true');
     click('theme', '[data-value=dark]'); expect('theme', '', 'dark');

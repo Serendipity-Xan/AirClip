@@ -3,6 +3,10 @@ import Darwin
 
 struct Device: Codable, Equatable {
     let id, name, platform: String
+    var alias: String? = nil
+    var online: Bool? = nil
+    var hidden: Bool? = nil
+    var keep: Bool? = nil
 }
 
 struct CoreEvent: Decodable {
@@ -13,6 +17,9 @@ struct CoreEvent: Decodable {
     let size, done, speed: Int64?
     let paths: [String]?
     let devices: [Device]?
+    let uri, batch, route, singleImageMode, batchMode: String?
+    let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
+    let allowFiles, allowFilePull: Bool?
 }
 
 typealias Command = [String: Any]
@@ -26,6 +33,18 @@ final class Core {
     private let writer = DispatchQueue(label: "AirClip.commands")
     private let reader = DispatchQueue(label: "AirClip.events")
     private var stopped = false // main queue only
+    private var afterExit: [() -> Void] = []
+    var running: Bool { helper.isRunning }
+
+    func whenExited(_ finish: @escaping () -> Void) {
+        if helper.isRunning { afterExit.append(finish) } else { finish() }
+    }
+
+    private func didExit() {
+        let callbacks = afterExit
+        afterExit.removeAll()
+        for finish in callbacks { finish() }
+    }
     var onEvent: ((CoreEvent) -> Void)?
     var onError: ((String) -> Void)?
     var onWarning: ((String) -> Void)?
@@ -49,9 +68,13 @@ final class Core {
         helper.standardOutput = output
         helper.standardError = FileHandle.nullDevice
         signal(SIGPIPE, SIG_IGN)
+        helper.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.didExit() }
+        }
         try helper.run()
         reader.async { self.readLines() }
-        send(["op": "init", "dir": downloads.appendingPathComponent("AirClip").path])
+        let initial: Command = ["op": "init", "dir": downloads.appendingPathComponent("AirClip").path]
+        send(initial.merging(Devices.legacySettings()) { current, _ in current })
     }
 
     func send(_ command: Command) {
