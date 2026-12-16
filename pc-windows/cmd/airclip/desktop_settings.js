@@ -1,5 +1,4 @@
 // Embedded before desktop.js. All dynamic values use the shared escape helpers.
-const themes = { system: '跟随系统', light: '浅色', dark: '深色' };
 const settingTitles = {
   connection: '连接与配对', performance: '传输通道与性能', shortcuts: '剪贴板与快捷方式',
   general: '通用与权限', appearance: '外观与主题', about: '关于 AirClip',
@@ -18,14 +17,6 @@ function openSettings(next) {
   const focus = next ? 'pref-' : 'pref-' + previous;
   section.querySelector(`[data-action="${focus}"]`)?.focus({preventScroll:true});
   animatePage();
-}
-function settingItem(action, icon, tone, title, value, extra = '') {
-  return `<button data-action="${action}" class="row">${tile(icon,tone)}<span class="grow"><span class="cut">${esc(title)}</span>
-    <small class="cut" title="${esc(value)}">${esc(value)}</small></span>${extra}${svg('right')}</button>`;
-}
-function toggleItem(id, icon, tone, label, checked, hint) {
-  return `<label class="row">${tile(icon,tone)}<span class="grow">${label}<small>${esc(hint)}</small></span>
-    <input type="checkbox" class="switch" role="switch" data-toggle="${id}" ${checked == null ? 'disabled' : checked ? 'checked' : ''}></label>`;
 }
 function settingsIndex() {
   const entry = (key, icon, tone, value, extra) => settingItem('pref-' + key, icon, tone, settingTitles[key], value, extra);

@@ -46,6 +46,13 @@ type CachedFileIngestor interface {
 	IngestCachedFile(meta protocol.TransferMeta, absPath string, size int64) error
 }
 
+// TransferObserver is optional. Native clients can bind controls to an
+// individual transfer and reject requests authenticated before a group switch.
+type TransferObserver interface {
+	OnIncoming(meta protocol.TransferMeta, task *transfer.Task, group string) bool
+	OnClipboardSent(peer, kind string, size int, err error)
+}
+
 type tunedTCPListener struct {
 	net.Listener
 }
@@ -293,6 +300,9 @@ func (s *Server) multipartJanitor() {
 	}
 }
 
+// SweepMultipart removes cancelled transfers immediately, including paused sessions.
+func (s *Server) SweepMultipart() { s.sweepExpiredMultipartSessions() }
+
 func (s *Server) sweepExpiredMultipartSessions() {
 	now := time.Now()
 	s.mpMu.Lock()
@@ -383,7 +393,7 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "POST required"})
 		return
 	}
-	_, ok := s.authenticate(r)
+	cfg, ok := s.authenticate(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{OK: false, Code: "UNAUTHORIZED", Error: "invalid or missing bearer token"})
 		return
@@ -400,8 +410,32 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta.Mode = incomingLANMode(r.RemoteAddr)
+	if meta.Size < 0 {
+		meta.Size = r.ContentLength
+	}
+	meta.TransferID = "lan_" + randomHex(16)
 	task := transfer.Incoming(meta)
-	written, err := s.ingestor.Ingest(meta, task.Reader(r.Context(), r.Body))
+	if obs, ok := s.ingestor.(TransferObserver); ok && !obs.OnIncoming(meta, task, cfg.Token) {
+		task.Finish(false)
+		task.Release()
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	ctx, cancel := task.Bind(r.Context())
+	defer cancel()
+	// A cancelled task may be blocked in a socket read, before the next Wait.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
+	body := &checkedBody{Reader: task.Reader(ctx, r.Body), remaining: meta.Size, task: task, ctx: ctx}
+	written, err := s.ingestor.Ingest(meta, body)
 	task.Finish(err == nil)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: err.Error()})
@@ -413,6 +447,31 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		Mode:  protocol.ModeLAN,
 		Bytes: written,
 	})
+}
+
+// Verify a declared size before the ingestor publishes its staging file.
+// Unknown sizes are valid for streamed Android content URIs.
+type checkedBody struct {
+	io.Reader
+	remaining int64
+	task      *transfer.Task
+	ctx       context.Context
+}
+
+func (b *checkedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if b.remaining >= 0 {
+		b.remaining -= int64(n)
+		if b.remaining < 0 || (err == io.EOF && b.remaining != 0) {
+			return n, io.ErrUnexpectedEOF
+		}
+	}
+	if err == io.EOF {
+		if waitErr := b.task.Wait(b.ctx); waitErr != nil {
+			return n, waitErr
+		}
+	}
+	return n, err
 }
 
 func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
@@ -432,6 +491,10 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 	snap := protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
 	if provider != nil {
 		snap = provider(r.Header.Get(protocol.HeaderFromID), true)
+	}
+	if cfg.Token != s.getConfig().Token {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
 	}
 	mimeType := snap.MimeType
 	if mimeType == "" {
@@ -456,7 +519,10 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-AirClip-Mode", protocol.ModeLAN)
 	w.Header().Set("Content-Length", strconv.Itoa(len(snap.Body)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(snap.Body)
+	_, err := w.Write(snap.Body)
+	if obs, ok := s.ingestor.(TransferObserver); ok && (snap.Kind == protocol.KindText || snap.Kind == protocol.KindImage) {
+		obs.OnClipboardSent(r.Header.Get(protocol.HeaderFromID), snap.Kind, len(snap.Body), err)
+	}
 }
 
 func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
@@ -464,7 +530,7 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "POST required"})
 		return
 	}
-	_, ok := s.authenticate(r)
+	cfg, ok := s.authenticate(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{OK: false, Code: "UNAUTHORIZED", Error: "invalid or missing bearer token"})
 		return
@@ -516,6 +582,22 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	transferID := "lanmp_" + randomHex(16)
+	meta.TransferID = transferID
+	meta.Mode = incomingLANMode(r.RemoteAddr)
+	task := transfer.Incoming(meta)
+	if obs, ok := s.ingestor.(TransferObserver); ok && !obs.OnIncoming(meta, task, cfg.Token) {
+		task.Finish(false)
+		task.Release()
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	registered := false
+	defer func() {
+		if !registered {
+			task.Finish(false)
+		}
+	}()
 	var f *os.File
 	var absPath string
 	var isTempFallback bool
@@ -542,10 +624,8 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	transferID := "lanmp_" + randomHex(8)
-	meta.TransferID = transferID
-	meta.Mode = incomingLANMode(r.RemoteAddr)
 	sess := &lanMultipartSession{
+		task:           task,
 		id:             transferID,
 		meta:           meta,
 		file:           f,
@@ -565,7 +645,13 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, protocol.ErrorResponse{OK: false, Code: "TOO_MANY_SESSIONS", Error: "too many active LAN multipart sessions"})
 		return
 	}
-	sess.task = transfer.Incoming(meta)
+	if task.State() == transfer.Cancelled {
+		s.mpMu.Unlock()
+		sess.abortAndRemove()
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	registered = true
 	s.mpSessions[transferID] = sess
 	s.mpMu.Unlock()
 
@@ -631,6 +717,10 @@ func (s *Server) handleMultipartChunk(w http.ResponseWriter, r *http.Request, tr
 		expectedLen = sess.totalSize - offset
 	}
 	sess.touch()
+	if err := sess.task.Wait(r.Context()); err != nil {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 
 	// Read and TLS-decrypt the entire chunk lock-free so multiple connections scale across CPU cores.
 	var pooled *[]byte
@@ -762,6 +852,7 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request,
 		_ = os.Remove(sess.filePath)
 	}
 	if deliverErr != nil {
+		_ = os.Remove(sess.filePath)
 		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{OK: false, Code: "INGEST_FAILED", Error: deliverErr.Error()})
 		return
 	}

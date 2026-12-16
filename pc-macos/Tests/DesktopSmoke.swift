@@ -1,0 +1,84 @@
+import AppKit
+import WebKit
+
+// Compiled into a disposable second app on the runner. No test commands or
+// simulated peers are included in the signed download.
+@main @MainActor
+struct DesktopSmoke {
+    static func main() {
+        if CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]) {
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+            guard windows?.contains(where: {
+                ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
+            }) == true else { exit(1) }
+            print("Found visible product window")
+            exit(0)
+        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        Task { @MainActor in
+            do {
+                try await exercise(delegate)
+                print("Verified WKWebView, navigation, bridge, menu, release and reopen")
+                app.terminate(nil)
+            } catch {
+                fputs("Desktop smoke failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    static func wait(_ label: String, until condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw NSError(domain: "Desktop", code: 1, userInfo: [NSLocalizedDescriptionKey: label])
+    }
+
+    static func check(_ d: AppDelegate, _ script: String) async throws {
+        let result = try await d.web?.evaluateJavaScript(script)
+        guard result as? Bool == true else {
+            throw NSError(domain: "Desktop", code: 2, userInfo: [NSLocalizedDescriptionKey: script])
+        }
+    }
+
+    static func exercise(_ d: AppDelegate) async throws {
+        try await wait("Waiting for native state and JS ready") { d.loaded && d.state != nil && !d.rendering }
+        precondition(d.window?.isVisible == true && d.qr != nil)
+        let menu = NSMenu()
+        d.menuNeedsUpdate(menu)
+        precondition(menu.items.count >= 10)
+        let snapshot = d.snapshot()
+        precondition(snapshot["qr"] == nil && snapshot["text"] == nil && snapshot["paths"] == nil)
+        try await check(d, "document.querySelectorAll('nav button').length === 4 && document.querySelector('#drop') !== null && document.images[0].naturalWidth > 0")
+        try await check(d, "document.querySelectorAll('.home > div')[1].offsetLeft > document.querySelectorAll('.home > div')[0].offsetLeft")
+        let previous = d.notice
+        try await check(d, "document.querySelector('[data-action=refresh]').click(); true")
+        try await wait("Refresh message") { d.notice > previous && !d.rendering }
+        for width in [680, 1040, 1250] {
+            d.window?.setContentSize(NSSize(width: CGFloat(width), height: width == 680 ? 510 : 700))
+            try await Task.sleep(nanoseconds: 300_000_000)
+            for index in [1, 2, 3, 0] {
+                try await check(d, "document.querySelector('[data-action=nav\(index)]').click(); true")
+                try await Task.sleep(nanoseconds: 180_000_000)
+                try await check(d, "document.querySelector('section').innerText.trim().length > 5 && document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth + 1")
+            }
+        }
+        try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'theme',value:'dark'}); true")
+        try await wait("Theme bridge") { d.theme == "dark" && !d.rendering }
+        try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'auto',value:'false'}); true")
+        try await wait("Swift -> Go settings round trip") { d.state?.auto == false && !d.rendering }
+        let oldCore = d.core
+        weak var previousView = d.web
+        d.window?.close()
+        try await wait("Web view should be deallocated") { previousView == nil && d.window == nil }
+        d.saveSettings(auto: true)
+        try await wait("Background Go response") { d.state?.auto == true && d.core === oldCore }
+        d.showWindow()
+        try await wait("Reopen") { d.loaded && !d.rendering }
+        try await check(d, "!!document.querySelector('#drop')")
+    }
+}

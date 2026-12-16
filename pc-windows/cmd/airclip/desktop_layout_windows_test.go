@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/png"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,13 +25,26 @@ import (
 //go:embed testdata/desktop_layout.js
 var desktopLayoutScript string
 
+//go:embed testdata/mac_layout.js
+var macLayoutScript string
+
 // From pc-windows, set AIRCLIP_LAYOUT_DIR to an absolute directory under
 // ../dist, then run go test -count=1 -v -run '^TestDesktopLayout$' ./cmd/airclip.
 // A separate process owns the STA, message loop and disposable WebView profile.
 func TestDesktopLayout(t *testing.T) {
-	out := os.Getenv("AIRCLIP_LAYOUT_DIR")
+	testLayout(t, "AIRCLIP_LAYOUT_DIR", false)
+}
+
+// Exercise the Mac web resources offline with a synthetic Swift bridge. The
+// native WKWebView and its command handler are covered separately on macOS.
+func TestMacLayout(t *testing.T) {
+	testLayout(t, "AIRCLIP_MAC_LAYOUT_DIR", true)
+}
+
+func testLayout(t *testing.T, env string, mac bool) {
+	out := os.Getenv(env)
 	if out == "" {
-		t.Skip("set AIRCLIP_LAYOUT_DIR to enable WebView2 layout checks")
+		t.Skipf("set %s to enable WebView2 layout checks", env)
 	}
 	if runtime.GOARCH != "amd64" {
 		t.Skip("the native zoom call uses the Windows x64 floating point ABI")
@@ -41,13 +55,13 @@ func TestDesktopLayout(t *testing.T) {
 	}
 	rel, err := filepath.Rel(dist, out)
 	if err != nil || !filepath.IsLocal(rel) || rel == "." {
-		t.Fatalf("AIRCLIP_LAYOUT_DIR must be an absolute subdirectory of %s", dist)
+		t.Fatalf("%s must be an absolute subdirectory of %s", env, dist)
 	}
 	if err := os.MkdirAll(out, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if os.Getenv("AIRCLIP_LAYOUT_HOST") == "1" {
-		runLayoutHost(t, out)
+		runLayoutHost(t, out, mac)
 		return
 	}
 	tmp, err := os.MkdirTemp(dist, "layout-host-")
@@ -73,7 +87,7 @@ func TestDesktopLayout(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestDesktopLayout$", "-test.v")
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+t.Name()+"$", "-test.v")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), "AIRCLIP_LAYOUT_HOST=1", "TEMP="+tmp, "TMP="+tmp,
 		"APPDATA="+tmp, "LOCALAPPDATA="+tmp, "WEBVIEW2_USER_DATA_FOLDER="+filepath.Join(tmp, "profile"),
@@ -93,7 +107,7 @@ func layoutMethod(p unsafe.Pointer, slot int) uintptr {
 	return *(*uintptr)(unsafe.Add(*(*unsafe.Pointer)(p), uintptr(slot)*unsafe.Sizeof(uintptr(0))))
 }
 
-func runLayoutHost(t *testing.T, out string) {
+func runLayoutHost(t *testing.T, out string, mac bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && err != syscall.Errno(1) {
@@ -223,8 +237,24 @@ func runLayoutHost(t *testing.T, out string) {
 			finish(fmt.Errorf("host received %s", msg))
 		}
 	}
-	view.Init(desktopLayoutScript)
-	view.NavigateToString(desktopDocument("test"))
+	if mac {
+		web := t.TempDir()
+		for _, name := range []string{"mac.html", "mac.js", "mac.css", "desktop_shared.js", "desktop_shared.css", "../../assets/airclip-256.png"} {
+			data, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(web, filepath.Base(name)), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		entry := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(filepath.Join(web, "mac.html"))}
+		view.Init(macLayoutScript)
+		view.Navigate(entry.String())
+	} else {
+		view.Init(desktopLayoutScript)
+		view.NavigateToString(desktopDocument("test"))
+	}
 	var msg struct {
 		Window         uintptr
 		Message        uint32

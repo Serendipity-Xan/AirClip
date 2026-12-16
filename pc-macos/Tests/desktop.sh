@@ -1,0 +1,38 @@
+#!/bin/bash
+# Run only on a fresh CI Mac. Execute the mounted binary unchanged, then run
+# instrumented assertions in a separate disposable bundle with the same assets.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app=$1
+probe="$RUNNER_TEMP/DesktopSmoke.app"
+cp -R "$app" "$probe"
+sources=()
+for src in Sources/*.swift; do
+  if [[ $src != Sources/main.swift ]]; then sources+=("$src"); fi
+done
+bin="$probe/Contents/MacOS/AirClip"
+xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 \
+  "${sources[@]}" Tests/DesktopSmoke.swift -o "$bin"
+codesign --force --sign - --timestamp=none "$probe"
+"$app/Contents/MacOS/AirClip" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+for i in {1..30}; do
+  kill -0 "$pid"
+  if "$bin" "$pid"; then break; fi
+  sleep 1
+done
+"$bin" "$pid"
+# A single sample, not a memory budget. Include the helper separately.
+ps -o pid=,rss=,pcpu=,comm= -p "$pid"
+helper=$(pgrep -P "$pid" -x airclip-core)
+ps -o pid=,rss=,pcpu=,comm= -p "$helper"
+kill "$pid"
+wait "$pid" || test $? -eq 143
+trap - EXIT
+for i in {1..10}; do
+  if ! kill -0 "$helper" 2>/dev/null; then break; fi
+  sleep 1
+done
+if kill -0 "$helper" 2>/dev/null; then echo 'Orphaned helper'; exit 1; fi
+"$bin"

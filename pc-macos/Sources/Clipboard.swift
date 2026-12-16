@@ -7,7 +7,9 @@ enum Clipboard {
     @MainActor static func read(allowFiles: Bool, board: NSPasteboard = .general) -> Clipboard {
         // Finder copies can also advertise a text path and an icon. Never
         // disclose those to a remote clipboard request.
-        if board.types?.contains(.fileURL) == true {
+        let types = board.types ?? []
+        if types.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) { return .empty }
+        if types.contains(.fileURL) || types.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType")) {
             guard allowFiles,
                   let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
                   !urls.isEmpty, urls.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath }) else { return .empty }
@@ -16,7 +18,11 @@ enum Clipboard {
         if let image = board.data(forType: .png) ?? board.data(forType: .tiff) {
             return .image(image)
         }
-        if let text = board.string(forType: .string), !text.isEmpty { return .text(text) }
+        if let text = board.string(forType: .string), !text.isEmpty {
+            let start = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !start.contains("airclip://pair"), !start.hasPrefix("file://") else { return .empty }
+            return .text(text)
+        }
         return .empty
     }
 
@@ -46,11 +52,15 @@ enum Clipboard {
     }
 
     @MainActor static func publish(_ event: CoreEvent, board: NSPasteboard = .general) -> Bool {
-        let paths = event.paths ?? []
+        publish(kind: event.kind ?? "", paths: event.paths ?? [], text: event.text, board: board)
+    }
+
+    @MainActor static func publish(kind: String, paths: [String], text: String? = nil,
+                                   board: NSPasteboard = .general) -> Bool {
         let objects: [NSPasteboardWriting]
-        switch event.kind {
+        switch kind {
         case "text":
-            guard let text = event.text else { return false }
+            guard let text = text else { return false }
             objects = [text as NSString]
         case "image":
             guard let path = paths.first else { return false }

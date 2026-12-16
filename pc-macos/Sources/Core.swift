@@ -1,14 +1,16 @@
 import Foundation
 import Darwin
 
-struct Device: Decodable, Equatable {
+struct Device: Codable, Equatable {
     let id, name, platform: String
 }
 
 struct CoreEvent: Decodable {
     let event: String
     let name, dir, qr, version, message, id, kind, text: String?
-    let auto, joined: Bool?
+    let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
+    let direction, device, target, phase, path: String?
+    let size, done, speed: Int64?
     let paths: [String]?
     let devices: [Device]?
 }
@@ -28,13 +30,18 @@ final class Core {
     var onError: ((String) -> Void)?
     var onWarning: ((String) -> Void)?
 
-    func start() throws {
+    static func supportFolder() throws -> URL {
         let manager = FileManager.default
         let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                       appropriateFor: nil, create: true).appendingPathComponent("AirClip")
         try manager.createDirectory(at: support, withIntermediateDirectories: true,
                                     attributes: [.posixPermissions: 0o700])
-        let downloads = try manager.url(for: .downloadsDirectory, in: .userDomainMask,
+        return support
+    }
+
+    func start() throws {
+        let support = try Core.supportFolder()
+        let downloads = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
                                         appropriateFor: nil, create: false)
         helper.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/airclip-core")
         helper.arguments = [support.path]
@@ -84,10 +91,11 @@ final class Core {
                     } else {
                         DispatchQueue.main.async { self.onWarning?("无法解析传输服务的消息。") }
                     }
-                    pending.removeAll(keepingCapacity: true)
+                    pending.removeAll(keepingCapacity: pending.count < 65536)
                     start = end + 1
                 }
                 pending.append(chunk[start...])
+                if pending.count >= 128 << 20 { break }
             }
         } catch { /* EOF and I/O failure both disconnect the helper. */ }
         DispatchQueue.main.async { self.disconnected() }
@@ -95,7 +103,7 @@ final class Core {
 
     private func disconnected() {
         guard !stopped else { return }
-        onError?("传输服务已断开，请退出并重新打开 AirClip。")
+        onError?("传输服务已断开。")
         stop()
     }
 
@@ -105,7 +113,11 @@ final class Core {
         onEvent = nil
         onError = nil
         onWarning = nil
+        // EOF lets the helper cancel transfers and close its listeners first.
+        let process = helper
         writer.async { try? self.input.fileHandleForWriting.close() }
-        if helper.isRunning { helper.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            if process.isRunning { process.terminate() }
+        }
     }
 }

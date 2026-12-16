@@ -16,13 +16,16 @@ import (
 func TestDesktopDocument(t *testing.T) {
 	const key = "test-window-key"
 	page := desktopDocument(key)
-	for _, marker := range []string{"__ICON__", "__KEY__", "__VERSION__", "/*APP*/"} {
+	for _, marker := range []string{"__ICON__", "__KEY__", "__VERSION__", "/*SHARED*/", "/*APP*/"} {
 		if strings.Contains(page, marker) {
 			t.Errorf("unresolved template marker %s", marker)
 		}
 	}
 	if !strings.Contains(page, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(assets.IconPNG256)) {
 		t.Error("desktop must use the original AirClip icon")
+	}
+	if !strings.Contains(page, desktopSharedCSS) || !strings.Contains(page, desktopSharedJS) {
+		t.Error("shared desktop components missing")
 	}
 	if !strings.Contains(page, desktopSettings) || !strings.Contains(page, `const appVersion = "`+version.String()+`"`) {
 		t.Error("desktop settings or release version missing")

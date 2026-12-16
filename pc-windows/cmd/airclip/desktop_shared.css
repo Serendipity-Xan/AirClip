@@ -1,0 +1,51 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0; display: flex; height: 100vh; overflow: hidden; user-select: none;
+  background: var(--bg); color: var(--text); font: 14px/1.5 'Segoe UI Variable','Microsoft YaHei UI',sans-serif;
+}
+h1,h2,h3,p { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: 23px; letter-spacing: -.35px; }
+h2 { font-size: 19px; }
+h3 { font-size: 14.5px; font-weight: 600; }
+p,small,.sub { color: var(--sub); font-size: 12.5px; font-weight: 400; }
+p, .row small { margin-top: 3px; }
+.row small { display: block; overflow-wrap: anywhere; }
+.accent { color: var(--accent); } .danger { color: var(--danger); } .warn { color: var(--warn); }
+.good { color: var(--ok); } .blue { color: var(--blue); } .teal { color: var(--teal); } .purple { color: var(--purple); }
+.cut { display: block; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; min-width: 0; }
+.grow { flex: 1; min-width: 0; }
+.row,.actions,.bar,header,button,label.check { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.actions { gap: 6px; flex-wrap: wrap; }
+.bar,header { justify-content: space-between; }
+.bar { min-height: 27px; margin: 17px 0 7px; }
+.bar:first-child { margin-top: 0; }
+.settings > .bar:first-child { margin-top: 0; }
+.bar h3 { padding-left: 4px; color: var(--accent); font-size: 13.5px; }
+svg { display: block; width: 18px; height: 18px; flex: none; stroke: currentColor; stroke-width: 1.85; fill: none; stroke-linejoin: round; stroke-linecap: round; }
+button,input,select { font: inherit; color: inherit; background: transparent; margin: 0; border: 0; border-radius: 12px; min-width: 0; accent-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button { padding: 8px 13px; justify-content: center; gap: 7px; white-space: nowrap; cursor: pointer; color: var(--accent); font-size: 13px; transition: box-shadow .12s, filter .12s; }
+button:hover:enabled,.list > label:hover,label.check:hover { box-shadow: inset 0 0 0 500px var(--hover); }
+button:active:enabled { filter: brightness(.85); }
+:disabled { opacity: .52; cursor: default; }
+[aria-busy=true] { cursor: progress; }
+button.primary { color: var(--ink); background: var(--accent); font-weight: 600; }
+button.secondary { border: 1px solid var(--edge); }
+button.tonal { color: var(--text); background: var(--secondary); padding: 7px 13px; }
+button.bare { padding: 8px; color: var(--sub); }
+button.small { padding: 5px 8px; font-size: 12.5px; }
+.small svg,.location svg { width: 16px; height: 16px; }
+.wide { width: 100%; margin-top: 16px; min-height: 42px; }
+input:not([type=checkbox]),select { background: var(--field); border: 1px solid var(--edge); padding: 11px 13px; width: 100%; }
+input[type=checkbox] { width: 16px; height: 16px; flex: none; cursor: pointer; }
+label.check { cursor: pointer; padding: 10px 0; font-weight: 600; }
+input.switch { appearance: none; width: 44px; height: 26px; padding: 4px; border-radius: 20px; background: var(--field); box-shadow: inset 0 0 0 1.5px var(--sub); }
+input.switch::after { content: ''; display: block; width: 18px; height: 18px; border-radius: 50%; background: var(--sub); transition: transform .15s; }
+input.switch:checked { background: var(--accent); box-shadow: none; }
+input.switch:checked::after { background: var(--ink); transform: translateX(18px); }
+.tile,.logo { display: grid; place-items: center; flex: none; width: 39px; height: 39px; border-radius: 13px; background: color-mix(in srgb,currentColor 17%,transparent); }
+.tile svg { width: 21px; height: 21px; }
+.logo { background: none; border-radius: 0; }
+.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; border-radius: 40px; padding: 3px 9px; border: 1px solid color-mix(in srgb,currentColor 32%,transparent); background: color-mix(in srgb,currentColor 12%,transparent); overflow-wrap: anywhere; }
+.pill svg { width: 14px; height: 14px; stroke-width: 2; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }

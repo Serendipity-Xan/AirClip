@@ -1,0 +1,316 @@
+import AppKit
+import CoreGraphics
+
+/// The same Finder destination works over a status item and on each device card.
+@MainActor
+final class FileDropView: NSView {
+    var onDrop: (([String]) -> Void)?
+    var onHover: ((Bool) -> Void)?
+    var onEnd: (() -> Void)?
+    private var hovering = false
+    private var fileDrag = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        autoresizingMask = [.width, .height]
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic views only") }
+
+    static func paths(from pasteboard: NSPasteboard) -> [String] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
+              urls.count == pasteboard.pasteboardItems?.count,
+              urls.allSatisfy({ $0.isFileURL && $0.path.hasPrefix("/") }) else { return [] }
+        return urls.map(\.path)
+    }
+
+    // Keep card labels from intercepting drops. The status button still owns its
+    // normal click tracking and menu, including when another app has focus.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { superview?.mouseDown(with: event) }
+    override func rightMouseDown(with event: NSEvent) { superview?.rightMouseDown(with: event) }
+
+    private func highlight(_ active: Bool) {
+        guard active != hovering else { return }
+        hovering = active
+        (superview as? NSStatusBarButton)?.highlight(active)
+        onHover?(active)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        fileDrag = sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
+        return draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        // Never advertise a move. Finder may change the operation as modifiers change.
+        let allowed = fileDrag && onDrop != nil && sender.draggingSourceOperationMask.contains(.copy)
+        highlight(allowed)
+        return allowed ? .copy : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) { highlight(false) }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        highlight(false)
+        onEnd?()
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        highlight(false)
+        guard let onDrop = onDrop, sender.draggingSourceOperationMask.contains(.copy),
+              bounds.contains(convert(sender.draggingLocation, from: nil)) else { return false }
+        let paths = Self.paths(from: sender.draggingPasteboard)
+        guard !paths.isEmpty else { return false }
+        onDrop(paths)
+        return true
+    }
+}
+
+private final class DeliveryPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class DropZone: NSObject {
+    static var hasPermission: Bool { CGPreflightListenEventAccess() }
+
+    @discardableResult
+    static func requestPermission() -> Bool { CGRequestListenEventAccess() }
+
+    private let devices: () -> [Device]
+    private let onDrop: (String, [String]) -> Void
+    private let panel = DeliveryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                      backing: .buffered, defer: false)
+    private var targets: [Device] = []
+    private var monitors: [Any] = []
+    private var timer: Timer?
+    private var shortcut: NSEvent.ModifierFlags = [.control, .shift]
+    private var dragStartCount: Int?
+    private var dragging = false
+    private var openedByShortcut = false
+    private var cancelled = false
+    private var hideAt: TimeInterval = 0
+    private var workArea = NSRect.zero
+
+    init(devices: @escaping () -> [Device], onDrop: @escaping (String, [String]) -> Void) {
+        self.devices = devices
+        self.onDrop = onDrop
+        super.init()
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+    }
+
+    private static let supported: NSEvent.ModifierFlags = [.control, .shift, .option, .command]
+
+    static func modifiers(_ shortcut: String) -> NSEvent.ModifierFlags? {
+        var flags: NSEvent.ModifierFlags = []
+        for key in shortcut.lowercased().components(separatedBy: "+") {
+            let flag: NSEvent.ModifierFlags
+            switch key.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "ctrl", "control": flag = .control
+            case "shift": flag = .shift
+            case "alt", "option": flag = .option
+            case "cmd", "command": flag = .command
+            default: return nil
+            }
+            guard !flags.contains(flag) else { return nil }
+            flags.insert(flag)
+        }
+        return flags.isEmpty ? nil : flags
+    }
+
+    func configure(enabled: Bool, shortcut: String = "ctrl+shift") {
+        guard enabled, let flags = Self.modifiers(shortcut), Self.hasPermission else {
+            if !monitors.isEmpty { stop() }
+            return
+        }
+        if self.shortcut == flags && monitors.count == 2 { return }
+        stop()
+        self.shortcut = flags
+        // Global monitors exclude events directed to AirClip. Neither handler
+        // consumes events, reads typed characters, or changes Finder's shortcuts.
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
+            self?.observe(event)
+        }) { monitors.append(global) }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
+            self?.observe(event)
+            return event
+        }) { monitors.append(local) }
+    }
+
+    func stop() {
+        for monitor in monitors { NSEvent.removeMonitor(monitor) }
+        monitors.removeAll()
+        dragStartCount = nil
+        cancelled = false
+        hide()
+    }
+
+    private func observe(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            cancelled = false
+            // A previous drag can leave file types on the drag pasteboard.
+            dragStartCount = NSPasteboard(name: .drag).changeCount
+        case .leftMouseUp:
+            dragStartCount = nil
+            if dragging { finishDrag() }
+        case .leftMouseDragged, .flagsChanged:
+            guard !cancelled, !dragging, NSEvent.pressedMouseButtons & 1 != 0,
+                  event.modifierFlags.intersection(Self.supported) == shortcut else { return }
+            let board = NSPasteboard(name: .drag)
+            guard board.changeCount != dragStartCount, board.availableType(from: [.fileURL]) != nil else { return }
+            present(forDrag: true)
+        default: break
+        }
+    }
+
+    // An explicit menu action also works with Input Monitoring disabled.
+    func show() { present(forDrag: false) }
+
+    private func present(forDrag: Bool) {
+        hide()
+        dragging = forDrag
+        openedByShortcut = forDrag
+        hideAt = ProcessInfo.processInfo.systemUptime + 12
+        // Freeze card identity until dismissal. A discovery refresh must never
+        // silently retarget an in-progress drop, even for identically named peers.
+        targets = devices().filter { !$0.id.isEmpty }
+        positionPanel()
+        panel.orderFrontRegardless()
+        let watch = Timer(timeInterval: monitors.isEmpty ? 0.5 : 0.05, target: self,
+                          selector: #selector(tick(_:)), userInfo: nil, repeats: true)
+        RunLoop.main.add(watch, forMode: .common)
+        timer = watch
+    }
+
+    private func hide() {
+        timer?.invalidate()
+        timer = nil
+        panel.orderOut(nil)
+        workArea = .zero
+        targets.removeAll()
+        dragging = false
+    }
+
+    private func finishDrag() {
+        // A mouse-up monitor can run before performDragOperation. Leave the
+        // destination in place until AppKit has delivered the drop.
+        dragging = false
+        cancelled = true
+        hideAt = ProcessInfo.processInfo.systemUptime + 0.4
+    }
+
+    @objc private func tick(_ sender: Timer) {
+        // Without permission, the manual panel only responds to its own AppKit
+        // drag destinations and timeout. Never poll global input in that mode.
+        guard !monitors.isEmpty else {
+            if !dragging && ProcessInfo.processInfo.systemUptime >= hideAt { hide() }
+            return
+        }
+        if CGEventSource.keyState(.combinedSessionState, key: 53) { // Escape
+            cancelled = true
+            hide()
+            return
+        }
+        if NSEvent.pressedMouseButtons & 1 != 0 {
+            if !dragging && NSPasteboard(name: .drag).availableType(from: [.fileURL]) != nil {
+                dragging = true
+            }
+            if dragging { positionPanel() }
+        } else if dragging {
+            finishDrag()
+        }
+        if !dragging && ProcessInfo.processInfo.systemUptime >= hideAt { hide() }
+    }
+
+    private func positionPanel() {
+        let cursor = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main else { return }
+        let frame = screen.visibleFrame
+        guard workArea != frame else { return }
+        workArea = frame
+
+        // All dimensions are AppKit points in the shared desktop coordinate space.
+        let columns = min(max(1, targets.count), min(4, max(1, Int((frame.width - 32) / 180))))
+        let maxRows = max(1, Int((frame.height - 80) / 88))
+        let rows = min(maxRows, max(1, (targets.count + columns - 1) / columns))
+        let width = min(max(268, CGFloat(columns) * 196 + 16), frame.width - 16)
+        let height = CGFloat(rows) * 88 + 52
+        let rect = NSRect(x: (frame.midX - width / 2).rounded(),
+                          y: (frame.maxY - height - min(56, (frame.height - height) / 2)).rounded(),
+                          width: width, height: height)
+        panel.setFrame(rect, display: false)
+        let root = NSVisualEffectView(frame: NSRect(origin: .zero, size: rect.size))
+        root.material = .hudWindow
+        root.blendingMode = .behindWindow
+        root.state = .active
+        root.wantsLayer = true
+        root.layer?.cornerRadius = 18
+        root.layer?.masksToBounds = true
+        let count = min(targets.count, rows * columns)
+        var title = openedByShortcut ? "松开快捷键，再拖到设备上释放" : "AirClip · 拖到设备上松手发送"
+        if count < targets.count { title += " · 其余设备请在主窗口选择" }
+        addLabel(title, in: root, y: height - 36, size: 14, bold: true)
+        if targets.isEmpty {
+            addLabel("暂无在线设备，请先打开接收端", in: root, y: 40, size: 13)
+        }
+        let cellWidth = (width - 16) / CGFloat(columns)
+        for (index, peer) in targets.prefix(count).enumerated() {
+            let card = FileDropView(frame: NSRect(x: 13 + CGFloat(index % columns) * cellWidth,
+                                                  y: 14 + CGFloat(rows - 1 - index / columns) * 88,
+                                                  width: cellWidth - 10, height: 78))
+            card.autoresizingMask = []
+            card.wantsLayer = true
+            card.layer?.cornerRadius = 12
+            card.layer?.borderWidth = 1
+            card.onHover = { [weak self, weak card] active in
+                if let self = self, self.monitors.isEmpty {
+                    self.dragging = active
+                }
+                let color: NSColor = active ? .systemIndigo : .secondaryLabelColor
+                card?.layer?.backgroundColor = color.withAlphaComponent(active ? 0.4 : 0.1).cgColor
+                card?.layer?.borderColor = color.withAlphaComponent(active ? 1 : 0.25).cgColor
+            }
+            card.onHover?(false)
+            card.onEnd = { [weak self, weak card] in
+                guard let self = self, let card = card, card.window === self.panel else { return }
+                self.cancelled = true
+                self.hide()
+            }
+            card.onDrop = { [weak self] paths in
+                guard let self = self else { return }
+                self.hide()
+                self.onDrop(peer.id, paths)
+            }
+            addLabel(peer.name, in: card, y: 39, size: 15, bold: true)
+            addLabel("\(peer.platform) · \(peer.id.suffix(6))", in: card, y: 15, size: 12)
+            root.addSubview(card)
+        }
+        panel.contentView = root
+    }
+
+    private func addLabel(_ text: String, in view: NSView, y: CGFloat, size: CGFloat, bold: Bool = false) {
+        let field = NSTextField(labelWithString: text)
+        field.frame = NSRect(x: 8, y: y, width: view.bounds.width - 16, height: 21)
+        field.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        field.textColor = bold ? .labelColor : .secondaryLabelColor
+        field.lineBreakMode = .byTruncatingTail
+        field.alignment = .center
+        view.addSubview(field)
+    }
+}

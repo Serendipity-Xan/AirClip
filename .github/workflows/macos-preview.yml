@@ -13,7 +13,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     env:
-      PREVIEW: AirClip-macOS-arm64-v1.6.0-preview.1
+      PREVIEW: AirClip-macOS-arm64-v1.6.0-preview.2
     steps:
       - uses: actions/checkout@v6
         with:
@@ -27,12 +27,16 @@ jobs:
         working-directory: pc-windows
         env:
           CGO_ENABLED: '0'
-        run: go test -v ./cmd/airclip-mac ./internal/receiver ./internal/config ./internal/lan
+        run: go test -count=1 -v ./cmd/airclip-mac ./internal/receiver ./internal/config ./internal/lan ./internal/transfer ./internal/sender
+
+      - name: Check helper and transfer races
+        working-directory: pc-windows
+        run: go test -race -count=1 ./cmd/airclip-mac ./internal/transfer
 
       - name: Verify native clipboard formats
         working-directory: pc-macos
         run: |
-          xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 Sources/{Core,Clipboard}.swift Tests/main.swift -o "$RUNNER_TEMP/pasteboard-tests"
+          xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 Sources/{Core,Clipboard,Journal,DropZone}.swift Tests/main.swift -o "$RUNNER_TEMP/pasteboard-tests"
           "$RUNNER_TEMP/pasteboard-tests" "$GITHUB_WORKSPACE/pc-windows/assets/airclip-256.png" "$PWD/Info.plist"
 
       - name: Build ad hoc signed app and disk image
@@ -53,6 +57,9 @@ jobs:
           test "$(readlink "$mount/Applications")" = /Applications
           test -s "$app/Contents/Resources/AirClip.icns"
           plutil -lint "$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.6.0
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 2
+          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 13.0
           for binary in "$app/Contents/MacOS/AirClip" "$helper"; do
             test -x "$binary"
             test "$(lipo -archs "$binary")" = arm64
@@ -100,6 +107,7 @@ jobs:
                       if core.poll() is None:
                           core.kill()
           PY
+          bash ../Tests/desktop.sh "$app"
 
       - name: Upload preview and checksum
         uses: actions/upload-artifact@v6

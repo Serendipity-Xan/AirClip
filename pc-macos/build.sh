@@ -14,6 +14,10 @@ contents="$app/Contents"
 helper="$contents/Helpers/airclip-core"
 executable="$contents/MacOS/AirClip"
 mkdir -p "$contents"/{Helpers,MacOS,Resources}
+web="$contents/Resources/Web"
+mkdir -p "$web"
+cp ../pc-windows/cmd/airclip/{mac.html,mac.css,mac.js,desktop_shared.js,desktop_shared.css} "$web/"
+cp ../pc-windows/assets/airclip-256.png "$web/"
 cp Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
@@ -27,7 +31,7 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
     -o "$helper" ./cmd/airclip-mac
 )
 xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 -O \
-  -framework AppKit Sources/*.swift -o "$executable"
+  -framework AppKit -framework WebKit -framework ServiceManagement Sources/*.swift -o "$executable"
 
 icons="$work/AirClip.iconset"
 mkdir "$icons"

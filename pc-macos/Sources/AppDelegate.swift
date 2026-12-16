@@ -1,166 +1,203 @@
 import AppKit
+import Network
+import WebKit
+import ServiceManagement
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    let core = Core()
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 590, height: 510),
-                          styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-    private let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let machine = NSTextField(labelWithString: "正在启动传输服务…")
-    let status = NSTextField(labelWithString: "关闭窗口后，AirClip 会在菜单栏继续接收。")
-    let pairing = NSSecureTextField()
-    let picker = NSPopUpButton(frame: .zero, pullsDown: false)
-    let directory = NSTextField(labelWithString: "正在读取接收位置…")
-    let autoWrite = NSButton(checkboxWithTitle: "收到内容后自动写入 Mac 剪贴板", target: nil, action: nil)
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var core = Core()
+    var journal = Journal(folder: try? Core.supportFolder())
+    var devices = Devices()
+    let defaults = UserDefaults.standard
+    var state: CoreEvent?
     var qr: NSImage?
-    let pairingTitle = NSTextField(labelWithString: "设备配对")
-    var displayedDevices: [Device]?
-    var selectedDeviceID: String?
-    var lastError: String?
-    lazy var showCode = button("显示二维码", #selector(displayQR), "qrcode")
-    lazy var files = button("发送文件…", #selector(sendFiles), "folder")
-    lazy var paste = button("发送剪贴板", #selector(sendClipboard), "doc.on.clipboard")
-    private lazy var connect = button("导入", #selector(importPair))
-    private lazy var refresh = button("刷新", #selector(refreshDevices), "arrow.clockwise")
-    private lazy var choose = button("更改…", #selector(chooseFolder))
-    private lazy var reveal = button("打开文件夹", #selector(openFolder))
+    var window: NSWindow?
+    var web: DesktopView?
+    var loaded = false
+    var rendering = false
+    var dirty = false
+    var page = ""
+    var message = "正在启动传输服务…"
+    var isError = false
+    var clipboardFailure = false
+    var notice = 0
+    var restarts = 0
+    var exiting = false
+    private var restartWork: DispatchWorkItem?
+    private let network = NWPathMonitor()
+    private var refreshWork: DispatchWorkItem?
+    private let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    lazy var zone = DropZone(devices: { [weak self] in self?.devices.online ?? [] },
+                             onDrop: { [weak self] id, paths in self?.send(paths, to: id) })
+    var theme: String { defaults.string(forKey: "theme") ?? "system" }
+    var dragKey: String { defaults.string(forKey: "dragKey") ?? "ctrl+shift" }
+    var dragEnabled: Bool { defaults.object(forKey: "dragEnabled") as? Bool ?? true }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        journal.onFailure = { [weak self] in self?.report("无法保存传输记录，请检查本机存储。", error: true) }
         installMenus()
-        buildWindow()
-        setReady(false)
+        configureZone()
+        applyTheme()
         showWindow()
-        core.onEvent = { [weak self] event in self?.handle(event) }
-        core.onWarning = { [weak self] message in self?.report(message, error: true) }
-        core.onError = { [weak self] message in
-            self?.setReady(false)
-            self?.machine.stringValue = "传输服务已停止"
-            self?.report(self?.lastError.map { $0 + " · " + message } ?? message, error: true)
-        }
-        do { try core.start() }
-        catch {
-            machine.stringValue = "启动失败"
-            report("无法启动传输服务，请检查应用是否完整及本机目录权限。", error: true)
-        }
+        startService()
+        network.pathUpdateHandler = { [weak self] _ in DispatchQueue.main.async { self?.networkChanged() } }
+        network.start(queue: DispatchQueue(label: "AirClip.network"))
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(networkChanged),
+            name: NSWorkspace.didWakeNotification, object: nil)
     }
 
-    func applicationWillTerminate(_ notification: Notification) { core.stop() }
+    func configureZone() { zone.configure(enabled: dragEnabled, shortcut: dragKey) }
+
+    func applyTheme() {
+        NSApp.appearance = theme == "system" ? nil : NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        configureZone()
+        render()
+    }
+
+    @objc private func networkChanged() {
+        refreshWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refreshDevices() }
+        refreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
+
+    func startService() {
+        restartWork?.cancel()
+        core.stop()
+        core = Core()
+        core.onEvent = { [weak self] event in self?.handle(event) }
+        core.onWarning = { [weak self] message in self?.report(message, error: true) }
+        core.onError = { [weak self] message in self?.disconnected(message) }
+        do { try core.start() }
+        catch { disconnected("启动失败，请检查应用完整性与目录权限。") }
+    }
+
+    private func disconnected(_ reason: String) {
+        guard !exiting else { return }
+        state = nil
+        qr = nil
+        devices.update([])
+        journal.interrupt(group: devices.group)
+        guard restarts < 3 else {
+            report(reason + " 请从菜单栏重新启动服务。", error: true)
+            return
+        }
+        restarts += 1
+        report(reason + " 正在重启…")
+        let work = DispatchWorkItem { [weak self] in self?.startService() }
+        restartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1 << restarts), execute: work)
+    }
+
+    @objc func restart() {
+        guard state == nil else { return }
+        restarts = 0
+        report("正在启动传输服务…")
+        startService()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        exiting = true
+        restartWork?.cancel()
+        refreshWork?.cancel()
+        network.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        zone.stop()
+        window?.close()
+        core.stop()
+        journal.interrupt(group: devices.group)
+        journal.flush()
+        NSStatusBar.system.removeStatusItem(tray)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showWindow()
         return true
     }
 
-    func setReady(_ ready: Bool) {
-        for control: NSControl in [pairing, connect, refresh, choose, reveal, autoWrite] {
-            control.isEnabled = ready
-        }
-        showCode.isEnabled = ready && qr != nil
-        if !ready { updateDevices([]) }
-    }
-
     private func installMenus() {
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 AirClip", action: #selector(showWindow), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 AirClip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        menu.delegate = self
         tray.menu = menu
-        if let icon = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "AirClip") {
-            icon.isTemplate = true
-            tray.button?.image = icon
-        } else { tray.button?.title = "AC" }
-        tray.button?.toolTip = "AirClip"
-
-        // A programmatic AppKit application needs an Edit menu for ⌘V in the secure field.
+        if let button = tray.button {
+            if let icon = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "AirClip") {
+                icon.isTemplate = true
+                button.image = icon
+            } else { button.title = "AC" }
+            let drop = FileDropView(frame: button.bounds)
+            drop.onDrop = { [weak self] paths in
+                guard let self = self else { return }
+                self.send(paths, to: self.devices.selected)
+            }
+            button.addSubview(drop)
+        }
         let bar = NSMenu()
         let appMenu = NSMenu(title: "AirClip")
+        appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         appMenu.addItem(withTitle: "退出 AirClip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         bar.addItem(withTitle: "AirClip", action: nil, keyEquivalent: "").submenu = appMenu
         let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         bar.addItem(withTitle: "编辑", action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = bar
     }
 
-    @objc func showWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        func item(_ title: String, _ action: Selector? = nil, _ enabled: Bool = true) {
+            let row = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            row.target = self
+            row.isEnabled = enabled && action != nil
+        }
+        item("打开 AirClip", #selector(showWindow))
+        item("\(devices.destination?.name ?? "未选择在线设备") · \(journal.active.count) 项传输中")
+        if !message.isEmpty { item(String(message.prefix(55))) }
+        if !devices.online.isEmpty {
+            let sub = NSMenu()
+            for device in devices.online {
+                let row = sub.addItem(withTitle: "\(device.name) · \(device.id.suffix(6))", action: #selector(selectDevice(_:)), keyEquivalent: "")
+                row.target = self
+                row.representedObject = device.id
+                row.state = devices.selected == device.id ? .on : .off
+            }
+            menu.addItem(withTitle: "切换设备", action: nil, keyEquivalent: "").submenu = sub
+        }
+        menu.addItem(.separator())
+        item("发送文件…", #selector(sendFiles), devices.destination != nil)
+        item("发送剪贴板", #selector(sendClipboard), devices.destination != nil)
+        item("打开投递区", #selector(showZone))
+        item("打开接收目录", #selector(openFolder), state != nil)
+        item("显示配对二维码", #selector(displayQR), qr != nil)
+        item("刷新设备", #selector(refreshDevices), state != nil)
+        if state == nil { item("重新启动传输服务", #selector(restart)) }
+        menu.addItem(.separator())
+        item("设置…", #selector(showSettings))
+        item("退出 AirClip", #selector(quit))
     }
 
-    private func button(_ title: String, _ action: Selector, _ symbol: String? = nil) -> NSButton {
-        let item = NSButton(title: title, target: self, action: action)
-        item.bezelStyle = .rounded
-        if let symbol = symbol {
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            item.imagePosition = .imageLeading
-        }
-        return item
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func showZone() { zone.show() }
+    @objc private func showSettings() { page = "settings"; showWindow() }
+    @objc private func selectDevice(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { devices.select(id); render() }
     }
 
-    private func buildWindow() {
-        window.title = "AirClip"
-        window.isReleasedWhenClosed = false
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 9
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
-        func label(_ text: String, heading: Bool = false) -> NSTextField {
-            let field = NSTextField(labelWithString: text)
-            field.font = .systemFont(ofSize: heading ? 15 : 12, weight: heading ? .semibold : .regular)
-            field.textColor = heading ? .labelColor : .secondaryLabelColor
-            return field
-        }
-        func row(_ flexible: NSView, _ items: NSView...) {
-            flexible.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            flexible.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let line = NSStackView(views: [flexible] + items)
-            line.alignment = .centerY
-            line.spacing = 8
-            line.detachesHiddenViews = false
-            line.widthAnchor.constraint(equalToConstant: 542).isActive = true
-            stack.addArrangedSubview(line)
-        }
-        func divider() {
-            let separator = NSBox()
-            separator.boxType = .separator
-            separator.widthAnchor.constraint(equalToConstant: 542).isActive = true
-            stack.addArrangedSubview(separator)
-        }
-        machine.font = .systemFont(ofSize: 18, weight: .semibold)
-        machine.lineBreakMode = .byTruncatingTail
-        row(machine, label("关闭窗口后仍可在菜单栏接收"))
-        divider()
-        pairingTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        row(pairingTitle, showCode)
-        stack.addArrangedSubview(label("首次使用可在同一局域网扫码。已配对的手机请勿重扫，否则会替换服务器和密钥。"))
-        pairing.placeholderString = "粘贴 Windows 端复制的配对链接"
-        pairing.target = self
-        pairing.action = #selector(importPair)
-        row(pairing, connect)
-        stack.addArrangedSubview(label("配对信息含密钥，请勿分享。已配对手机可主动读取本机剪贴板中的文本和截图。"))
-        divider()
-        row(label("发送到在线设备", heading: true), label("发送前请打开手机上的 AirClip 首页"))
-        picker.target = self
-        picker.action = #selector(selectDevice)
-        row(picker, refresh)
-        files.bezelColor = .controlAccentColor
-        row(NSView(), paste, files)
-        divider()
-        stack.addArrangedSubview(label("接收设置", heading: true))
-        directory.lineBreakMode = .byTruncatingMiddle
-        row(directory, choose, reveal)
-        autoWrite.target = self
-        autoWrite.action = #selector(changeAuto)
-        row(autoWrite, label("关闭后，收到的文本也会存为文件"))
-        divider()
-        status.lineBreakMode = .byTruncatingTail
-        row(status)
-        window.setContentSize(stack.fittingSize)
-        window.contentView = stack
-        window.center()
+    func report(_ text: String, error: Bool = false) {
+        message = text
+        isError = error
+        notice += 1
+        tray.button?.toolTip = "AirClip · " + text
+        tray.button?.image = NSImage(systemSymbolName: error ? "exclamationmark.triangle.fill" : "paperplane.fill",
+                                     accessibilityDescription: "AirClip")
+        tray.button?.image?.isTemplate = true
+        render()
     }
 }

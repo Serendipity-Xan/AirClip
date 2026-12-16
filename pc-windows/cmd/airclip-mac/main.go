@@ -26,9 +26,10 @@ import (
 	"airclip/pc-windows/internal/qr"
 	"airclip/pc-windows/internal/receiver"
 	"airclip/pc-windows/internal/sender"
+	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0-preview.1"
+const version = "1.6.0-preview.2"
 
 type command struct {
 	Op, ID, Kind, Target, Text, Dir, URI string
@@ -97,7 +98,7 @@ func run(home string, input io.Reader, b *bridge) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	app := &engine{bridge: b, store: store, ctx: ctx, refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}
-	agg := receiver.NewAggregator(receiver.AggregatorOptions{Cache: cache, Clipboard: app, EchoGuard: clipboard.NewEchoGuard(clipboard.DefaultEchoTTL), GetConfig: store.Get, OnDelivered: app.delivered})
+	agg := app.newReceiver(cache)
 	defer agg.Close()
 	srv, err := lan.StartServer(store.Get().LANPort, cert, store.Get, agg, store)
 	if err != nil {
@@ -119,7 +120,10 @@ func run(home string, input io.Reader, b *bridge) error {
 		b.notice("error", "局域网发现端口被占用，请退出其他 AirClip 实例后重试")
 	}
 	go app.discover()
-	defer cancel() // unblock pending clipboard reads before closing HTTP
+	defer func() {
+		cancel() // unblock pending clipboard reads before closing HTTP
+		app.stopTransfers()
+	}()
 	for scan.Scan() {
 		var req command
 		if json.Unmarshal(scan.Bytes(), &req) != nil {
@@ -131,6 +135,8 @@ func run(home string, input io.Reader, b *bridge) error {
 			app.reply(req)
 		case "send":
 			app.send(req)
+		case "pause", "resume", "cancel":
+			app.control(req)
 		case "pair", "settings":
 			if err := app.configure(req); err != nil {
 				b.notice("error", err.Error())
@@ -138,6 +144,7 @@ func run(home string, input io.Reader, b *bridge) error {
 			app.state()
 		case "refresh":
 			app.state()
+			app.report(true)
 			app.wake()
 		default:
 			b.notice("error", "未知操作")
@@ -158,9 +165,25 @@ type engine struct {
 	peerMu  sync.Mutex
 	peers   map[string]protocol.DeviceInfo
 	sending bool
+	taskMu  sync.Mutex
+	active  map[string]*tracking
+	monitor *time.Timer
 	readMu  sync.Mutex
 	seq     uint64
 	pending map[string]chan command
+}
+
+// The same receiver wrapper is used by the app and the loopback integration tests.
+type macReceiver struct {
+	*receiver.Aggregator
+	*engine
+}
+
+func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
+	return &macReceiver{receiver.NewAggregator(receiver.AggregatorOptions{
+		Cache: cache, Clipboard: a, EchoGuard: clipboard.NewEchoGuard(clipboard.DefaultEchoTTL),
+		GetConfig: a.store.Get, OnDelivered: a.delivered, OnPublished: a.published, BatchActive: a.batchActive,
+	}), a}
 }
 
 func (a *engine) state() {
@@ -174,7 +197,7 @@ func (a *engine) state() {
 		a.notice("error", "无法生成配对码")
 		return
 	}
-	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version})
+	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version, "lanReady": addr != ""})
 }
 
 // Import only the group secret. The Windows identity, relay and default peer
@@ -213,8 +236,12 @@ func (a *engine) configure(req command) error {
 	}
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
-	if a.sending {
-		return errors.New("请等待当前发送完成后再更换设备组")
+	a.report(false)
+	a.taskMu.Lock()
+	busy := len(a.active) > 0
+	a.taskMu.Unlock()
+	if a.sending || busy {
+		return errors.New("请先完成或取消当前传输，再更换设备组")
 	}
 	if _, err = a.store.Update(func(c *config.Config) {
 		if c.Token != token {
@@ -225,6 +252,7 @@ func (a *engine) configure(req command) error {
 	}); err != nil {
 		return errors.New("未能保存设备组")
 	}
+	_ = a.emit(event{"event": "paired"})
 	a.updatePeers(nil)
 	a.wake()
 	a.notice("status", "已导入设备组，请打开手机 AirClip 首页并选择这台 Mac")
@@ -275,7 +303,7 @@ func (a *engine) send(req command) {
 	defer a.peerMu.Unlock()
 	p, ok := a.peers[req.Target]
 	if !ok {
-		a.notice("error", "设备未在线，请打开手机 AirClip 首页并刷新")
+		a.rejected(req, req.Target, "设备未在线，请打开手机 AirClip 首页并刷新")
 		return
 	}
 	if a.sending {
@@ -284,24 +312,42 @@ func (a *engine) send(req command) {
 	}
 	a.sending = true
 	go func() {
-		defer func() { a.peerMu.Lock(); a.sending = false; a.peerMu.Unlock() }()
 		a.notice("status", "正在发送至 "+p.DisplayName()+"…")
 		s := sender.New(a.store.Network, a.store)
+		var count int
+		s.OnTask = func(t *transfer.Task, kind, path string) {
+			count++
+			a.track(transferID(), t, p.DeviceID, kind, path)
+		}
 		var err error
+		var res sender.PushResult
 		switch req.Kind {
 		case "files":
-			_, err = s.SendFiles(a.ctx, p, req.Paths, protocol.SyncSourceShare)
+			if err = validateFiles(req.Paths); err == nil {
+				res, err = s.SendFiles(a.ctx, p, req.Paths, protocol.SyncSourceShare)
+			}
 		case "text":
-			_, err = s.SendText(a.ctx, p, req.Text, protocol.SyncSourceClipboard)
+			res, err = s.SendText(a.ctx, p, req.Text, protocol.SyncSourceClipboard)
 		case "image":
-			_, err = s.SendImageBytes(a.ctx, p, "", req.PNG, protocol.SyncSourceClipboard)
+			res, err = s.SendImageBytes(a.ctx, p, "", req.PNG, protocol.SyncSourceClipboard)
 		default:
 			err = errors.New("没有可发送的内容")
 		}
-		if err != nil {
-			a.notice("error", sender.FriendlyError(err))
-			return
+		a.report(false)
+		a.peerMu.Lock()
+		a.sending = false
+		a.peerMu.Unlock()
+		switch {
+		case errors.Is(err, transfer.ErrCancelled):
+			a.notice("status", "已取消发送")
+		case count == 0:
+			a.rejected(req, p.DisplayName(), "无法读取发送内容，请检查源文件或剪贴板")
+		case err != nil:
+			a.notice("error", sendFailure)
+		case res.Count < count:
+			a.notice("status", fmt.Sprintf("已发送 %d 项，取消 %d 项", res.Count, count-res.Count))
+		default:
+			a.notice("status", "已发送至 "+p.DisplayName())
 		}
-		a.notice("status", "已发送至 "+p.DisplayName())
 	}()
 }

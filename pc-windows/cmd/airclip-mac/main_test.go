@@ -3,15 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/protocol"
@@ -57,10 +59,12 @@ func testEngine(t *testing.T) (*engine, events) {
 		t.Fatal(err)
 	}
 	ch := make(events, 32)
-	return &engine{bridge: &bridge{out: json.NewEncoder(ch)}, store: store, ctx: t.Context(), refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}, ch
+	a := &engine{bridge: &bridge{out: json.NewEncoder(ch)}, store: store, ctx: t.Context(), refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}
+	t.Cleanup(a.stopTransfers)
+	return a, ch
 }
 func TestExistingGroupPreservesIdentityAndLANOnly(t *testing.T) {
-	a, _ := testEngine(t)
+	a, ch := testEngine(t)
 	before := a.store.Get()
 	win := config.DefaultConfig()
 	win.ServerURL = "https://relay.example.org"
@@ -69,6 +73,10 @@ func TestExistingGroupPreservesIdentityAndLANOnly(t *testing.T) {
 	uri := qr.BuildPairURI(win, "192.168.1.12:18443", "fp")
 	if err := a.configure(command{Op: "pair", URI: uri}); err != nil {
 		t.Fatal(err)
+	}
+	ch.next(t, "paired")
+	if len(ch.next(t, "devices")["devices"].([]any)) != 0 {
+		t.Fatal("old peers retained")
 	}
 	stored, err := config.NewStore(a.store.Path(), "")
 	if err != nil {
@@ -126,55 +134,114 @@ func TestClipboardDisabledKeepsText(t *testing.T) {
 
 // Exercise the shared HTTPS transport, peer policy exchange, batch publishing
 // and the native bridge together. No server, discovery broadcast or real phone.
-func TestLANRoundTrip(t *testing.T) {
+func pairedEngines(t *testing.T) (*engine, *engine, events, events, protocol.DeviceInfo, protocol.DeviceInfo) {
 	left, out := testEngine(t)
 	right, in := testEngine(t)
 	if _, err := right.store.Update(func(c *config.Config) { c.Token = left.store.Get().Token }); err != nil {
 		t.Fatal(err)
 	}
-	listen := func(a *engine) protocol.DeviceInfo {
-		cert, err := lan.LoadOrCreateCert(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		cache, err := receiver.NewCacheManager(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		agg := receiver.NewAggregator(receiver.AggregatorOptions{Cache: cache, Clipboard: a, GetConfig: a.store.Get, EchoGuard: clipboard.NewEchoGuard(clipboard.DefaultEchoTTL), OnDelivered: a.delivered})
-		t.Cleanup(agg.Close)
-		srv, err := lan.StartServer(0, cert, a.store.Get, agg, a.store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = srv.Close(context.Background()) })
-		a.server = srv
-		a.state()
-		cfg := a.store.Get()
-		return protocol.DeviceInfo{DeviceID: cfg.DeviceID, Name: cfg.DeviceName, LANCertFP: cert.Fingerprint, LANAddrs: []string{fmt.Sprintf("127.0.0.1:%d", srv.Port())}}
-	}
-	l, r := listen(left), listen(right)
+	l, _ := listen(t, left)
+	r, _ := listen(t, right)
 	left.updatePeers([]protocol.DeviceInfo{l, r})
 	right.updatePeers([]protocol.DeviceInfo{l, r})
 	for _, ch := range []events{out, in} {
-		if ch.next(t, "state")["qr"] == "" || len(ch.next(t, "devices")["devices"].([]any)) != 1 {
+		state := ch.next(t, "state")
+		if state["qr"] == "" || state["version"] != version || state["lanReady"] == nil || len(ch.next(t, "devices")["devices"].([]any)) != 1 {
 			t.Fatal("bad initial state")
 		}
 	}
+	return left, right, out, in, l, r
+}
+
+func listen(t *testing.T, a *engine) (protocol.DeviceInfo, *http.Client) {
+	cert, err := lan.LoadOrCreateCert(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := receiver.NewCacheManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg := a.newReceiver(cache)
+	t.Cleanup(agg.Close)
+	srv, err := lan.StartServer(0, cert, a.store.Get, agg, a.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.stopTransfers(); _ = srv.Close(context.Background()) })
+	srv.SetClipboardProvider(a.snapshot)
+	a.server = srv
+	a.state()
+	cfg := a.store.Get()
+	leaf, err := x509.ParseCertificate(cert.TLSCert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}, Timeout: 8 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	return protocol.DeviceInfo{DeviceID: cfg.DeviceID, Name: cfg.DeviceName, LANCertFP: cert.Fingerprint, LANAddrs: []string{fmt.Sprintf("127.0.0.1:%d", srv.Port())}}, client
+}
+
+// The progress timer may interleave with clipboard and status events.
+func (ch events) completed(t *testing.T, direction string, count int) (event, []event) {
+	t.Helper()
+	var publish event
+	started := map[any]bool{}
+	var done []event
+	statuses := 1
+	if direction == "send" {
+		statuses++
+	}
+	timeout := time.After(15 * time.Second)
+	for statuses > 0 || len(done) < count {
+		select {
+		case <-timeout:
+			t.Fatalf("timed out waiting for %s", direction)
+		case ev := <-ch:
+			switch ev["event"] {
+			case "publish":
+				publish = ev
+			case "status":
+				statuses--
+			case "transfer":
+				if ev["direction"] != direction || ev["target"] == "" || ev["id"] == "" {
+					t.Fatalf("invalid transfer %v", ev)
+				}
+				switch ev["phase"] {
+				case "running":
+					started[ev["id"]] = true
+				case "success":
+					if !started[ev["id"]] || ev["size"] != ev["done"] || ev["cancellable"] != false {
+						t.Fatalf("unexpected completion %v", ev)
+					}
+					delete(started, ev["id"])
+					done = append(done, ev)
+				default:
+					t.Fatalf("unexpected transfer %v", ev)
+				}
+			default:
+				t.Fatalf("unexpected event %v", ev)
+			}
+		}
+	}
+	return publish, done
+}
+
+func TestLANRoundTrip(t *testing.T) {
+	left, right, out, in, l, r := pairedEngines(t)
 	left.send(command{Target: r.DeviceID, Kind: "text", Text: "来自 Mac"})
-	out.next(t, "status")
-	out.next(t, "status")
-	if in.next(t, "publish")["text"] != "来自 Mac" {
+	_, sent := out.completed(t, "send", 1)
+	published, receivedText := in.completed(t, "receive", 1)
+	if published["text"] != "来自 Mac" || sent[0]["text"] != nil || receivedText[0]["text"] != "来自 Mac" {
 		t.Fatal("unexpected text")
 	}
-	in.next(t, "status")
 	data := []byte("image payload")
 	right.send(command{Target: l.DeviceID, Kind: "image", PNG: data})
-	in.next(t, "status")
-	in.next(t, "status")
-	ev := out.next(t, "publish")
-	out.next(t, "status")
-	if ev["kind"] != "image" {
+	in.completed(t, "send", 1)
+	ev, images := out.completed(t, "receive", 1)
+	if ev["kind"] != "image" || images[0]["path"] != ev["paths"].([]any)[0] {
 		t.Fatal("expected single image")
 	}
 	p := ev["paths"].([]any)[0].(string)
@@ -189,10 +256,14 @@ func TestLANRoundTrip(t *testing.T) {
 		}
 	}
 	left.send(command{Target: r.DeviceID, Kind: "files", Paths: paths})
-	out.next(t, "status")
-	out.next(t, "status")
-	files := in.next(t, "publish")["paths"].([]any)
-	in.next(t, "status")
+	_, sent = out.completed(t, "send", 2)
+	published, saved := in.completed(t, "receive", 2)
+	files := published["paths"].([]any)
+	for i, path := range paths {
+		if (sent[0]["path"] != path && sent[1]["path"] != path) || (saved[0]["path"] != files[i] && saved[1]["path"] != files[i]) {
+			t.Fatal("unexpected path in history")
+		}
+	}
 	if len(files) != 2 || files[0] == files[1] {
 		t.Fatal("batch missing or file overwritten")
 	}

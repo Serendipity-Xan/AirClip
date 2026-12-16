@@ -257,6 +257,8 @@ func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string
 // Tier 2: P2P UDP domestic direct tunnel (STUN + UDP hole punch + AES-256-GCM SACK)
 // Tier 3: VPS multi-stream parallel relay (4 concurrent files; 6 parallel TCP multipart workers for >512 KiB).
 type Sender struct {
+	// OnTask runs before routing. sourcePath is empty for in-memory clipboard data.
+	OnTask             func(task *transfer.Task, kind, sourcePath string)
 	getConfig          func() config.Config
 	store              *config.Store
 	relayClient        *http.Client
@@ -492,6 +494,7 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 			mimeType:   mimeType,
 			size:       info.Size(),
 			source:     info,
+			sourcePath: filePath,
 			syncSource: normSource,
 			openBody: func() (io.ReadCloser, error) {
 				f, err := os.Open(p)
@@ -547,6 +550,7 @@ type uploadItem struct {
 	attempt    *batchAttempt
 	task       *transfer.Task
 	source     os.FileInfo
+	sourcePath string
 	batchID    string
 	batchIndex int
 	batchTotal int
@@ -573,6 +577,9 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 		}
 		it.attempt = attempt
 		it.task = transfer.Begin(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true)
+		if s.OnTask != nil {
+			s.OnTask(it.task, it.kind, it.sourcePath)
+		}
 	}
 	res, err := s.routeBatch(ctx, target, batchID, items)
 	if s.store != nil && ctx.Err() == nil && routeRejected(err) {
