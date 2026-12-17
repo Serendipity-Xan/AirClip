@@ -178,7 +178,7 @@ func TestRelayClientWelcomeOfflineAckAndIncomingStream(t *testing.T) {
 
 	select {
 	case h := <-helloCh:
-		if h.Type != "hello" || h.DeviceID != cfg.DeviceID || len(h.LANAddrs) != 1 || h.LANCertFP != "abcdef0123456789" {
+		if h.Type != "hello" || h.Platform != protocol.PlatformWindows || h.DeviceID != cfg.DeviceID || len(h.LANAddrs) != 1 || h.LANCertFP != "abcdef0123456789" {
 			t.Fatalf("unexpected hello frame: %+v", h)
 		}
 	case <-time.After(3 * time.Second):

@@ -75,26 +75,41 @@ func (a *engine) storage(req command, cache *receiver.Staging) {
 		a.notice("status", fmt.Sprintf("清理了 %d 个旧会话，释放 %.2f MiB。保留运行中及最近一小时的缓存", stats.RemovedDirs, float64(stats.FreedBytes)/(1<<20)))
 		return
 	}
+	reject := func(msg string) {
+		if req.ID != "" {
+			a.networkError(req, errors.New(msg))
+		} else {
+			a.notice("error", msg)
+		}
+	}
 	switch {
+	case req.GroupEpoch != a.groupEpoch || req.Session != a.netState.session:
+		reject("连接已更新，请重新编辑")
+		return
 	case req.Op != "limits":
 		a.notice("error", "未知存储设置")
 		return
 	case req.LANPort < 1 || req.LANPort > 65535:
-		a.notice("error", "局域网端口范围为 1–65535")
+		reject("局域网端口范围为 1–65535")
 		return
 	case req.CacheDays < 1 || req.CacheDays > 365:
-		a.notice("error", "缓存保留时间范围为 1–365 天")
+		reject("缓存保留时间范围为 1–365 天")
 		return
 	case req.CacheMB < 64 || req.CacheMB > 102400:
-		a.notice("error", "缓存容量范围为 64–102400 MiB")
+		reject("缓存容量范围为 64–102400 MiB")
 		return
 	}
 	before := a.store.Get()
 	if _, err := a.store.Update(func(c *config.Config) {
 		c.LANPort, c.CacheRetentionDays, c.CacheMaxMB = req.LANPort, req.CacheDays, req.CacheMB
 	}); err != nil {
-		a.notice("error", "无法保存端口与缓存设置")
+		reject("无法保存端口与缓存设置")
 		return
+	}
+	if req.ID != "" {
+		a.peerMu.Lock()
+		a.emitNetworkLocked(req)
+		a.peerMu.Unlock()
 	}
 	if _, err := cache.PruneStaging(req.CacheDays, req.CacheMB, time.Now()); err != nil {
 		a.notice("error", "设置已保存，临时缓存未能全部清理")

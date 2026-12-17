@@ -15,7 +15,7 @@ import (
 	"airclip/pc-windows/internal/qr"
 )
 
-const blockedRoute = "通道策略未启用局域网，请在对方设备上启用局域网直连"
+const blockedRoute = "通道策略未启用局域网，请在设备通道设置中启用局域网直连"
 
 // The UDP responder and outbound probes are independent of the HTTPS listener.
 func (a *engine) startDiscovery(listenErr error, probe func()) {
@@ -39,6 +39,9 @@ func discoveryFailure(err error) string {
 
 // Use the current listener for both the native QR panel and explicit copy.
 func (a *engine) pairURI(c config.Config) (string, bool) {
+	if c.Disconnect {
+		c.ServerURL = ""
+	}
 	addr := ""
 	if addrs := lan.LocalLANAddrs(a.server.Port()); len(addrs) > 0 {
 		addr = addrs[0]
@@ -94,6 +97,9 @@ func (a *engine) updatePeers(peers []protocol.DeviceInfo) {
 		if !otherDevice(&c, p.DeviceID) || strings.TrimSpace(p.LANCertFP) == "" {
 			continue
 		}
+		if r := c.Routes[p.DeviceID]; r.Address != "" && (r.Fingerprint == "" || !strings.EqualFold(r.Fingerprint, p.LANCertFP)) {
+			continue
+		}
 		p.LANOnly = true
 		a.discovered[p.DeviceID] = p
 	}
@@ -120,6 +126,11 @@ func (a *engine) knownDevices(c *config.Config) map[string]protocol.DeviceInfo {
 	known := maps.Clone(a.discovered)
 	if known == nil {
 		known = make(map[string]protocol.DeviceInfo)
+	}
+	for id, p := range a.netState.devices {
+		if _, ok := known[id]; !ok {
+			known[id] = p
+		}
 	}
 	add := func(id string) {
 		if _, ok := known[id]; ok || !otherDevice(c, id) {
@@ -165,13 +176,16 @@ func (a *engine) publishDevices(c config.Config) {
 		_, online := a.discovered[id]
 		online = online && !a.expiredLocked(id)
 		hidden := c.Hidden(id)
-		mask, reason := c.Allowed(id), ""
+		serverOnline := a.netState.devices[id].Online
+		r := c.Routes[id]
+		mask, reason := c.Allowed(id)&config.Local, ""
 		if mask == 0 && !hidden {
 			reason = blockedRoute
 		}
 		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform,
 			"mask": mask, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
-			"alias": c.Aliases[id], "online": online, "hidden": hidden, "keep": c.Pinned[id]})
+			"lanOnline": online, "serverOnline": serverOnline, "pending": r.Pending(), "conflict": r.Conflict, "address": r.Address,
+			"alias": c.Aliases[id], "online": online || serverOnline, "hidden": hidden, "keep": c.Pinned[id]})
 		if online && !hidden {
 			if alias := c.Aliases[id]; alias != "" {
 				p.Name = alias // Local status and transfer labels only.
@@ -190,14 +204,30 @@ func (a *engine) deviceCommand(req command) error {
 		return errors.New("设备组已重新导入，请重新选择设备")
 	}
 	id, text := req.ID, strings.TrimSpace(req.Text)
-	if req.Op == "pairURI" {
-		uri, _ := a.pairURI(c)
-		if err := a.emit(event{"event": "pairURI", "uri": uri}); err != nil {
-			return errors.New("无法复制配对链接")
+	if req.Op == "pairURI" || req.Op == "pairQR" {
+		if req.Session != a.netState.session {
+			return errors.New("连接已更改，请重新配对")
 		}
-		return nil
+		uri, _ := a.pairURI(c)
+		reply := event{"event": req.Op, "id": req.ID, "session": req.Session, "groupEpoch": a.groupEpoch}
+		if req.Op == "pairQR" {
+			png, err := qr.EncodePNG(uri, 512)
+			if err != nil {
+				return errors.New("无法生成配对码")
+			}
+			reply["qr"] = png
+		} else {
+			reply["uri"] = uri
+		}
+		return a.emit(reply)
 	}
 	if req.Op == "alias" || req.Op == "rename" {
+		if req.Session != a.netState.session {
+			return errors.New("连接已更新，请重新编辑")
+		}
+		if req.Session != 0 {
+			id = req.Target
+		}
 		if containsPairLink(text) {
 			return errors.New("请勿将配对链接用作设备名称或备注")
 		}
@@ -214,7 +244,7 @@ func (a *engine) deviceCommand(req command) error {
 		return errors.New("请先恢复显示此设备")
 	}
 	// A stale offline row may have come online since Swift showed the prompt.
-	if _, online := a.discovered[id]; req.Op == "remove" && online && !a.expiredLocked(id) {
+	if _, online := a.discovered[id]; req.Op == "remove" && (online && !a.expiredLocked(id) || a.netState.devices[id].Online) {
 		return errors.New("设备已上线，请刷新后重试")
 	}
 	switch req.Op {
@@ -222,6 +252,7 @@ func (a *engine) deviceCommand(req command) error {
 	default:
 		return errors.New("未知设备操作")
 	}
+	previousName := c.DeviceName
 	c, err := a.store.Update(func(next *config.Config) {
 		switch req.Op {
 		case "rename":
@@ -265,11 +296,18 @@ func (a *engine) deviceCommand(req command) error {
 		return errors.New("无法保存设备设置")
 	}
 	if req.Op == "rename" {
+		if previousName != c.DeviceName && a.netState.cancel != nil {
+			a.restartNetworkLocked(req)
+			a.publishDevices(c)
+		} else if req.Session != 0 {
+			a.emitNetworkLocked(req)
+		}
 		a.wake()
 		return nil
 	}
 	if req.Op == "remove" {
 		// Forget locally. An authenticated new reply can rediscover the peer.
+		delete(a.netState.devices, id)
 		delete(a.discovered, id)
 		delete(a.recent, id)
 		a.discoveryEpoch++
@@ -279,6 +317,9 @@ func (a *engine) deviceCommand(req command) error {
 		a.cancelWaitLocked("")
 	}
 	a.publishDevices(c)
+	if req.Op == "alias" && req.Session != 0 {
+		a.emitNetworkLocked(req)
+	}
 	a.resolveWaitLocked()
 	return nil
 }

@@ -332,10 +332,17 @@ func (s *Server) sweepExpiredMultipartSessions() {
 	timeout := s.mpIdleTimeout
 	var expired []*lanMultipartSession
 	for id, sess := range s.mpSessions {
+		cancelled := sess.task.State() == transfer.Cancelled
+		if !cancelled && sess.task.Held() {
+			// A resume poll clears Held before this sweep. Keep the last
+			// live pause as activity so that poll cannot discard the file.
+			sess.touch()
+			continue
+		}
 		sess.mu.Lock()
 		idle := now.Sub(sess.lastActivity)
 		sess.mu.Unlock()
-		if sess.task.State() == transfer.Cancelled || (idle > timeout && !sess.task.Held()) {
+		if cancelled || idle > timeout {
 			expired = append(expired, sess)
 			delete(s.mpSessions, id)
 		}
@@ -377,11 +384,20 @@ func (s *Server) handlePeerRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{Code: "INVALID_PEER"})
 		return
 	}
-	if err := s.store.MergePolicy(msg.Device, msg.Policy); err != nil {
+	policy, err := s.store.ExchangePolicy(r.Context(), cfg, msg.Device, msg.Policy)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		writeJSON(w, http.StatusConflict, protocol.ErrorResponse{Code: "ROUTE_SYNC_CANCELLED"})
+		return
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{Code: "ROUTE_SYNC_FAILED"})
 		return
 	}
-	writeJSON(w, http.StatusOK, PeerRoute{Device: cfg.DeviceID, Target: msg.Device, Policy: s.store.PeerPolicy(msg.Device)})
+	if policy.Mask == 0 {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{Code: "INVALID_PEER"})
+		return
+	}
+	writeJSON(w, http.StatusOK, PeerRoute{Device: cfg.DeviceID, Target: msg.Device, Policy: policy})
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -438,18 +454,9 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := task.Bind(r.Context())
 	defer cancel()
-	// A cancelled task may be blocked in a socket read, before the next Wait.
-	interrupted := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
-		close(interrupted)
-	})
-	defer func() {
-		if !stop() {
-			<-interrupted
-		}
-	}()
-	body := &checkedBody{Reader: r.Body, remaining: meta.Size, task: task, ctx: ctx, controller: http.NewResponseController(w)}
+	guard := s.watchRead(ctx, w, task)
+	defer guard.Stop()
+	body := &checkedBody{Reader: r.Body, remaining: meta.Size, task: task, ctx: ctx, guard: guard}
 	written, err := s.ingestor.Ingest(meta, body)
 	task.Finish(err == nil)
 	if err != nil {
@@ -468,26 +475,20 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 // Unknown sizes are valid for streamed Android content URIs.
 type checkedBody struct {
 	io.Reader
-	remaining  int64
-	task       *transfer.Task
-	ctx        context.Context
-	controller *http.ResponseController
-	deadline   time.Time
+	remaining int64
+	task      *transfer.Task
+	ctx       context.Context
+	guard     *IdleGuard
 }
 
 func (b *checkedBody) Read(p []byte) (int, error) {
 	if err := b.task.Wait(b.ctx); err != nil {
 		return 0, err
 	}
-	// Renew a bounded idle deadline, never a total file transfer deadline.
-	if time.Until(b.deadline) < defaultMultipartIdleTimeout/2 {
-		b.deadline = time.Now().Add(defaultMultipartIdleTimeout)
-		_ = b.controller.SetReadDeadline(b.deadline)
-		if err := b.ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
 	n, err := b.Reader.Read(p)
+	if n > 0 {
+		b.guard.progress.Store(true)
+	}
 	b.task.Add(int64(n))
 	if b.remaining >= 0 {
 		b.remaining -= int64(n)
@@ -776,7 +777,8 @@ func (s *Server) handleMultipartChunk(w http.ResponseWriter, r *http.Request, tr
 		}
 	}()
 
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(defaultMultipartIdleTimeout))
+	guard := s.watchRead(r.Context(), w, sess.task)
+	defer guard.Stop()
 	n, readErr := io.ReadFull(r.Body, buf)
 	if readErr != nil || int64(n) != expectedLen {
 		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{

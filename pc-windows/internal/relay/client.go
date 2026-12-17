@@ -10,10 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"reflect"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -51,6 +50,7 @@ type Status struct {
 
 // Options configures the VPS WebSocket & Relay client.
 type Options struct {
+	Platform           string // Defaults to Windows for existing desktop callers.
 	Store              *config.Store
 	GetConfig          func() config.Config
 	GetLANAddrs        func() []string
@@ -67,8 +67,11 @@ type Options struct {
 // Client maintains the persistent VPS WebSocket signaling connection, periodic LAN IP reporting,
 // and streaming relay pulls / offline acks.
 type Client struct {
-	opts       Options
-	httpClient *http.Client
+	controlOnly bool
+	readTimeout time.Duration
+	lanInterval time.Duration
+	opts        Options
+	httpClient  *http.Client
 
 	mu            sync.RWMutex
 	status        Status
@@ -82,6 +85,12 @@ type Client struct {
 
 // NewClient creates a new VPS Relay client.
 func NewClient(opts Options) *Client {
+	if opts.Platform == "" {
+		opts.Platform = protocol.PlatformWindows
+	}
+	if opts.GetLANAddrs == nil {
+		opts.GetLANAddrs = func() []string { return nil }
+	}
 	transport := &http.Transport{
 		Proxy: nil, // Ignore proxy environment variables.
 		DialContext: (&net.Dialer{
@@ -94,13 +103,24 @@ func NewClient(opts Options) *Client {
 		MaxIdleConnsPerHost:   relayPrefetch + 2,
 	}
 	return &Client{
-		opts: opts,
+		opts:        opts,
+		readTimeout: wsReadDeadline,
+		lanInterval: lanWatchInterval,
 		// No overall client Timeout so large streamed files don't abort mid-download.
 		httpClient:    &http.Client{Transport: transport},
 		inFlightPull:  make(map[string]*relayPull),
 		completedPull: make(map[string]time.Time),
 		reconfigCh:    make(chan struct{}, 1),
 	}
+}
+
+// NewControlClient only registers the device and tracks presence. Even if supplied,
+// transfer and clipboard callbacks are never invoked. Use one client per identity,
+// cancelling and closing it before starting the next one.
+func NewControlClient(opts Options) *Client {
+	c := NewClient(opts)
+	c.controlOnly = true
+	return c
 }
 
 // Start launches the background connection loop.
@@ -139,9 +159,15 @@ func (c *Client) NotifyConfigChanged() {
 func (c *Client) Status() Status {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	out := c.status
-	out.Devices = append([]protocol.DeviceInfo(nil), c.status.Devices...)
-	return out
+	return c.status.clone()
+}
+
+func (s Status) clone() Status {
+	s.Devices = slices.Clone(s.Devices)
+	for i := range s.Devices {
+		s.Devices[i].LANAddrs = slices.Clone(s.Devices[i].LANAddrs)
+	}
+	return s
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -155,12 +181,19 @@ func (c *Client) setStatus(next Status) {
 	c.status = next
 	c.mu.Unlock()
 	if c.opts.OnStatusChange != nil {
-		c.opts.OnStatusChange(next)
+		c.opts.OnStatusChange(next.clone())
 	}
 }
 
 func (c *Client) runLoop(ctx context.Context) {
 	defer c.wg.Done()
+	if c.controlOnly {
+		defer func() {
+			c.mu.Lock()
+			c.status = Status{}
+			c.mu.Unlock()
+		}()
+	}
 	backoff := initialBackoff
 
 	for {
@@ -168,8 +201,14 @@ func (c *Client) runLoop(ctx context.Context) {
 			return
 		}
 
+		// Drain before taking the snapshot so an update during GetConfig is preserved.
+		select {
+		case <-c.reconfigCh:
+			backoff = initialBackoff
+		default:
+		}
 		cfg := c.opts.GetConfig()
-		if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
+		if cfg.Disconnect || strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
 			c.setStatus(Status{
 				Configured: false,
 				Connected:  false,
@@ -185,18 +224,14 @@ func (c *Client) runLoop(ctx context.Context) {
 			}
 		}
 
-		// Drain any pending reconfig signal before dialing.
-		select {
-		case <-c.reconfigCh:
-		default:
-		}
-
 		sessionCtx, sessionCancel := context.WithCancel(ctx)
-		var reconfigTriggered atomic.Bool
+		watchDone := make(chan struct{})
+		var reconfigTriggered bool
 		go func() {
+			defer close(watchDone)
 			select {
 			case <-c.reconfigCh:
-				reconfigTriggered.Store(true)
+				reconfigTriggered = true
 				sessionCancel()
 			case <-sessionCtx.Done():
 			}
@@ -204,11 +239,15 @@ func (c *Client) runLoop(ctx context.Context) {
 
 		wasConnected, err := c.runSession(ctx, sessionCtx, cfg)
 		sessionCancel()
+		<-watchDone // An old watcher must never consume the next session's signal.
 
 		if ctx.Err() != nil {
 			return
 		}
-		if reconfigTriggered.Load() {
+		if reconfigTriggered {
+			if c.controlOnly && wasConnected {
+				c.setStatus(Status{Configured: true})
+			}
 			backoff = initialBackoff
 			continue
 		}
@@ -219,7 +258,14 @@ func (c *Client) runLoop(ctx context.Context) {
 		errMsg := ""
 		if err != nil {
 			errMsg = err.Error()
-			c.logf("relay session ended: %v", err)
+			if c.controlOnly {
+				// A server can echo arbitrary text (including credentials) in a close frame.
+				errMsg = "服务器连接中断"
+				if errors.Is(err, errUnauthorized) {
+					errMsg = "服务器认证失败，请检查组密钥"
+				}
+			}
+			c.logf("relay session ended: %s", errMsg)
 		}
 		c.setStatus(Status{
 			Configured: true,
@@ -240,6 +286,8 @@ func (c *Client) runLoop(ctx context.Context) {
 		}
 	}
 }
+
+var errUnauthorized = errors.New("relay authentication failed")
 
 // BuildWSURL converts an HTTP(S) server_url into its /api/v1/ws WebSocket URL.
 func BuildWSURL(serverURL string) (string, error) {
@@ -273,29 +321,43 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		Proxy:            nil, // Ignore proxy environment variables.
 		HandshakeTimeout: 15 * time.Second,
 	}
+	// Gorilla's handshake timeout bounds ReadResponse, but cancelling DialContext
+	// alone cannot interrupt that read. Bind the raw socket to the session (not
+	// Gorilla's shorter-lived dial context), including TLS and HTTP upgrade.
+	var stopClose func() bool
+	dialer.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := (&net.Dialer{}).DialContext(dialCtx, network, addr)
+		if err == nil {
+			stopClose = context.AfterFunc(ctx, func() { _ = raw.Close() })
+		}
+		return raw, err
+	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+cfg.Token)
-	headers.Set("X-AirClip-Relay", "2")
+	if !c.controlOnly {
+		headers.Set("X-AirClip-Relay", "2")
+	}
 
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if stopClose != nil {
+		defer stopClose()
+	}
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
 	if err != nil {
+		if c.controlOnly && resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			return false, errUnauthorized
+		}
 		return false, fmt.Errorf("ws dial %s: %w", wsURL, err)
 	}
+	var lanWG sync.WaitGroup
+	defer lanWG.Wait()
 	defer conn.Close()
 
-	// Ensure context cancellation immediately unblocks ReadMessage.
-	doneWatch := make(chan struct{})
-	defer close(doneWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-doneWatch:
-		}
-	}()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	var writeMu sync.Mutex
 	writeJSON := func(v any) error {
@@ -305,9 +367,9 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		return conn.WriteJSON(v)
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+	_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
 	conn.SetPingHandler(func(appData string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+		_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(wsWriteTimeout))
@@ -321,7 +383,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		Type:      "hello",
 		DeviceID:  cfg.DeviceID,
 		Name:      cfg.DeviceName,
-		Platform:  protocol.PlatformWindows,
+		Platform:  c.opts.Platform,
 		LANAddrs:  initialLAN,
 		LANCertFP: c.opts.CertFP,
 	}
@@ -332,9 +394,9 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 	// Periodic LAN IP change watcher (every 15s).
 	lanCtx, lanCancel := context.WithCancel(ctx)
 	defer lanCancel()
-	go func() {
+	lanWG.Go(func() {
 		lastAddrs := append([]string(nil), initialLAN...)
-		ticker := time.NewTicker(lanWatchInterval)
+		ticker := time.NewTicker(c.lanInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -345,7 +407,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 				if curr == nil {
 					curr = []string{}
 				}
-				if reflect.DeepEqual(curr, lastAddrs) {
+				if slices.Equal(curr, lastAddrs) {
 					continue
 				}
 				update := protocol.WSUpdateLAN{
@@ -354,13 +416,14 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 					LANCertFP: c.opts.CertFP,
 				}
 				if err := writeJSON(update); err != nil {
+					_ = conn.Close() // Unblock the reader so the session can reconnect.
 					return
 				}
 				lastAddrs = append([]string(nil), curr...)
 				c.logf("updated LAN addrs to server: %v", curr)
 			}
 		}
-	}()
+	})
 
 	connected := false
 	for {
@@ -368,7 +431,24 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		if err != nil {
 			return connected, err
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+		_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
+
+		if err := ctx.Err(); err != nil {
+			return connected, err
+		}
+		if c.controlOnly {
+			// Only decode presence. In particular, a welcome may carry pending
+			// transfers. Never dispatch any field to the data handlers below.
+			var msg struct {
+				Type    string                `json:"type"`
+				Devices []protocol.DeviceInfo `json:"devices"`
+			}
+			if json.Unmarshal(payload, &msg) == nil && (msg.Type == "welcome" || connected && msg.Type == "devices_updated") {
+				connected = true
+				c.publishDevices(cfg.DeviceID, msg.Devices)
+			}
+			continue
+		}
 
 		var msg protocol.WSServerMessage
 		if err := json.Unmarshal(payload, &msg); err != nil {
@@ -379,24 +459,14 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		switch msg.Type {
 		case "welcome":
 			connected = true
-			c.setStatus(Status{
-				Configured:  true,
-				Connected:   true,
-				OnlinePeers: countOnlinePeers(msg.Devices, cfg.DeviceID),
-				Devices:     msg.Devices,
-			})
+			c.publishDevices(cfg.DeviceID, msg.Devices)
 			if len(msg.PendingItems) > 0 {
 				items := append([]protocol.TransferMeta(nil), msg.PendingItems...)
 				go c.drainPendingItems(ctx, cfg, items)
 			}
 
 		case "devices_updated":
-			c.setStatus(Status{
-				Configured:  true,
-				Connected:   true,
-				OnlinePeers: countOnlinePeers(msg.Devices, cfg.DeviceID),
-				Devices:     msg.Devices,
-			})
+			c.publishDevices(cfg.DeviceID, msg.Devices)
 
 		case "incoming_transfer":
 			if msg.Transfer != nil {
@@ -465,6 +535,15 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			}
 		}
 	}
+}
+
+func (c *Client) publishDevices(selfID string, devices []protocol.DeviceInfo) {
+	c.setStatus(Status{
+		Configured:  true,
+		Connected:   true,
+		OnlinePeers: countOnlinePeers(devices, selfID),
+		Devices:     devices,
+	})
 }
 
 func countOnlinePeers(devices []protocol.DeviceInfo, selfID string) int {

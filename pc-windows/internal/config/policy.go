@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"strings"
 	"time"
 )
@@ -83,19 +84,8 @@ func (c *Config) SetRoute(peer string, mask int, address string) {
 	c.put(peer, r)
 }
 func (s *Store) PeerPolicy(peer string) Policy {
-	c := s.Get()
-	if !validRoutePeer(c.DeviceID, peer) {
-		return Policy{}
-	}
-	if c.Routes[peer].Effective() == 0 {
-		c, _ = s.Update(func(v *Config) {
-			if r := v.Routes[peer]; r.Effective() == 0 && v.Token == c.Token && v.DeviceID == c.DeviceID {
-				r.apply(Policy{Mask: v.defaultMask(), Source: v.DeviceID})
-				v.put(peer, r)
-			}
-		})
-	}
-	return c.Routes[peer].policy(c.DeviceID, peer)
+	p, _ := s.ExchangePolicy(context.Background(), s.Get(), peer, Policy{})
+	return p
 }
 func (p Policy) dominates(q Policy) bool { return p.A >= q.A && p.B >= q.B && (p.A > q.A || p.B > q.B) }
 func merge(r Route, me, peer string, p Policy, now int64) Route {
@@ -124,19 +114,68 @@ func merge(r Route, me, peer string, p Policy, now int64) Route {
 }
 func (s *Store) MergePolicy(peer string, p Policy) error {
 	c := s.Get()
-	r := c.Routes[peer]
-	now := time.Now().UnixMilli()
-	if merge(r, c.DeviceID, peer, p, now) == r {
+	if !p.valid(c.DeviceID, peer) {
 		return nil
 	}
-	_, err := s.Update(func(v *Config) {
-		if v.DeviceID != c.DeviceID || v.Token != c.Token {
-			return
+	_, err := s.ExchangePolicy(context.Background(), c, peer, p)
+	return err
+}
+
+func (c Config) sameGroup(other Config) bool {
+	return c.DeviceID == other.DeviceID && c.Token == other.Token && c.GroupGeneration == other.GroupGeneration
+}
+
+// SameRoutePeer checks the identity used for a LAN exchange. Concurrent edits
+// to the policy itself are merged using the two counters.
+func (c Config) SameRoutePeer(other Config, peer string) bool {
+	a, b := c.Routes[peer], other.Routes[peer]
+	return c.sameGroup(other) && a.Address == b.Address && a.Fingerprint == b.Fingerprint && c.Hidden(peer) == other.Hidden(peer)
+}
+
+// ExchangePolicy merges and returns a policy under the original authentication
+// snapshot. An empty policy requests the local default (including Android's
+// first exchange). Never re-read a new group's policy to build the response.
+func (s *Store) ExchangePolicy(ctx context.Context, auth Config, peer string, p Policy) (Policy, error) {
+	if !validRoutePeer(auth.DeviceID, peer) || p != (Policy{}) && !p.valid(auth.DeviceID, peer) {
+		return Policy{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Policy{}, err
+	}
+	// Most polls return an unchanged policy. Keep this path read-only, even
+	// while an admitted delivery holds GroupLock for publication.
+	current := s.Get()
+	if !current.SameRoutePeer(auth, peer) {
+		return Policy{}, context.Canceled
+	}
+	now := time.Now().UnixMilli()
+	if r := current.Routes[peer]; r.Effective() != 0 && merge(r, current.DeviceID, peer, p, now) == r {
+		return r.policy(current.DeviceID, peer), ctx.Err()
+	}
+	c, err := s.updateIf(func(v *Config) bool {
+		if ctx.Err() != nil || !v.SameRoutePeer(auth, peer) {
+			return false
 		}
 		old := v.Routes[peer]
-		if next := merge(old, v.DeviceID, peer, p, now); next != old {
-			v.put(peer, next)
+		next := merge(old, v.DeviceID, peer, p, now)
+		if next.Effective() == 0 {
+			next.apply(Policy{Mask: v.defaultMask(), Source: v.DeviceID})
 		}
+		if next == old {
+			return false
+		}
+		v.put(peer, next)
+		return true
 	})
-	return err
+	if err != nil {
+		return Policy{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Policy{}, err
+	}
+	// A listener can change groups after updateIf releases its locks.
+	if !c.SameRoutePeer(auth, peer) || !s.Get().SameRoutePeer(auth, peer) {
+		return Policy{}, context.Canceled
+	}
+	return c.Routes[peer].policy(c.DeviceID, peer), nil
 }

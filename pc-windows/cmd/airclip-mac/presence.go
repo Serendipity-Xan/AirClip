@@ -1,0 +1,211 @@
+package main
+
+import (
+	"context"
+	"maps"
+	"slices"
+	"time"
+
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
+	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/relay"
+	"airclip/pc-windows/internal/sender"
+)
+
+func (a *engine) startNetwork() {
+	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	a.restartNetworkLocked(command{})
+}
+
+// Each registration owns its immutable credentials, callbacks, route worker
+// and limit requests. Closing a client can wait on a callback needing peerMu,
+// so the worker owns Close and cancellation never waits under the mutex.
+func (a *engine) restartNetworkLocked(req command) {
+	n := &a.netState
+	if n.cancel != nil {
+		n.cancel()
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	wake := make(chan struct{}, 1)
+	*n = networkState{ctx: ctx, cancel: cancel, session: n.session + 1, sync: wake, closed: n.closed}
+	c := a.store.Network()
+	a.emitNetworkLocked(req)
+	if c.ServerURL != "" {
+		port := a.server.Port()
+		client := relay.NewControlClient(relay.Options{
+			Platform: protocol.PlatformMacOS, CertFP: a.server.CertFingerprint(),
+			GetConfig:      func() config.Config { return c },
+			GetLANAddrs:    func() []string { return lan.LocalLANAddrs(port) },
+			OnStatusChange: func(st relay.Status) { a.acceptStatus(ctx, st) },
+		})
+		previous, closed := n.closed, make(chan struct{})
+		n.closed = closed
+		a.workers.Go(func() {
+			defer close(closed)
+			if previous != nil {
+				<-previous
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			client.Start(ctx)
+			<-ctx.Done()
+			client.Close()
+		})
+	}
+	a.workers.Add(1)
+	go a.syncLoop(ctx, wake)
+	a.requestSyncLocked()
+}
+
+func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
+	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	n := &a.netState
+	if ctx.Err() != nil || ctx != n.ctx {
+		return
+	}
+	c := a.store.Network()
+	if c.ServerURL == "" {
+		return
+	}
+	wasConnected := n.connected
+	n.connected, n.failed = st.Connected, st.LastError != ""
+	n.devices = make(map[string]protocol.DeviceInfo)
+	if st.Connected {
+		for _, p := range st.Devices {
+			if !otherDevice(&c, p.DeviceID) || containsPairLink(p.Name) {
+				continue
+			}
+			n.devices[p.DeviceID] = p
+		}
+		// Persist names only. A server registration never becomes a live LAN target.
+		for id, p := range n.devices {
+			if _, local := a.discovered[id]; local || c.Routes[id].Name == p.DisplayName() {
+				continue
+			}
+			var err error
+			c, err = a.store.Update(func(next *config.Config) {
+				for key, d := range n.devices {
+					if _, local := a.discovered[key]; !local {
+						rememberDevice(next, d)
+					}
+				}
+			})
+			if err != nil {
+				a.notice("error", "无法保存服务器设备列表")
+			}
+			break
+		}
+		if !wasConnected {
+			a.requestSyncLocked()
+			a.wake()
+		}
+	}
+	a.emitNetworkLocked(command{})
+	a.publishDevices(c)
+}
+
+func (a *engine) extraHintsLocked(c config.Config) []protocol.DeviceInfo {
+	hints := make([]protocol.DeviceInfo, 0)
+	for id, p := range a.netState.devices {
+		if p.Online && !c.Hidden(id) {
+			hints = append(hints, p)
+		}
+	}
+	for id, r := range c.Routes {
+		if r.Address != "" && r.Fingerprint != "" && !c.Hidden(id) && otherDevice(&c, id) {
+			hints = append(hints, manualPeer(id, r))
+		}
+	}
+	return hints
+}
+
+func manualPeer(id string, r config.Route) protocol.DeviceInfo {
+	return protocol.DeviceInfo{DeviceID: id, Name: r.Name, LANOnly: true, LANAddrs: []string{r.Address}, LANCertFP: r.Fingerprint}
+}
+
+func (a *engine) requestSyncLocked() {
+	select {
+	case a.netState.sync <- struct{}{}:
+	default:
+	}
+}
+
+func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
+	defer a.workers.Done()
+	ticker := time.NewTicker(6 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-wake:
+		}
+		a.peerMu.Lock()
+		if ctx.Err() != nil {
+			a.peerMu.Unlock()
+			return
+		}
+		c := a.store.Network()
+		peers := slices.Collect(maps.Values(a.peers))
+		epoch := a.discoveryEpoch
+		a.peerMu.Unlock()
+
+		// A virtual LAN may not support broadcast. Only promote a manual endpoint
+		// after HTTPS ping checks the saved certificate and any reported peer ID.
+		s := sender.New(func() config.Config { return c }, a.store)
+		local, stop := context.WithTimeout(ctx, 2*time.Second)
+		var found []protocol.DeviceInfo
+		results := make(chan protocol.DeviceInfo, len(c.Routes))
+		pending := 0
+		for id, r := range c.Routes {
+			if r.Address == "" || r.Fingerprint == "" || c.Hidden(id) || !otherDevice(&c, id) {
+				continue
+			}
+			pending++
+			go func() {
+				p := manualPeer(id, r)
+				if !s.LANReachable(local, p) {
+					p = protocol.DeviceInfo{}
+				}
+				results <- p
+			}()
+		}
+		for range pending {
+			if p := <-results; p.DeviceID != "" {
+				found = append(found, p)
+				if !slices.ContainsFunc(peers, func(d protocol.DeviceInfo) bool { return d.DeviceID == p.DeviceID }) {
+					peers = append(peers, p)
+				}
+			}
+		}
+		if len(found) > 0 {
+			a.peerMu.Lock()
+			if ctx.Err() == nil && epoch == a.discoveryEpoch {
+				a.acceptDiscoveryLocked(epoch, c.Token, found)
+			}
+			a.peerMu.Unlock()
+		}
+		s.SyncLANRoutes(local, peers)
+		stop()
+		if ctx.Err() != nil {
+			return
+		}
+		err := a.store.SyncRoutesFor(ctx, c)
+		a.peerMu.Lock()
+		if ctx.Err() == nil {
+			if a.netState.syncFailed != (err != nil) {
+				a.netState.syncFailed = err != nil
+				a.emitNetworkLocked(command{})
+			}
+			if next := a.store.Get(); !maps.Equal(c.Routes, next.Routes) {
+				a.publishDevices(next)
+			}
+		}
+		a.peerMu.Unlock()
+	}
+}

@@ -287,8 +287,9 @@ struct Devices {
 
     private func display(_ device: Device) -> Device {
         guard let alias = device.alias, !alias.isEmpty else { return device }
-        return Device(id: device.id, name: alias, platform: device.platform, online: device.online,
-                      mask: device.mask, blockedReason: device.blockedReason)
+        var row = device
+        row.name = alias
+        return row
     }
 
     var online: [Device] { known.filter { $0.hidden != true && $0.online == true }.map(display) }
@@ -341,10 +342,14 @@ struct Devices {
     var rows: [Command] {
         known.map { device in
             let live = device.online == true
-            return ["id": device.id, "name": device.name, "platform": device.platform, "lan": live,
+            let lan = device.lan
+            let server = device.serverOnline == true
+            return ["id": device.id, "name": device.name, "platform": device.platform, "lan": lan,
+                    "lanOnline": lan, "serverOnline": server, "address": device.address ?? "",
+                    "pending": device.pending == true, "policyMask": device.policyMask ?? 0, "conflict": device.conflict ?? 0,
                     "alias": device.alias ?? "", "keep": device.keep == true, "hidden": device.hidden == true,
                     "mask": device.mask ?? 1, "blockedReason": device.blockedReason ?? "",
-                    "online": live, "available": live, "presence": live ? "局域网在线" : "离线"]
+                    "online": live, "available": device.available, "presence": device.presence]
         }
     }
 }

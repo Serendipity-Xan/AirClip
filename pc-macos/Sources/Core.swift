@@ -2,13 +2,26 @@ import Foundation
 import Darwin
 
 struct Device: Codable, Equatable {
-    let id, name, platform: String
+    let id: String
+    var name: String
+    let platform: String
     var alias: String? = nil
     var online: Bool? = nil
     var hidden: Bool? = nil
     var keep: Bool? = nil
     var mask: Int? = nil
     var blockedReason: String? = nil
+    var lanOnline, serverOnline, pending: Bool?
+    var policyMask, conflict: Int?
+    var address: String?
+
+    // This release only transfers over LAN. Server presence is independent.
+    var lan: Bool { lanOnline ?? (online == true && serverOnline != true) }
+    var available: Bool { lan && ((mask ?? 1) & 1) != 0 }
+    var presence: String {
+        if lan { return serverOnline == true ? "局域网与服务器在线" : "局域网在线" }
+        return serverOnline == true ? "仅服务器在线" : "离线"
+    }
 }
 
 struct CoreEvent: Decodable {
@@ -22,7 +35,12 @@ struct CoreEvent: Decodable {
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
     let allowFiles, groupChanged, localPaused, wholePaused, awaitDelivery: Bool?
-    let groupEpoch: UInt64?
+    let groupEpoch, session: UInt64?
+    let op, deviceID, serverURL, status, token: String?
+    let totalBytes: Int64?
+    let hasToken, sendLANOnly, disconnected, connected, generated: Bool?
+    let relayMaxThreads, mb: Int?
+    let hours: Double?
 }
 
 typealias Command = [String: Any]
@@ -36,7 +54,7 @@ final class Core {
     private let writer = DispatchQueue(label: "AirClip.commands")
     private let reader = DispatchQueue(label: "AirClip.events")
     private var stopped = false // main queue only
-    private var groupEpoch: UInt64 = 0 // captured when enqueuing, before asynchronous payload preparation
+    private(set) var groupEpoch: UInt64 = 0 // captured when enqueuing, before asynchronous payload preparation
     private var afterExit: [() -> Void] = []
     var running: Bool { helper.isRunning }
 

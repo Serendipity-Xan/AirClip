@@ -6,9 +6,8 @@ import (
 	"slices"
 	"time"
 
-	"airclip/pc-windows/internal/sender"
-
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/sender"
 )
 
 const presenceTTL = 15 * time.Second
@@ -19,18 +18,43 @@ type seenPeer struct {
 	seen time.Time
 }
 
+// Explicit refresh discards old presence while retaining unicast hints for
+// one signed discovery round. Background scans still tolerate short misses.
+func (a *engine) refreshDiscovery() {
+	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	a.discoveryEpoch++
+	for _, p := range a.peers {
+		a.refreshHints = append(a.refreshHints, p)
+	}
+	a.recent, a.discovered, a.peers = nil, nil, nil
+	a.emitNetworkLocked(command{})
+	a.requestSyncLocked()
+	a.wake()
+}
+
 func (a *engine) networkChanged() {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	a.discoveryEpoch++
-	a.recent = nil
+	a.recent, a.refreshHints = nil, nil
+	if a.netState.cancel != nil {
+		a.restartNetworkLocked(command{})
+	}
 	a.updatePeers(nil)
 	a.wake()
 }
 
 func (a *engine) acceptDiscoveryLocked(epoch uint64, token string, peers []protocol.DeviceInfo) {
 	if a.ctx.Err() == nil && epoch == a.discoveryEpoch && token == a.store.Get().Token {
+		previous := a.peers
 		a.updatePeers(a.recentPeers(peers))
+		for id := range a.peers {
+			if _, ok := previous[id]; !ok {
+				a.requestSyncLocked()
+				break
+			}
+		}
 	}
 }
 
@@ -230,7 +254,7 @@ func (a *engine) probeDropLocked(w *pendingSend, p protocol.DeviceInfo) {
 	go func() {
 		defer a.workers.Done()
 		defer cancel()
-		ready := sender.New(a.store.Network, a.store).LANReachable(ctx, p)
+		ready := sender.New(a.lanConfig, a.store).LANReachable(ctx, p)
 		a.peerMu.Lock()
 		defer a.peerMu.Unlock()
 		if a.waiting != w {

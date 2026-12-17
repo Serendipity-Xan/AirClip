@@ -1,5 +1,5 @@
-// The host sends display data only. File URLs, pairing data and pasteboard
-// contents stay in the native process. Actions refer to opaque host IDs.
+// File URLs, pairing links and pasteboard contents stay native. Secrets are
+// requested explicitly and live only in the open connection editor.
 const main = $('main'), section = $('section'), dialog = $('dialog');
 const tabs = ['正在传输', '已发送', '已接收'];
 const modifiers = {ctrl: 'Control', shift: 'Shift', option: 'Option', cmd: 'Command'};
@@ -8,9 +8,23 @@ Object.assign(icons, {
   copy: 'M9 9h12v12H9zM15 5V3H3v12h2', plus: 'M5 12h14M12 5v14',
 });
 $('nav').innerHTML = navigation(['首页', '传输', '设备', '设置']);
+// Manual changes last until the next breakpoint crossing or page reload.
+const narrow = matchMedia('(max-width: 720px)');
+function collapse(on) {
+  document.body.classList.toggle('compact', on);
+  const menu = $('#menu');
+  menu.title = on ? '展开侧栏' : '折叠侧栏';
+  menu.setAttribute('aria-label', menu.title);
+  menu.setAttribute('aria-expanded', !on);
+}
+narrow.onchange = () => collapse(narrow.matches);
+collapse(narrow.matches);
 let s, page = 0, tab = 0, lastNotice, toastTimer;
-function post(op, id = '', value = '') {
-  window.webkit.messageHandlers.airclip.postMessage({op, id, value: String(value)});
+function post(op, id = '', value = '', requestID) {
+  const message = {op, id, value: String(value)};
+  if (requestID) Object.assign(message, {requestID, session: s.network.session});
+  if (s?.network?.groupEpoch) message.groupEpoch = s.network.groupEpoch;
+  window.webkit.messageHandlers.airclip.postMessage(message);
 }
 function toast(text, error) {
   const node = $('#toast');
@@ -100,30 +114,40 @@ function liveTasks() {
 }
 // Only explicitly pinned offline peers belong in quick lists. The current
 // destination is resolved separately so an offline send never falls back.
-const candidate = d => !d.hidden && (d.available || d.keep);
+const onLAN = d => d?.lanOnline ?? d?.available;
+const onlinePeer = d => onLAN(d) || d.serverOnline;
+const candidate = d => !d.hidden && (onlinePeer(d) || d.keep);
+function peerStatus(d) {
+  if (d.hidden) return '已隐藏';
+  const status = onLAN(d) ? (d.serverOnline ? '局域网与服务器在线' : '局域网在线') : d.serverOnline ? '仅服务器在线' : d.keep ? '离线 · 已保留' : '离线';
+  return [status, d.mask === 0 && '无可用通道', d.conflict ? '通道冲突' : d.pending && '待同步'].filter(Boolean).join(' · ');
+}
 const currentDevice = () => s.devices.find(d => !d.hidden && d.id === s.target);
 function connection(device) {
-  const online = device?.available && s.lanReady && s.ready;
+  // A manually configured peer can be reachable even if no local interface
+  // is eligible for automatic LAN discovery.
+  const online = onLAN(device) && s.ready;
   const name = device ? nameOf(device) : s.devices.length ? '选择目标设备' : '尚未配对设备';
-  const presence = !s.ready ? (s.error ? '服务已停止' : '正在启动') : !s.lanReady ? '局域网不可用' :
-    online ? '局域网在线' : device ? '设备离线' : s.devices.length ? '待选择' : '待配对';
-  const blocked = device?.mask === 0 && s.ready && s.lanReady;
+  const presence = !s.ready ? (s.error ? '服务已停止' : '正在启动') :
+    online ? '局域网在线' : device?.serverOnline ? '仅服务器在线' : !s.lanReady ? '局域网不可用' :
+    device ? '设备离线' : s.devices.length ? '待选择' : '待配对';
+  const blocked = device?.mask === 0 && s.ready;
   const hint = blocked ? `${esc(device.blockedReason)} · ${esc(device.id.slice(-6))}` : !device ? (s.devices.length ? '点击选择接收设备' : '首次使用可扫码配对，已有设备组请导入') :
     (online ? `${s.defaultTarget === device.id ? '默认发送目标' : '本次发送目标'} · ${esc(device.id.slice(-6))}` :
-      s.lanReady && s.ready ? `仅等待此设备上线 · 最多 15 秒 · ${esc(device.id.slice(-6))}` : '请检查局域网连接');
+      s.lanReady && s.ready ? `仅等待此设备局域网上线 · 最多 15 秒 · ${esc(device.id.slice(-6))}` : '请检查局域网连接');
   return `<div class="connection">
     <div class="bar"><span class="presence ${blocked ? 'warn' : online ? 'good' : 'sub'}"><i class="dot"></i>${presence}</span>${btn('refresh', '探测', 'radar')}</div>
     <button class="target" data-action="target"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
     <p>${hint}</p>
-    <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${blocked ? '无可用通道' : '局域网直连'}</small></div>
+    <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${blocked || (!online && !s.lanReady) ? '无可用通道' : '局域网直连'}</small></div>
   </div>`;
 }
 function home() {
   const liveCount = s.tasks.filter(isLive).length;
   const device = currentDevice();
-  const ready = s.ready && s.lanReady && !!device;
+  const ready = s.ready && !!device && (s.lanReady || onLAN(device)) && device.mask !== 0;
   const recent = s.records.filter(r => !r.Sending && r.State === 'success').slice(0, 3);
-  const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '局域网不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
+  const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '自动发现不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
   const card = (action, icon, tone, title, hint) => {
     const transfer = action === 'picker' || action === 'push';
     const attrs = action === 'dropzone' ? 'id="drop" title="从 Finder 拖入，或点击打开投递浮窗"' : '';
@@ -193,9 +217,9 @@ function deviceList(manage = false) {
     const actions = d.hidden ? command('restore', d.id, '恢复显示') : select +
       command('default', preferred ? '' : d.id, preferred ? '取消默认' : '设为默认') +
       (manage ? command('manageDevice', d.id, '管理', 'settings') : '');
-    return `<div class="row peer">${tile(deviceIcon(d), d.available ? 'good' : 'sub')}
+    return `<div class="row peer">${tile(deviceIcon(d), onLAN(d) ? 'good' : d.serverOnline ? 'blue' : 'sub')}
       <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3>
-      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${d.hidden ? '已隐藏' : d.available ? (d.mask === 0 ? '在线 · 无可用通道' : '局域网在线') : d.keep ? '离线 · 已保留' : '离线'}</p></div>
+      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${peerStatus(d)}</p></div>
       <div class="actions">${actions}</div></div>`;
   };
   const entries = s.devices.filter(candidate), archived = s.devices.filter(d => !candidate(d));
@@ -211,7 +235,7 @@ function devices() {
     settingItem('pairURI', 'copy', 'purple', '复制本机配对链接', '链接包含设备组密钥，仅分享给自己的设备') : '';
   return `<header><h1>设备管理</h1></header>` + heading('本机') +
     list(`<div class="row">${tile('computer')}<div class="grow"><h3 class="cut">${esc(s.name)}</h3>
-      <p>${s.joined ? '已加入设备组' : '本机设备组'} · ${s.lanReady ? '局域网直连' : '局域网不可用'}</p></div>${btn('rename', '改名')}</div>`) +
+      <p>${s.joined ? '已加入设备组' : '本机设备组'} · ${s.lanReady ? '局域网直连' : '自动发现不可用'}</p></div>${btn('rename', '改名')}</div>` + identity(s.network?.deviceID)) +
     deviceList(true) + heading('添加设备') + list(
       settingItem('import', 'download', 'good', '导入已有设备组', '已在 Windows 配对？请导入原设备组，避免覆盖手机配对') + pair);
 }
@@ -219,15 +243,17 @@ function editDevice(id = '') {
   const d = s.devices.find(d => d.id === id);
   if (id && (!d || d.hidden)) return;
   const options = !d ? '' : `<div class="actions device-options">
+    ${networkReady() ? command('policy', id, d.conflict ? '裁决通道冲突' : '传输通道') + command('manual', id, '手动地址') : ''}
     ${command(d.keep ? 'unpin' : 'pin', id, d.keep ? '取消离线保留' : '离线时保留')}
     ${command('hide', id, '隐藏设备', '', 'danger')}
-    ${d.available ? '' : command('remove', id, '移除离线记录', '', 'danger')}</div>`;
-  const info = d ? `<p>${esc(d.name)} · ${esc(id.slice(-6))}</p>` : '';
+    ${onlinePeer(d) ? '' : command('remove', id, '移除离线记录', '', 'danger')}</div>`;
+  const info = d ? `<p>${esc(d.name)}</p>${identity(id, true)}` : '';
   modal(d ? '管理设备' : '本机改名', info +
     field('deviceName', d ? '本机备注' : '设备名称', d ? d.alias || '' : s.name,
       d ? 'placeholder="留空跟随设备名称"' : '') +
     `<p>${d ? '备注仅在此 Mac 上显示' : '更改后，同组设备会看到新名称'}，最多 48 个字符。</p><p id="hint" role="alert"></p>`,
     'device', `<div class="actions">${command('saveName', id, d ? '保存备注' : '保存名称', '', 'primary')}</div>` + options);
+  editor = {mode:'device', peer:d};
   $('#deviceName').select();
 }
 function confirmDevice(op, id) {
@@ -252,9 +278,37 @@ const limits = [['lanPort', '局域网端口', 1, 65535], ['cacheDays', '保留�
 function editLimits() {
   const fields = limits.map(([key, title, min, max]) => `<label class="limit">${title} · ${min}–${max}
     <input id="${key}" type="number" min="${min}" max="${max}" value="${Number(s[key])}" required></label>`).join('');
-  modal('端口与缓存', fields + `<p>当前监听端口 ${Number(s.activePort)}。修改端口后请重启 AirClip。</p>`, 'limits',
-    `<p id="hint" role="alert"></p>${btn('saveLimits', '保存', '', 'primary')}`);
+  openEditor('端口与缓存', 'limits', fields + `<p>当前监听端口 ${Number(s.activePort)}。修改端口后请重启 AirClip。</p>`, 'saveLimits','保存');
 }
+function identity(id, peer = false) {
+  return id ? `<div class="row identity"><div class="grow"><small>${peer ? '设备' : '本机'} ID</small><p>${esc(id)}</p></div>${command('copyID', id, '复制 ID')}</div>` : '';
+}
+const groups = ['连接与配对','传输通道与性能','剪贴板与快捷方式','通用与权限','外观与主题','关于 AirClip'];
+const channels = ['局域网直连', 'P2P 直连', '公网中转'];
+const maskName = mask => channels.filter((_, i) => mask & (1 << i)).join('、') || '跟随默认设置';
+const networkReady = () => s.ready && s.network?.session && s.network.groupEpoch;
+function networkSettings() {
+  if (!networkReady()) return '';
+  const n = s.network;
+  const status = !n.serverURL ? '仅局域网' : n.disconnected ? '已完全断开' : n.status || (n.connected ? '已连接' : '未连接');
+  return settingItem('editServer','server',n.connected ? 'good' : 'blue','服务器与共享密钥',
+    [status, n.serverURL, n.hasToken ? '已设置密钥' : '未设置密钥'].filter(Boolean).join(' · ')) +
+    (!n.serverURL ? '' : n.disconnected ? settingItem('reconnect','cloud','blue','恢复服务器连接','使用已保存的地址和密钥') :
+      settingItem('disconnect','cloud','warn','完全断开服务器','保留配置，停止服务器同步和重连，局域网仍可使用'));
+}
+function performanceSettings() {
+  if (!networkReady()) return '<p class="note">本机服务就绪后可编辑通道与限额。</p>';
+  const n = s.network;
+  const peers = s.devices.filter(d => !d.hidden).map(d =>
+    `<button class="row" data-action="policy" data-id="${esc(d.id)}">${tile(deviceIcon(d),d.conflict ? 'warn' : 'good')}
+     <span class="grow"><span class="cut">${esc(nameOf(d))} · ${esc(d.id.slice(-6))}</span>
+     <small class="${d.conflict ? 'warn' : ''}">${maskName(d.policyMask)} · ${peerStatus(d)}</small></span>${svg('right')}</button>`).join('');
+  return list(toggleItem('lanOnly','wifi','good','默认仅通过局域网发送',n.sendLANOnly,'仅适用于未单独设置通道的设备') + peers) +
+    '<p class="note">通道设置双向同步。此版 Mac 仅支持局域网传输，服务器用于设备发现和设置同步。</p>' +
+    list(settingItem('editVps','inbox','blue','服务器暂存限额', n.serverURL && !n.disconnected ? '读取或修改单文件上限与保留时间' : '请先配置并恢复服务器连接') +
+      settingItem('threads','layers','purple','公网大文件并发上限', `${n.relayMaxThreads || 6} 个线程 · 仅保存在本机`));
+}
+const group = index => `<h2 tabindex="-1" id="group${index}" class="group-title">${groups[index]}</h2>`;
 function settings() {
   const keyed = (s.dragKey || 'ctrl+shift').split('+').map(k => modifiers[k]).join(' + ');
   const access = s.permission ? `<div class="row">${tile('check', 'good')}输入监控已授权</div>` :
@@ -262,42 +316,51 @@ function settings() {
   const appearance = Object.entries(themes).map(([id, label]) =>
     `<button data-action="theme" data-value="${id}" aria-pressed="${id === s.theme}">${label}</button>`).join('');
   return `<header><h1>设置</h1><small>AirClip ${esc(s.version)}</small></header>` +
-    heading('通用') + list(
-      toggleItem('autostart', 'startup', 'blue', '登录时启动', s.autostart, '登录 Mac 后自动运行 AirClip') +
-      (s.approval ? settingItem('loginSettings', 'settings', 'warn', '批准登录项', '前往系统设置允许 AirClip 登录时启动') : '') +
+    `<div class="group-links">${groups.map((name,i) => command('jump', String(i), name)).join('')}</div>` +
+    group(0) + list(identity(s.network?.deviceID) + settingItem('nav2','devices','accent','设备管理与配对',s.name) + networkSettings()) +
+    group(1) + performanceSettings() + group(2) + list(
       toggleItem('auto', 'clip', 'purple', '自动写入剪贴板', s.auto, '仅控制本机收件。同组设备可按通道策略拉取文本、截图和已复制的普通文件（含多选）。')) +
     heading('单张图片写入方式') + modeButtons('singleImageMode', s.singleImageMode || 'bitmap', [['bitmap','图片'],['file','文件引用']]) +
     heading('批量接收写入方式') + modeButtons('batchMode', s.batchMode || 'atomic', [['atomic','整批写入'],['immediate','逐项写入']]) +
+    heading('快捷发送') + list(settingItem('editSendKeys','key','accent','全局快捷键', s.keysError || `访达选中项 ${s.filesKey || '未设置'} · 剪贴板 ${s.clipboardKey || '未设置'}`)) +
+    group(3) + list(toggleItem('autostart', 'startup', 'blue', '登录时启动', s.autostart, '登录 Mac 后仅驻留菜单栏') +
+      (s.approval ? settingItem('loginSettings', 'settings', 'warn', '批准登录项', '前往系统设置允许 AirClip 登录时启动') : '')) +
     heading('接收与存储') + list(`<div class="row reception">${tile('folder','accent')}<div class="grow"><h3>接收位置</h3><p class="cut">${esc(s.dir)}</p></div>
       <div class="actions">${btn('open', '打开')}${btn('directory', '修改')}</div></div>` +
       settingItem('limits','settings','blue','端口与缓存', `监听 ${s.activePort || '—'}${s.lanPort && s.lanPort !== s.activePort ? ` · 设置 ${s.lanPort}` : ''} · ${s.cacheDays || 7} 天 · ${s.cacheMB || 2048} MiB`) +
-      settingItem('clean','trash','warn','清理临时缓存','仅清理一小时前的旧会话，保留已接收文件') +
-      settingItem('configuration','folder','sub','打开配置目录', `AirClip ${s.version || ''}`)) +
-    heading('快捷发送') + list(settingItem('editSendKeys','key','accent','全局快捷键', s.keysError || `访达选中项 ${s.filesKey || '未设置'} · 剪贴板 ${s.clipboardKey || '未设置'}`)) +
+      settingItem('clean','trash','warn','清理临时缓存','仅清理一小时前的旧会话，保留已接收文件')) +
     heading('悬浮投递', btn('dropzone', '打开投递浮窗', 'window')) + list(
       toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '拖动时按下组合键，浮窗出现后松开按键。若先按 Control 弹出右键菜单，请先拖动。') +
       settingItem('keys', 'key', 'accent', '触发组合键', keyed) + access) +
     '<p class="note">输入监控用于在拖动期间检测组合键。无需此权限也能手动打开投递浮窗，或直接拖到主窗口、菜单栏图标。</p>' +
-    heading('外观') + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>` +
+    group(4) + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>` +
     heading('强调色') + `<div class="tabs options swatches" role="group" aria-label="强调色">${Object.entries(macAccents).map(([key, [name, dark, light]]) =>
-      `<button data-action="accent" data-value="${key}" aria-pressed="${key === s.accent}" style="--light:${light};--dark:${dark}"><i aria-hidden="true">${svg('check')}</i>${name}</button>`).join('')}</div>`;
+      `<button data-action="accent" data-value="${key}" aria-pressed="${key === s.accent}" style="--light:${light};--dark:${dark}"><i aria-hidden="true">${svg('check')}</i>${name}</button>`).join('')}</div>` +
+    group(5) + list(settingItem('about','bolt','accent','关于 AirClip', `macOS · ${s.version || ''}`) +
+      settingItem('configuration','folder','sub','打开配置目录','查看本机配置') +
+      settingItem('quit','startup','danger','退出 AirClip','停止后台收发和快捷键服务'));
 }
 // A host update can replace the settings section, including the element
 // that showModal() would normally return focus to on close.
 function rememberSetting() {
   if (page !== 3 || !section.contains(document.activeElement)) return;
   const {action, toggle, value, id} = document.activeElement.dataset;
+  const anchor = document.activeElement.id;
   return () => {
     if (page !== 3 || (document.activeElement !== document.body && !dialog.contains(document.activeElement))) return;
-    const control = [...section.querySelectorAll('[data-action],[data-toggle]')].find(({dataset: d}) =>
+    const control = anchor ? document.getElementById(anchor) : [...section.querySelectorAll('[data-action],[data-toggle]')].find(({dataset: d}) =>
       d.action === action && d.toggle === toggle && d.value === value && d.id === id);
-    control?.focus({preventScroll: true});
+    (control || (action === 'disconnect' && $('[data-action=reconnect]')) ||
+      (action === 'reconnect' && $('[data-action=disconnect]')) || null)?.focus({preventScroll: true});
   };
 }
 function modal(title, content, action, extra = '') {
   const restore = rememberSetting();
+  editor = null;
   dialog.onclose = () => {
     if (dialog.open) return;
+    if (editor?.mode === 'server') window.airclipClearSecrets();
+    editor = null;
     restore?.();
     post('modal', '', false);
   };
@@ -307,6 +370,205 @@ function modal(title, content, action, extra = '') {
   dialog.showModal();
   post('modal', '', true);
 }
+// Editors live outside the refreshed section. Match replies to both the
+// request and the original session, even if a server URL is reused.
+let editor, requestSerial = 0, sessionSave;
+const changes = new Map();
+function openEditor(title, mode, content, save, label, peer) {
+  modal(title, content, mode, `<p id="hint" role="alert"></p>${btn(save, label, '', 'primary')}`);
+  editor = {mode, peer};
+}
+function clearFieldError() {
+  for (const input of all('dialog input[aria-invalid]')) {
+    input.removeAttribute('aria-invalid');
+    input.removeAttribute('aria-describedby');
+  }
+  $('#hint').textContent = '';
+}
+function fieldError(text, field) {
+  clearFieldError();
+  const hint = $('#hint');
+  hint.textContent = text;
+  hint.tabIndex = -1;
+  const input = all('dialog input').find(el => el.id === field && !el.disabled);
+  if (input) {
+    input.setAttribute('aria-invalid','true');
+    input.setAttribute('aria-describedby','hint');
+  }
+  (input || hint).focus();
+}
+function requestNetwork(op, id = '', value = '', inline = false) {
+  if (!networkReady()) {
+    if (!inline && dialog.open) fieldError('本机服务尚未就绪，请稍后重试。');
+    return;
+  }
+  const requestID = `${Date.now()}-${++requestSerial}`;
+  if (inline) changes.set(requestID, op);
+  else {
+    if (!editor || !dialog.open || editor.pending) return;
+    editor.pending = {requestID, op};
+    clearFieldError();
+    if (op === 'vpsGet') $('#vpsInfo').textContent = '正在读取…';
+    else if (op !== 'showToken' && op !== 'generateToken') {
+      all('dialog input,dialog button:not([data-action=close])').forEach(el => el.disabled = true);
+    }
+  }
+  post(op, id, typeof value === 'object' ? JSON.stringify(value) : value, requestID);
+}
+function setTokenVisible(visible) {
+  $('#secret').type = visible ? 'text' : 'password';
+  $('[data-action=showToken]').textContent = visible ? '隐藏密钥' : '显示密钥';
+}
+window.airclipClearSecrets = () => {
+  if (!$('#secret')) return;
+  $('#secret').value = '';
+  delete $('#secret').dataset.edited;
+  setTokenVisible(false);
+  if (editor?.mode === 'server' && editor.pending?.op !== 'server') editor.pending = null;
+};
+function editServer() {
+  sessionSave = null;
+  openEditor('服务器与共享密钥', 'server',
+    field('serverURL','服务器地址',s.network.serverURL,'placeholder="留空时仅使用局域网" spellcheck="false"') +
+    field('secret','共享密钥','','type="password" placeholder="留空保持原值" spellcheck="false"') +
+    `<div class="actions inline">${btn('showToken','显示密钥')}${btn('generateToken','随机生成')}</div>
+     <p>新密钥保存后才会生效。更换密钥将切换设备组，其他设备也需更新。</p>` +
+    check('disconnected','完全断开服务器',s.network.disconnected,'保留配置，局域网仍可使用。'), 'saveServer','保存连接设置');
+  $('#secret').oninput = e => {
+    e.target.dataset.edited = '1';
+    editor.pending = null;
+  };
+}
+function validServer(url) {
+  if (!url) return true;
+  const host = /^https?:\/\/([^/]+)/i.exec(url)?.[1];
+  if (!host || host.includes('@') || host.endsWith(':') || /[?#\\\s]/.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return !!parsed.hostname && parsed.port !== '0';
+  } catch { return false; }
+}
+function saveServer() {
+  const serverURL = $('#serverURL').value.trim(), secret = $('#secret');
+  if (!validServer(serverURL)) return $('#hint').textContent = '请输入 HTTP 或 HTTPS 服务器地址，可含子路径，不含账号、查询或片段。';
+  const token = secret.dataset.edited ? secret.value.trim() : '';
+  requestNetwork('server', '', {serverURL, token, disconnected:$('#disconnected').checked});
+}
+function editVps() {
+  if (!s.network.serverURL || s.network.disconnected) return toast('请先配置并恢复服务器连接。', true);
+  openEditor('服务器暂存限额', 'vps', `<p>${esc(s.network.serverURL)}</p>
+    <div class="actions inline">${btn('vpsGet','读取设置','refresh')}</div><p id="vpsInfo" role="status">读取服务器设置后可修改。</p>` +
+    field('mb','单文件上限（MB）','','type="number" min="50" step="1" disabled') +
+    field('hours','保留时间（小时）','','type="number" min="1" step="1" disabled') +
+    '<p>缩短保留时间可能清理已过期的文件。</p>', 'vpsSet','应用到服务器');
+  $('[data-action=vpsSet]').disabled = true;
+}
+function saveVps() {
+  if (!editor?.read || !s.network.serverURL || s.network.disconnected) return;
+  const mb = $('#mb').valueAsNumber, hours = $('#hours').valueAsNumber;
+  // Go stores the limit in bytes and the retention as a time.Duration (ns).
+  if (!Number.isSafeInteger(mb) || mb < 50 || mb > 8796093022207) return $('#hint').textContent = '单文件上限须为至少 50 MB 的有效整数。';
+  if (!Number.isSafeInteger(hours) || hours < 1 || hours > 2562047) return $('#hint').textContent = '保留时间须为至少 1 小时的有效整数。';
+  editor.expected = {mb, hours};
+  requestNetwork('vpsSet','',editor.expected);
+}
+function editThreads() {
+  openEditor('公网大文件并发上限','threads', field('threads','并发线程数',s.network.relayMaxThreads || 6,
+    'type="range" min="1" max="12" step="1"') + '<output for="threads" id="threadValue"></output><p>建议上限为 6 个线程。当前 Mac 仅保存设置。</p>', 'saveThreads','保存到本机');
+  const slider = $('#threads');
+  slider.oninput = () => $('#threadValue').textContent = slider.value + ' 个线程';
+  slider.oninput();
+}
+function editPeer(mode, id) {
+  const d = s.devices.find(d => d.id === id && !d.hidden);
+  if (!d || !networkReady()) return;
+  const info = `<p>${esc(nameOf(d))} · ${esc(id)}</p>`;
+  if (mode === 'manual') return openEditor('手动地址',mode,info +
+    field('address','对方的局域网 IP 和端口',d.address,'placeholder="10.0.0.2:18443" spellcheck="false"') +
+    '<p>仅保存在本机，留空清除。连接时仍会核对设备指纹。</p>', 'saveAddress','保存地址',d);
+  const mask = d.policyMask || (s.network.sendLANOnly ? 1 : 7);
+  const summary = d.conflict ? `<p class="warn policy-summary">本机使用${maskName(mask)}，对方使用${maskName(d.conflict)}。</p>
+    <div class="actions inline">${btn('useLocal','采用本机设置')}${btn('useRemote','采用对方设置')}</div>` :
+    `<p class="policy-summary">${d.policyMask ? d.pending ? '本机已生效 · 待同步' : '已单独设置' : '当前跟随默认设置'}</p>`;
+  openEditor(d.conflict ? '裁决通道冲突' : '双向传输通道',mode,info + summary +
+    channels.map((name,i) => check('channel' + i,name,mask & (1 << i))).join('') +
+    '<p>保存后按所选通道双向同步，已有批次沿用原通道。此版 Mac 仅支持局域网传输。</p>',
+    'savePolicy', d.conflict ? '确认并同步' : '保存通道',d);
+}
+function validAddress(address) {
+  if (!address) return true;
+  const pair = /^(\[[^\]]+\]|(?:\d{1,3}\.){3}\d{1,3}):(\d+)$/.exec(address);
+  if (!pair || +pair[2] < 1 || +pair[2] > 65535) return false;
+  const host = pair[1];
+  if (!host.startsWith('[')) return host.split('.').every(n => String(+n) === n && +n <= 255);
+  try { return new URL(`http://${host.replace(/%[^\]]+\]/,']')}`).hostname.startsWith('['); } catch { return false; }
+}
+function savePeer() {
+  const d = editor.peer, current = s.devices.find(peer => peer.id === d.id && !peer.hidden);
+  const manual = editor.mode === 'manual';
+  const fields = manual ? ['address'] : ['policyMask','conflict'];
+  if (!current || fields.some(k => current[k] !== d[k])) return $('#hint').textContent = '设备设置已变化，请重新打开。';
+  if (manual) {
+    const address = $('#address').value.trim();
+    if (!validAddress(address)) return $('#hint').textContent = '请输入有效 IP 和端口，例如 10.0.0.2:18443 或 [::1]:18443。';
+    return requestNetwork('address',d.id,{address});
+  }
+  const mask = channels.reduce((mask,_,i) => mask | (+$('#channel' + i).checked << i),0);
+  if (!mask) return $('#hint').textContent = '请至少保留一个通道。';
+  if (!s.network.serverURL && !(mask & 1)) return $('#hint').textContent = '未配置服务器时须保留局域网直连。';
+  requestNetwork(d.conflict ? 'resolve' : 'route',d.id,{mask});
+}
+window.airclipNetworkResult = result => {
+  const {op, requestID, error, token, mb, hours} = result;
+  // Swift publishes a changed connection before acknowledging the save.
+  // Its editor is already closed, but the matching success still matters.
+  if (requestID && sessionSave?.requestID === requestID && sessionSave.op === op) {
+    sessionSave = null;
+    if (!error && !dialog.open && result.session === s.network?.session && result.groupEpoch === s.network?.groupEpoch) {
+      toast(op === 'rename' ? '设备名称已保存' : '连接设置已保存');
+    }
+    return;
+  }
+  if (changes.has(requestID) && changes.get(requestID) === op) {
+    changes.delete(requestID);
+    if (error) toast(error,true);
+    return;
+  }
+  if (!dialog.open || !editor?.pending || editor.pending.requestID !== requestID || editor.pending.op !== op ||
+      result.session !== s.network.session || result.groupEpoch !== s.network.groupEpoch) return;
+  editor.pending = null;
+  if (error) {
+    all('dialog input,dialog button').forEach(el => el.disabled = false);
+    if (editor.mode === 'vps') {
+      editor.read = false;
+      all('#mb,#hours,[data-action=vpsSet]').forEach(el => el.disabled = true);
+      $('#vpsInfo').textContent = '请重新读取服务器设置。';
+    }
+    return fieldError(error, op === 'rename' || op === 'alias' ? 'deviceName' : '');
+  }
+  if (op === 'showToken' || op === 'generateToken') {
+    $('#secret').value = token || '';
+    $('#secret').dataset.edited = op === 'generateToken' ? '1' : '';
+    return setTokenVisible(true);
+  }
+  if (op === 'vpsGet') {
+    editor.read = true;
+    $('#mb').value = mb;
+    $('#hours').value = hours;
+    $('#vpsInfo').textContent = result.totalBytes > 0 ? `服务器总容量 ${bytes(result.totalBytes)}` : '已读取服务器设置。';
+    all('#mb,#hours,[data-action=vpsSet]').forEach(el => el.disabled = false);
+    return;
+  }
+  if (op === 'vpsSet' && (editor.expected.mb !== mb || editor.expected.hours !== hours)) {
+    editor.read = false;
+    $('[data-action=vpsGet]').disabled = false;
+    return $('#hint').textContent = '服务器返回值与提交值不一致，请重新读取。';
+  }
+  if (op === 'server') window.airclipClearSecrets();
+  const restart = op === 'limits' && $('#lanPort').valueAsNumber !== s.activePort;
+  dialog.close();
+  toast(op === 'vpsSet' ? '服务器限额已更新' : restart ? '设置已保存，端口更改将在重启 AirClip 后生效' : '设置已保存');
+};
 function editSendKeys() {
   const flags = ['Ctrl', 'Shift', 'Option', 'Cmd'];
   const combinations = Array.from({length: 15}, (_, i) =>
@@ -365,7 +627,9 @@ function render() {
   section.classList.toggle('dashboard', page === 0);
   const waiting = s.waitID ? `<div class="row wait" role="status"><span class="grow cut">等待 ${esc(s.waitingFor)} 响应 · 最多 15 秒</span>${command('cancelWait', s.waitID, '取消等待')}</div>` : '';
   const restore = rememberSetting();
+  const scroll = main.scrollTop;
   section.innerHTML = banner + waiting + [home, transfers, devices, settings][page]();
+  main.scrollTop = scroll;
   enableControls(section);
   restore?.();
   all('nav button').forEach((b, i) => {
@@ -390,6 +654,38 @@ function action({action: op, id, value}) {
   if (/^nav[0-3]$/.test(op)) return navigate(Number(op[3]));
   if (/^tab[0-2]$/.test(op)) return navigate(1, Number(op[3]));
   switch (op) {
+    case 'menu': return collapse(!document.body.classList.contains('compact'));
+    case 'jump': {
+      const title = $('#group' + id);
+      title.focus({preventScroll:true});
+      return title.scrollIntoView({block:'start'});
+    }
+    case 'editServer': return editServer();
+    case 'showToken': {
+      const secret = $('#secret');
+      if (editor.pending?.op === 'generateToken') editor.pending = null;
+      if (secret.value || secret.type === 'text') return setTokenVisible(secret.type !== 'text');
+      return requestNetwork(op);
+    }
+    case 'generateToken':
+      if (editor.pending?.op === 'showToken') editor.pending = null;
+      return requestNetwork(op);
+    case 'saveServer': return saveServer();
+    case 'disconnect': case 'reconnect': return requestNetwork(op,'','',true);
+    case 'threads': return editThreads();
+    case 'saveThreads': return requestNetwork('threads','',$('#threads').value);
+    case 'editVps': return editVps();
+    case 'vpsGet':
+      editor.read = false;
+      all('#mb,#hours,[data-action=vpsSet]').forEach(el => el.disabled = true);
+      return requestNetwork(op);
+    case 'vpsSet': return saveVps();
+    case 'manual': case 'policy': return editPeer(op,id);
+    case 'useLocal': case 'useRemote': {
+      const mask = op === 'useLocal' ? editor.peer.policyMask : editor.peer.conflict;
+      return channels.forEach((_,i) => $('#channel' + i).checked = !!(mask & (1 << i)));
+    }
+    case 'saveAddress': case 'savePolicy': return savePeer();
     case 'accent':
       if (!Object.hasOwn(macAccents, value)) return;
       s.accent = value;
@@ -398,18 +694,18 @@ function action({action: op, id, value}) {
       return post('accent', '', value);
     case 'live': return navigate(1);
     case 'recent': return navigate(1, 2);
-    case 'close': return dialog.close();
+    case 'close':
+      if (editor?.mode === 'server') window.airclipClearSecrets();
+      return dialog.close();
     case 'showArchived': showArchived = !showArchived; return render();
     case 'rename': return editDevice();
     case 'manageDevice': return editDevice(id);
     case 'saveName': {
       const text = $('#deviceName').value.trim();
       if ((!text && !id) || [...text].length > 48 || /[\x00-\x1f\x7f]|airclip:\/\/pair/i.test(text)) {
-        $('#hint').textContent = '请检查名称，最多 48 个字符，本机名称不能为空。';
-        return;
+        return fieldError('请检查名称，最多 48 个字符，本机名称不能为空。','deviceName');
       }
-      dialog.close();
-      return post(id ? 'alias' : 'rename', id, text);
+      return requestNetwork(id ? 'alias' : 'rename', id, text);
     }
     case 'pin': case 'unpin': dialog.close(); return post(op, id);
     case 'hide': case 'remove': return confirmDevice(op, id);
@@ -417,7 +713,7 @@ function action({action: op, id, value}) {
       const mode = dialog.dataset.mode;
       dialog.close();
       const peer = s.devices.find(d => d.id === id && !d.hidden);
-      if (!peer || (mode === 'remove' && peer.available)) return toast('设备状态已变化，请重新确认。', true);
+      if (!peer || (mode === 'remove' && onlinePeer(peer))) return toast('设备状态已变化，请重新确认。', true);
       if (mode === 'hide' || mode === 'remove') post(mode, id);
       return;
     }
@@ -459,10 +755,10 @@ function action({action: op, id, value}) {
       const data = {};
       for (const [key, label, min, max] of limits) {
         const n = $('#' + key).valueAsNumber;
-        if (!Number.isInteger(n) || n < min || n > max) { $('#hint').textContent = `${label}请输入 ${min}–${max} 的整数`; return; }
+        if (!Number.isInteger(n) || n < min || n > max) return fieldError(`${label}请输入 ${min}–${max} 的整数`,key);
         data[key] = n;
       }
-      dialog.close(); return post('limits', '', JSON.stringify(data));
+      return requestNetwork('limits', '', data);
     }
     case 'editSendKeys': return editSendKeys();
     case 'save-filesKey':
@@ -497,7 +793,8 @@ document.addEventListener('change', ({target}) => {
     return render();
   }
   if (target.dataset.toggle) {
-    post(target.dataset.toggle, '', target.checked);
+    if (target.dataset.toggle === 'lanOnly') requestNetwork('lanOnly','',target.checked,true);
+    else post(target.dataset.toggle, '', target.checked);
     // The host owns the setting, including approval and permission failures.
     target.checked = !target.checked;
   }
@@ -537,6 +834,17 @@ function viewData(data) {
 window.airclipUpdate = snapshot => {
   const previous = s;
   s = {...snapshot, devices: snapshot.devices || [], tasks: snapshot.tasks || [], records: snapshot.records || []};
+  const changedGroup = previous?.network?.groupEpoch !== s.network?.groupEpoch;
+  const changedSession = changedGroup || ['serverURL','disconnected','session'].some(k => previous?.network?.[k] !== s.network?.[k]);
+  if (changedSession || !s.ready) {
+    changes.clear();
+    if (!s.ready) sessionSave = null;
+    else if (dialog.open && ['server','rename'].includes(editor?.pending?.op)) sessionSave = editor.pending;
+    if (dialog.open && (editor || changedGroup && ['device','hide','remove','target'].includes(dialog.dataset.mode))) {
+      window.airclipClearSecrets();
+      dialog.close();
+    }
+  }
   if (!Object.hasOwn(macAccents, s.accent)) s.accent = 'indigo';
   updateTheme();
   if (s.message && s.notice !== lastNotice) toast(s.message, s.error);

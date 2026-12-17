@@ -395,7 +395,7 @@ final class DropZone: NSObject {
                 self.onDrop(id, paths)
             }
             addLabel(peer.name, in: card, y: 39, size: 15, bold: true)
-            let label = peer.online == false ? "离线 · 等待 15 秒" : peer.platform
+            let label = peer.available ? peer.platform : peer.lan ? "无局域网通道" : peer.presence + " · 等待 15 秒"
             addLabel("\(label) · \(peer.id.suffix(6))", in: card, y: 15, size: 12)
             root.addSubview(card)
         }

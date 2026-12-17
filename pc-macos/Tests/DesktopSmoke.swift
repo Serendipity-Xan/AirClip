@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import WebKit
 
 // Compiled into a disposable second app on the runner. No test commands or
@@ -121,9 +122,106 @@ struct DesktopSmoke {
         try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
     }
 
+    static func verifyLaunchAndCommands() {
+        let open = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenApplication),
+                                          targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                          transactionID: AETransactionID(kAnyTransactionID))
+        precondition(!AppDelegate.isLoginLaunch(nil) && !AppDelegate.isLoginLaunch(open))
+        open.setParam(NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsLogInItem)), forKeyword: AEKeyword(keyAEPropData))
+        precondition(AppDelegate.isLoginLaunch(open))
+
+        func command(_ op: String, _ value: String) -> Command? {
+            NetworkRequest(op: op, requestID: "web", groupEpoch: 7, session: 9)
+                .command(id: "wire", target: "full-device-id", value: value)
+        }
+        let alias = command("alias", "  别名  ")
+        precondition(alias?["id"] as? String == "wire" && alias?["target"] as? String == "full-device-id")
+        precondition(alias?["text"] as? String == "别名" && command("rename", " ") == nil)
+        precondition(command("limits", #"{"lanPort":18443,"cacheDays":7,"cacheMB":2048}"#)?["cacheMB"] as? Int == 2048)
+        let save = command("server", #"{"serverURL":"","disconnected":false}"#)
+        precondition(save?["token"] as? String == "" && save?["sendLANOnly"] == nil)
+        precondition(save?["disconnected"] as? Bool == false && save?["session"] as? UInt64 == 9)
+        precondition(command("lanOnly", "false")?["sendLANOnly"] as? Bool == false)
+        for mask in 0...8 {
+            let route = command("route", "{\"mask\":\(mask)}")
+            if (1...7).contains(mask) {
+                precondition(route?["target"] as? String == "full-device-id" && route?["address"] == nil)
+                precondition(route?["mask"] as? Int == mask && route?["id"] as? String == "wire")
+            } else { precondition(route == nil) }
+        }
+        precondition(command("address", #"{"address":""}"#)?["address"] as? String == "")
+        precondition(command("address", "{}") == nil && command("resolve", #"{"mask":0}"#) == nil)
+        precondition(command("vpsSet", #"{"mb":50,"hours":1}"#) != nil)
+        precondition(command("vpsSet", #"{"mb":50,"hours":1.5}"#) == nil)
+        precondition(command("vpsSet", #"{"mb":50,"hours":2562048}"#) == nil)
+        precondition(command("threads", "0") == nil && command("threads", "13") == nil)
+    }
+
+    static func waitForPage(_ d: AppDelegate, _ label: String, _ condition: String) async throws {
+        for _ in 0..<100 {
+            if let value = try await d.web?.evaluateJavaScript(condition) as? Bool, value { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw NSError(domain: "Desktop", code: 4, userInfo: [NSLocalizedDescriptionKey: label])
+    }
+
+    static func exerciseNetwork(_ d: AppDelegate, board: NSPasteboard) async throws {
+        verifyLaunchAndCommands()
+        try await wait("Network snapshot") { d.networkInfo?.session != nil && !d.rendering }
+        guard let info = d.networkInfo, let id = info.deviceID, !id.isEmpty,
+              let session = info.session, let epoch = info.groupEpoch else { preconditionFailure("Missing network identity") }
+        precondition(info.serverURL == "" && info.sendLANOnly == true && info.connected == false)
+        d.copyDeviceID(id, board: board)
+        precondition(board.string(forType: .string) == id)
+        d.copyDeviceID(id + "-invalid", board: board)
+        precondition(board.string(forType: .string) == id)
+        d.networkRequests["pending"] = NetworkRequest(op: "showToken", requestID: "unused", groupEpoch: epoch, session: session)
+        for (group, connection) in [(epoch, session + 1), (epoch + 1, session)] {
+            let late: Command = ["event": "secret", "op": "showToken", "id": "pending", "token": "expired",
+                                 "session": connection, "groupEpoch": group, "generated": false]
+            let data = try JSONSerialization.data(withJSONObject: late)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data))
+            precondition(d.networkRequests["pending"] != nil)
+        }
+        d.clearSecrets()
+        precondition(d.networkRequests.isEmpty)
+        try await wait("Copy notices") { !d.rendering }
+        try await check(d, "document.querySelector('[data-action=nav3]').click(); document.querySelector('[data-action=editServer]').click(); document.querySelector('#secret').type === 'password'")
+        try await check(d, "document.querySelector('[data-action=showToken]').click(); true")
+        try await waitForPage(d, "Show current secret", "document.querySelector('#secret').value.length > 0")
+        // Return only Booleans to Swift. Never include a secret in diagnostics.
+        try await check(d, "!JSON.stringify(s).includes(document.querySelector('#secret').value) && !s.qr && !s.uri && !s.network.token")
+        try await check(d, "document.querySelector('[data-action=showToken]').click(); document.querySelector('#secret').type === 'password'")
+        try await check(d, "document.querySelector('[data-action=generateToken]').click(); true")
+        try await waitForPage(d, "Generate without saving", "document.querySelector('#secret').dataset.edited === '1' && document.querySelector('#secret').value.length > 0")
+        d.applicationDidHide(Notification(name: NSApplication.didHideNotification))
+        try await waitForPage(d, "Hide secret", "document.querySelector('#secret').value === '' && document.querySelector('#secret').type === 'password'")
+        try await check(d, "document.querySelector('#serverURL').value = 'https://example.invalid/airclip'; document.querySelector('#serverURL').focus(); true")
+        d.render()
+        try await wait("Network form refresh") { !d.rendering }
+        try await check(d, "document.activeElement.id === 'serverURL' && document.activeElement.value === 'https://example.invalid/airclip'")
+        precondition(d.networkInfo?.session == session && d.networkInfo?.serverURL == "")
+        // This endpoint must stay disconnected even when the helper restarts.
+        try await check(d, "document.querySelector('#disconnected').checked = true; document.querySelector('[data-action=saveServer]').click(); true")
+        try await wait("Save disconnected endpoint") {
+            d.networkInfo?.disconnected == true && d.networkInfo?.serverURL == "https://example.invalid/airclip" &&
+                d.networkInfo?.session != session && d.networkInfo?.groupEpoch == epoch && !d.rendering && d.web?.modal == false
+        }
+        try await check(d, "!document.querySelector('dialog').open && !!document.querySelector('[data-action=reconnect]')")
+        try await check(d, "document.querySelector('[data-action=threads]').click(); document.querySelector('#threads').value = '9'; document.querySelector('[data-action=saveThreads]').click(); true")
+        try await wait("Threads setting persisted") { d.networkInfo?.relayMaxThreads == 9 && !d.rendering && d.web?.modal == false }
+        try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
+        print("Verified login source, network settings, private responses, stale replies and field focus")
+    }
+
     static func exercise(_ d: AppDelegate) async throws {
         try await wait("Waiting for native state and JS ready") { d.loaded && d.state != nil && !d.rendering }
-        precondition(d.window?.isVisible == true && d.qr != nil)
+        try await wait("Pairing available") { d.qrReady }
+        precondition(d.window?.isVisible == true && d.state?.qr == nil && d.state?.uri == nil)
+        d.displayQR()
+        try await wait("Explicit QR response") { d.pairingSheet?.sheetParent === d.window && d.pairingSheet != nil }
+        d.clearPairing()
+        try await wait("QR dismissed") { d.window?.attachedSheet == nil }
         try await exerciseWaiting(d)
         let menu = NSMenu()
         d.menuNeedsUpdate(menu)
@@ -132,6 +230,7 @@ struct DesktopSmoke {
         precondition(snapshot["qr"] == nil && snapshot["text"] == nil && snapshot["paths"] == nil && snapshot["uri"] == nil)
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
+        try await exerciseNetwork(d, board: board)
         let marker = "airclip://pair?dummy=private-smoke-check"
         let beforeCopy = d.journal.records.count
         d.copyPairURI(marker, board: board)
@@ -205,13 +304,14 @@ struct DesktopSmoke {
         }
         print("Stopped test helper, waiting for automatic recovery")
         try await wait("Recover from helper exit without reopening the window") {
-            d.core !== oldCore && d.state?.auto == true && d.window == nil
+            d.core !== oldCore && d.state?.auto == true && d.window == nil && d.networkInfo?.relayMaxThreads == 9
         }
         precondition(!oldCore.running && d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate")
-        print("Verified background recovery after helper exit")
-        d.showWindow()
+        precondition(d.networkInfo?.serverURL == "https://example.invalid/airclip" && d.networkInfo?.disconnected == true)
+        print("Verified background recovery after helper exit and disconnected network preferences")
+        precondition(d.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
         try await wait("Reopen") { d.loaded && !d.rendering }
-        try await check(d, "!!document.querySelector('#drop')")
+        try await check(d, "!!document.querySelector('#drop') && s.network.disconnected && s.network.relayMaxThreads === 9")
         let recovered = d.core
         for cycle in 1...30 {
             weak var view = d.web

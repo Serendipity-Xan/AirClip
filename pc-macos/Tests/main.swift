@@ -113,6 +113,24 @@ struct PasteboardTests {
         precondition(peers.destination?.mask == 0 && peers.destination?.blockedReason == a.blockedReason)
         precondition(peers.rows[0]["mask"] as? Int == 0 && peers.rows[0]["blockedReason"] as? String == a.blockedReason)
         precondition(peers.rows[1]["mask"] as? Int == 1 && peers.rows[1]["blockedReason"] as? String == "")
+        var server = b
+        server.lanOnline = false
+        server.serverOnline = true
+        server.mask = 1
+        server.pending = true
+        server.policyMask = 7
+        server.conflict = 6
+        server.address = "127.0.0.1:1234"
+        peers.update([a, server], preferred: a.id)
+        precondition(peers.peer(b.id)?.presence == "仅服务器在线" && peers.peer(b.id)?.available == false)
+        precondition(peers.rows[1]["online"] as? Bool == true && peers.rows[1]["lan"] as? Bool == false)
+        precondition(peers.rows[1]["policyMask"] as? Int == 7 && peers.rows[1]["conflict"] as? Int == 6)
+        precondition(peers.rows[1]["pending"] as? Bool == true && peers.rows[1]["address"] as? String == server.address)
+        server.lanOnline = true
+        for mask in 0...7 {
+            server.mask = mask
+            precondition(server.available == (mask & 1 == 1))
+        }
         a.mask = nil; a.blockedReason = nil
         peers.update([a, b], preferred: a.id)
         precondition(Devices.legacySettings(defaults).isEmpty)

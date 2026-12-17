@@ -109,7 +109,23 @@ type routeMeta struct {
 }
 
 func (s *Store) SyncRoutes(ctx context.Context) error {
+	return s.syncRoutes(ctx, s.Network())
+}
+
+// SyncRoutesFor includes any LAN edits completed during this poll, but never
+// starts a request for a different group or server on behalf of the old poll.
+func (s *Store) SyncRoutesFor(ctx context.Context, snapshot Config) error {
 	c := s.Network()
+	if !c.sameGroup(snapshot) || c.ServerURL != snapshot.ServerURL || snapshot.Disconnect {
+		return nil
+	}
+	return s.syncRoutes(ctx, c)
+}
+
+func (s *Store) syncRoutes(ctx context.Context, c Config) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.ServerURL == "" || c.Token == "" {
 		return nil
 	}
@@ -228,7 +244,7 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 		return nil
 	}
 	_, err = s.updateIf(func(v *Config) bool {
-		if v.DeviceID != c.DeviceID || v.Token != c.Token || v.ServerURL != c.ServerURL || v.Disconnect {
+		if ctx.Err() != nil || !v.sameGroup(c) || v.ServerURL != c.ServerURL || v.Disconnect {
 			return false
 		}
 		// LAN handshakes, other polls and local edits may finish during the POST.
@@ -242,5 +258,8 @@ func (s *Store) SyncRoutes(ctx context.Context) error {
 		}
 		return changed
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }

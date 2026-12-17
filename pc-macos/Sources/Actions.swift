@@ -4,11 +4,14 @@ import ServiceManagement
 extension AppDelegate {
     func handle(_ event: CoreEvent, board: NSPasteboard? = nil) {
         switch event.event {
+        case "error" where event.session != nil, "network", "secret", "vps":
+            handleNetwork(event)
+            return
         case "state":
             guard event.dir != nil, event.auto != nil else { return }
             let started = state == nil
             state = event
-            qr = event.lanReady == true ? event.qr.flatMap { Data(base64Encoded: $0) }.flatMap { NSImage(data: $0) } : nil
+            if !qrReady { clearPairing() }
             if started {
                 report("局域网接收服务已启动")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak core] in
@@ -38,14 +41,17 @@ extension AppDelegate {
             }
         case "retried", "retryRejected":
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
-        case "pairURI": copyPairURI(event.uri); return
+        case "pairQR", "pairURI": handlePairing(event, board: board); return
         case "paired":
+            resetNetworkInfo(pairing: true)
             launchFiles = nil
             zone.stop()
             let changed = event.groupChanged != false
             devices.reset(groupChanged: changed)
             if changed { journal.forgetText() }
             configureZone()
+            // The following network event supplies the new epoch and receipt.
+            return
         case "status", "error":
             if let text = event.message, text.contains("忙碌") { waitPanel.showBusy() }
             // The helper's delivery status only confirms the IPC write. For a
@@ -101,27 +107,36 @@ extension AppDelegate {
     }
 
     @objc func displayQR() {
-        guard let qr = qr else { report("暂未获取到局域网地址，请连接网络后刷新。", error: true); return }
         showWindow()
+        guard window?.attachedSheet == nil else { return }
+        requestPairing("pairQR")
+    }
+
+    func presentQR(_ data: String?) {
         guard let window = window, window.attachedSheet == nil else { return }
+        guard let encoded = data, let bytes = Data(base64Encoded: encoded), let qr = NSImage(data: bytes) else {
+            report("无法生成配对二维码，请刷新后重试。", error: true)
+            return
+        }
         let panel = NSAlert()
-        panel.messageText = "仅限新手机 · 局域网配对"
-        panel.informativeText = "手机与 Mac 连到同一局域网，在手机 AirClip 中选择扫码配对。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入 Windows 配对链接。\n\n二维码含密钥，请勿分享。通道策略允许且未隐藏的同组设备可按需获取剪贴板文本、截图和已复制的普通文件（含多选）。"
+        panel.messageText = "仅限新手机 · 扫码配对"
+        panel.informativeText = "请在新手机的 AirClip 中选择扫码配对。Mac 目前通过局域网传输内容。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入已有设备的配对链接。\n\n二维码含密钥，请勿分享。通道策略允许且未隐藏的同组设备可按需获取剪贴板文本、截图和已复制的普通文件（含多选）。"
         let image = NSImageView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
         image.image = qr
         image.imageScaling = .scaleProportionallyUpOrDown
         panel.accessoryView = image
         panel.addButton(withTitle: "关闭")
-        panel.beginSheetModal(for: window, completionHandler: nil)
+        pairingSheet = panel.window
+        panel.beginSheetModal(for: window) { [weak image] _ in image?.image = nil }
     }
 
     func importPair() {
         guard let window = window, window.attachedSheet == nil else { return }
         let panel = NSAlert()
         panel.messageText = "加入已有设备组"
-        panel.informativeText = "在自己的 Windows 端选择「扫码配对 → 复制配对链接」，经私密渠道粘贴到下方。仅替换本机设备组并重置目标，手机无需重扫。同组设备可按通道策略获取剪贴板文本、截图和已复制的普通文件（含多选）。导入后请用普通文字替换剪贴板。"
+        panel.informativeText = "请从自己的 AirClip 复制配对链接，经私密渠道粘贴到下方。导入后重置目标，切换设备组还会清除原服务器地址，需在设置中重新填写。手机无需重扫。同组设备可按通道策略获取剪贴板文本、截图和已复制的普通文件（含多选）。导入后请用普通文字替换剪贴板。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 26))
-        field.placeholderString = "粘贴 Windows 配对链接"
+        field.placeholderString = "粘贴 AirClip 配对链接"
         panel.accessoryView = field
         panel.window.initialFirstResponder = field
         panel.addButton(withTitle: "导入")
@@ -131,7 +146,7 @@ extension AppDelegate {
             guard result == .alertFirstButtonReturn, let self = self else { return }
             let uri = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard uri.hasPrefix("airclip://pair?"), uri.utf8.count < 16384 else {
-                self.report("请在 Windows 端复制完整的配对链接。", error: true); return
+                self.report("请复制完整的 AirClip 配对链接。", error: true); return
             }
             self.core.send(["op": "pair", "uri": uri])
         }

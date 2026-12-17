@@ -1,4 +1,4 @@
-// Command airclip-mac is the private LAN engine launched by the AppKit app.
+// Command airclip-mac handles LAN transfers and server control for the AppKit app.
 // Its only UI transport is a pair of inherited pipes. stdout is JSON lines.
 package main
 
@@ -22,7 +22,6 @@ import (
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/protocol"
-	"airclip/pc-windows/internal/qr"
 	"airclip/pc-windows/internal/receiver"
 	"airclip/pc-windows/internal/sender"
 	"airclip/pc-windows/internal/transfer"
@@ -31,6 +30,12 @@ import (
 const version = "1.6.0"
 
 type command struct {
+	Session                              uint64
+	ServerURL, Token                     string
+	Address                              *string
+	SendLANOnly, Disconnected            *bool
+	Mask, RelayMaxThreads                int
+	MB, Hours                            int64
 	approved                             []os.FileInfo // Local only. Never decoded from a pipe message.
 	Op, ID, Kind, Target, Text, Dir, URI string
 	Paths, IDs                           []string
@@ -120,8 +125,7 @@ func run(home string, input io.Reader, b *bridge) error {
 			c.ReceiveDir = init.Dir
 		}
 		migrateLegacyDevices(c, init)
-		c.ServerURL = ""
-		c.SendLANOnly = true
+		initializeNetwork(c)
 	}); err != nil {
 		return errors.New("无法保存本机配置")
 	}
@@ -148,6 +152,7 @@ func run(home string, input io.Reader, b *bridge) error {
 	srv.SetAuthenticatedClipboardProvider(app.authenticatedSnapshot)
 	responder, err := lan.StartDiscoveryResponder(fmt.Sprintf(":%d", lan.DefaultDiscoveryPort), store.Get, srv.Port, cert.Fingerprint)
 	app.state()
+	app.startNetwork()
 	app.startDiscovery(err, app.discover)
 	defer func() {
 		cancel() // unblock pending clipboard reads before closing HTTP
@@ -177,6 +182,12 @@ func run(home string, input io.Reader, b *bridge) error {
 			return errors.New("操作数据过大或连接中断，请重新打开 AirClip")
 		}
 		switch req.Op {
+		case "server", "disconnect", "reconnect", "lanOnly", "threads", "route", "resolve", "address", "vpsGet", "vpsSet", "showToken", "generateToken":
+			if err := app.networkCommand(req); err != nil {
+				app.networkError(req, err)
+			} else if req.Op == "server" || req.Op == "disconnect" || req.Op == "reconnect" {
+				app.state()
+			}
 		case "clipboard":
 			app.reply(req)
 		case "send":
@@ -188,13 +199,21 @@ func run(home string, input io.Reader, b *bridge) error {
 		case "limits", "clean":
 			app.storage(req, cache)
 			app.state()
-		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI":
+		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI", "pairQR":
 			if err := app.deviceCommand(req); err != nil {
-				b.notice("error", err.Error())
+				if req.Op == "pairURI" || req.Op == "pairQR" || req.Session != 0 {
+					app.networkError(req, err)
+				} else {
+					b.notice("error", err.Error())
+				}
 			} else if req.Op == "rename" {
 				app.state()
 			}
 		case "pair", "settings", "clipboardSettings":
+			if req.Op == "pair" && req.GroupEpoch != app.groupEpoch {
+				b.notice("error", "设备组已变化，请重新导入")
+				continue
+			}
 			if err := app.configure(req); err != nil {
 				b.notice("error", err.Error())
 			}
@@ -204,8 +223,8 @@ func run(home string, input io.Reader, b *bridge) error {
 			app.state()
 		case "refresh":
 			app.state()
+			app.refreshDiscovery()
 			app.report(true)
-			app.wake()
 		default:
 			b.notice("error", "未知操作")
 		}
@@ -213,6 +232,7 @@ func run(home string, input io.Reader, b *bridge) error {
 }
 
 type engine struct {
+	netState networkState // protected by peerMu
 	*bridge
 	ctx               context.Context
 	store             *config.Store
@@ -222,6 +242,7 @@ type engine struct {
 	peers, discovered map[string]protocol.DeviceInfo
 	recent            map[string]seenPeer
 	discoveryEpoch    uint64
+	refreshHints      []protocol.DeviceInfo
 	groupEpoch        uint64 // local pipe session, changes only after successful imports
 	stage             string
 	workers           sync.WaitGroup
@@ -253,13 +274,8 @@ func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
 
 func (a *engine) state() {
 	c := a.store.Get()
-	uri, ready := a.pairURI(c)
-	png, err := qr.EncodePNG(uri, 512)
-	if err != nil {
-		a.notice("error", "无法生成配对码")
-		return
-	}
-	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version, "lanReady": ready,
+	ready := len(lan.LocalLANAddrs(a.server.Port())) > 0
+	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "joined": c.JoinedGroup, "version": version, "lanReady": ready,
 		"lanPort": c.LANPort, "activePort": a.server.Port(), "cacheDays": c.CacheRetentionDays, "cacheMB": c.CacheMaxMB,
 		"batchMode": c.BatchMode, "singleImageMode": c.SingleImageMode})
 }
@@ -342,31 +358,9 @@ func (a *engine) configure(req command) error {
 	}
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
-	a.report(false)
-	a.taskMu.Lock()
-	busy := len(a.active) > 0
-	a.taskMu.Unlock()
-	if a.sending || busy {
-		return errors.New("请先完成或取消当前传输，再更换设备组")
+	if err := a.saveConnectionLocked(req, token); err != nil {
+		return err
 	}
-	changed := a.store.Get().Token != token
-	if _, err = a.store.Update(func(c *config.Config) {
-		if changed {
-			clearGroupDevices(c)
-		}
-		c.DefaultTargetID = ""
-		c.Token = token
-		c.JoinedGroup = true
-	}); err != nil {
-		return errors.New("未能保存设备组")
-	}
-	a.cancelWaitLocked("")
-	a.discoveryEpoch++
-	a.recent = nil
-	a.groupEpoch++
-	_ = a.emit(event{"event": "paired", "groupEpoch": a.groupEpoch, "groupChanged": changed})
-	a.updatePeers(nil)
-	a.wake()
 	a.notice("status", "已导入设备组，请打开手机 AirClip 首页并选择这台 Mac")
 	return nil
 }
@@ -388,6 +382,9 @@ func (a *engine) discover() {
 				hints = append(hints, p)
 			}
 		}
+		hints = append(hints, a.refreshHints...)
+		a.refreshHints = nil
+		hints = append(hints, a.extraHintsLocked(c)...)
 		a.peerMu.Unlock()
 		peers := lan.DiscoverPeersWithHints(a.ctx, c.Token, lan.DefaultDiscoveryPort, 650*time.Millisecond, hints)
 		a.peerMu.Lock()
@@ -416,13 +413,13 @@ func retryTypeMatches(req command) bool {
 }
 
 func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
-	initiallyBlocked := a.store.Get().Allowed(p.DeviceID) == 0
+	initiallyBlocked := a.lanConfig().Allowed(p.DeviceID) == 0
 	a.sending = true
 	a.workers.Add(1)
 	go func() {
 		defer a.workers.Done()
 		a.notice("status", "正在发送至 "+p.DisplayName()+"…")
-		s := sender.New(a.store.Network, a.store)
+		s := sender.New(a.lanConfig, a.store)
 		var count int
 		original := make(map[string]string)
 		s.OnTask = func(t *transfer.Task, kind, path string) {

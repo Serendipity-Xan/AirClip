@@ -20,7 +20,7 @@ import (
 // SyncLANRoutes exchanges only settings with authenticated discovery results.
 // LAN file permissions do not apply to this endpoint.
 func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo) {
-	if s.store == nil {
+	if s.store == nil || ctx.Err() != nil {
 		return
 	}
 	cfg := s.getConfig()
@@ -32,7 +32,7 @@ func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if addr := s.probeLAN(ctx, peer); addr != "" {
+			if addr := s.probeRoute(ctx, cfg, &peer); addr != "" {
 				s.exchangeRoute(ctx, cfg, peer, addr)
 			}
 		}()
@@ -40,10 +40,31 @@ func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo)
 	wg.Wait()
 }
 
+// Use a single authentication snapshot for ping and exchange. A manually
+// configured endpoint and all alternate addresses must use its saved pin.
+func (s *Sender) probeRoute(ctx context.Context, cfg config.Config, peer *protocol.DeviceInfo) string {
+	if ctx.Err() != nil || s.store != nil && !s.store.Get().SameRoutePeer(cfg, peer.DeviceID) {
+		return ""
+	}
+	r := cfg.Routes[peer.DeviceID]
+	if r.Address != "" {
+		peer.LANCertFP = r.Fingerprint
+		peer.LANAddrs = append(append([]string(nil), peer.LANAddrs...), r.Address)
+	} else if peer.LANCertFP == "" {
+		peer.LANCertFP = r.Fingerprint
+	}
+	probe := Sender{getConfig: func() config.Config { return cfg }, lanProbeTimeout: s.lanProbeTimeout}
+	return probe.probeLAN(ctx, *peer)
+}
+
 func (s *Sender) exchangeRoute(ctx context.Context, cfg config.Config, peer protocol.DeviceInfo, addr string) bool {
-	msg := lan.PeerRoute{Device: cfg.DeviceID, Target: peer.DeviceID, Policy: s.store.PeerPolicy(peer.DeviceID)}
+	policy, err := s.store.ExchangePolicy(ctx, cfg, peer.DeviceID, config.Policy{})
+	if err != nil || policy.Mask == 0 {
+		return false
+	}
+	msg := lan.PeerRoute{Device: cfg.DeviceID, Target: peer.DeviceID, Policy: policy}
 	data, err := json.Marshal(msg)
-	if err != nil || msg.Policy.Mask == 0 {
+	if err != nil {
 		return false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+lan.PeerRoutePath, bytes.NewReader(data))
@@ -64,31 +85,28 @@ func (s *Sender) exchangeRoute(ctx context.Context, cfg config.Config, peer prot
 		reply.Device != peer.DeviceID || reply.Target != cfg.DeviceID || reply.Policy.Mask == 0 {
 		return false
 	}
-	current := s.getConfig()
-	return current.DeviceID == cfg.DeviceID && current.Token == cfg.Token && s.store.MergePolicy(peer.DeviceID, reply.Policy) == nil
+	merged, err := s.store.ExchangePolicy(ctx, cfg, peer.DeviceID, reply.Policy)
+	return err == nil && merged.Mask != 0
 }
 
 // Keep a successful ping even if an older peer doesn't implement route sync.
 // Limit the optional server round trip so an unavailable server cannot stall LAN.
 func (s *Sender) prepareRoute(ctx context.Context, cfg config.Config, target *protocol.DeviceInfo) string {
-	policy := cfg.Routes[target.DeviceID]
-	if target.LANCertFP == "" {
-		target.LANCertFP = policy.Fingerprint
-	}
 	var addr string
 	// Control-plane exchange can enable LAN even if a stale local mask forbids file traffic.
 	if s.store != nil || cfg.Allowed(target.DeviceID)&config.Local != 0 {
-		if policy.Address != "" {
-			// Probe saved and discovered addresses in the same timeout window.
-			target.LANAddrs = append(append([]string(nil), target.LANAddrs...), policy.Address)
-		}
-		addr = s.probeLAN(ctx, *target)
+		addr = s.probeRoute(ctx, cfg, target)
 	}
 	if s.store != nil && (addr == "" || !s.exchangeRoute(ctx, cfg, *target, addr)) && cfg.ServerURL != "" {
-		s.store.PeerPolicy(target.DeviceID)
+		if _, err := s.store.ExchangePolicy(ctx, cfg, target.DeviceID, config.Policy{}); err != nil {
+			return ""
+		}
 		syncCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 		defer cancel()
-		_ = s.store.SyncRoutes(syncCtx)
+		_ = s.store.SyncRoutesFor(syncCtx, cfg)
+	}
+	if ctx.Err() != nil || s.store != nil && !s.store.Get().SameRoutePeer(cfg, target.DeviceID) {
+		return ""
 	}
 	return addr
 }

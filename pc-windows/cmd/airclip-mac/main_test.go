@@ -146,7 +146,7 @@ func pairedEngines(t *testing.T) (*engine, *engine, events, events, protocol.Dev
 	right.updatePeers([]protocol.DeviceInfo{l, r})
 	for _, ch := range []events{out, in} {
 		state := ch.next(t, "state")
-		if state["qr"] == "" || state["version"] != version || state["lanReady"] == nil || len(ch.next(t, "devices")["devices"].([]any)) != 1 {
+		if state["qr"] != nil || state["version"] != version || state["lanReady"] == nil || len(ch.next(t, "devices")["devices"].([]any)) != 1 {
 			t.Fatal("bad initial state")
 		}
 	}

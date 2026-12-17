@@ -170,7 +170,7 @@ func TestDeviceRenameAndPrivatePairCopy(t *testing.T) {
 	listen(t, a)
 	state := out.next(t, "state")
 	before, fp := a.store.Get(), a.server.CertFingerprint()
-	if state["uri"] != nil || state["token"] != nil {
+	if state["uri"] != nil || state["token"] != nil || state["qr"] != nil {
 		t.Fatal("state exposes pairing link")
 	}
 	if err := a.deviceCommand(command{Op: "rename", Text: "  研发 Mac  "}); err != nil {
@@ -186,7 +186,7 @@ func TestDeviceRenameAndPrivatePairCopy(t *testing.T) {
 	}
 	a.state()
 	renamed := out.next(t, "state")
-	if renamed["name"] != c.DeviceName || renamed["qr"] == state["qr"] || renamed["uri"] != nil || len(out) != 0 {
+	if renamed["name"] != c.DeviceName || renamed["qr"] != nil || renamed["uri"] != nil || len(out) != 0 {
 		t.Fatal("stale QR or unsolicited copy")
 	}
 	if err := a.deviceCommand(command{Op: "pairURI"}); err != nil {
@@ -202,7 +202,10 @@ func TestDeviceRenameAndPrivatePairCopy(t *testing.T) {
 		t.Fatal("discovery reply stale after rename")
 	}
 	png, err := qr.EncodePNG(uri, 512)
-	if err != nil || renamed["qr"] != base64.StdEncoding.EncodeToString(png) {
+	if err := a.deviceCommand(command{Op: "pairQR"}); err != nil {
+		t.Fatal(err)
+	}
+	if err != nil || out.next(t, "pairQR")["qr"] != base64.StdEncoding.EncodeToString(png) {
 		t.Fatal("QR differs from copied pairing link")
 	}
 	b, _ := testEngine(t)

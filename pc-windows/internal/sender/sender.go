@@ -978,6 +978,7 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 }
 func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr string, client *http.Client, item uploadItem) (PushResult, error) {
 	return item.controlled(ctx, client, "https://"+lanAddr+"/api/v1/lan/control", cfg.Token, protocol.ModeLAN, func(ctx context.Context) (PushResult, error) {
+		ctx = context.WithValue(ctx, lanTaskKey{}, item.task)
 		workers := EffectiveLANMultipartWorkers(item.size, item.kind)
 		if workers > 1 && item.openRange != nil {
 			return s.pushLANMultipart(ctx, cfg, target, lanAddr, client, item, workers)
@@ -1568,8 +1569,14 @@ func newPinnedLANClient(expectedFP string, timeout time.Duration) *http.Client {
 			},
 		},
 	}
+	var rt http.RoundTripper = transport
+	if timeout == 0 {
+		// Data requests can pause. Probe and route requests keep their fixed budgets.
+		rt = &lanUploadTransport{transport, transport.ResponseHeaderTimeout}
+		transport.ResponseHeaderTimeout = 0
+	}
 	return &http.Client{
-		Transport:     transport,
+		Transport:     rt,
 		Timeout:       timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

@@ -37,15 +37,22 @@ jobs:
           sw_vers
           xcrun swiftc -parse-as-library -typecheck -swift-version 5 -target arm64-apple-macosx13.0 Sources/*.swift
 
-      - name: Test LAN helper on macOS
+      - name: Build isolated loopback server
+        working-directory: server
+        run: go build -o "$RUNNER_TEMP/airclip-test-server" ./cmd/airclip-server
+
+      - name: Test LAN and server control on macOS
         working-directory: pc-windows
         env:
           CGO_ENABLED: '0'
-        run: go test -count=1 -v ./cmd/airclip-mac ./internal/receiver ./internal/config ./internal/lan ./internal/transfer ./internal/sender
+          AIRCLIP_RELAY_TEST: ${{ runner.temp }}/airclip-test-server
+        run: go test -count=1 -shuffle=on -v ./cmd/airclip-mac ./internal/receiver ./internal/config ./internal/lan ./internal/transfer ./internal/sender ./internal/relay
 
       - name: Check helper and transfer races
         working-directory: pc-windows
-        run: go test -race -shuffle=on -count=1 ./cmd/airclip-mac ./internal/transfer ./internal/config ./internal/lan ./internal/receiver ./internal/sender
+        env:
+          AIRCLIP_RELAY_TEST: ${{ runner.temp }}/airclip-test-server
+        run: go test -race -shuffle=on -count=1 -v ./cmd/airclip-mac ./internal/transfer ./internal/config ./internal/lan ./internal/receiver ./internal/sender ./internal/relay
 
       - name: Verify native clipboard formats
         working-directory: pc-macos
@@ -115,12 +122,20 @@ jobs:
                       signal.alarm(20)
                       request = {'op': 'init', 'dir': str(downloads)}
                       print(json.dumps(request), file=core.stdin, flush=True)
+                      version_checked = False
                       for line in core.stdout:
                           state = json.loads(line)
-                          if state.get('event') != 'state':
+                          if state.get('event') in ('state', 'network', 'devices') and {'qr', 'token', 'uri'} & state.keys():
+                              raise RuntimeError('Unexpected pairing material in snapshot')
+                          if state.get('event') == 'state':
+                              if state.get('version') != os.environ['PREVIEW'].split('-v')[-1]:
+                                  raise RuntimeError('Unexpected helper version')
+                              version_checked = True
+                          if state.get('event') == 'network' and version_checked:
+                              request = {'op': 'pairQR', 'session': state['session'], 'groupEpoch': state['groupEpoch']}
+                              print(json.dumps(request), file=core.stdin, flush=True)
+                          if state.get('event') != 'pairQR':
                               continue
-                          if state.get('version') != os.environ['PREVIEW'].split('-v')[-1]:
-                              raise RuntimeError('Unexpected helper version')
                           png = base64.b64decode(state['qr'], validate=True)
                           if not png.startswith(b'\x89PNG\r\n\x1a\n'):
                               raise RuntimeError('Missing pairing PNG')

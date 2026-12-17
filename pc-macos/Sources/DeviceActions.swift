@@ -1,23 +1,11 @@
 import AppKit
 
 extension AppDelegate {
-    func deviceAction(_ op: String, _ id: String, _ value: String) {
+    func deviceAction(_ op: String, _ id: String) {
         guard state != nil else { return }
         switch op {
         case "pairURI":
-            guard qr != nil else { report("请先连接局域网。", error: true); return }
-            core.send(["op": op])
-            return
-        case "rename", "alias":
-            if op == "alias" && devices.peer(id) == nil { return }
-            let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard (op == "alias" || !name.isEmpty), name.unicodeScalars.count <= 48,
-                  name.rangeOfCharacter(from: .controlCharacters) == nil,
-                  !name.lowercased().contains("airclip://pair") else {
-                report("本机名称不能为空，名称和备注最多 48 个字符。", error: true)
-                return
-            }
-            core.send(["op": op, "id": id, "text": name])
+            requestPairing(op)
             return
         case "default":
             guard id.isEmpty || devices.peer(id) != nil else { return }
@@ -34,6 +22,33 @@ extension AppDelegate {
         }
         // Only apply changes from the helper's persisted device snapshot.
         core.send(["op": op, "id": id])
+    }
+
+    func requestPairing(_ op: String) {
+        guard qrReady, let session = networkInfo?.session, !inBackground else {
+            report("请先连接局域网或服务器。", error: true)
+            return
+        }
+        let id = UUID().uuidString
+        networkRequests = networkRequests.filter { $0.value.op != op }
+        networkRequests[id] = NetworkRequest(op: op, requestID: "", groupEpoch: core.groupEpoch, session: session)
+        core.send(["op": op, "id": id, "session": session])
+    }
+
+    func clearPairing() {
+        networkRequests = networkRequests.filter { !$0.value.pairing }
+        if let sheet = pairingSheet, let parent = sheet.sheetParent { parent.endSheet(sheet) }
+        pairingSheet = nil
+    }
+
+    func handlePairing(_ event: CoreEvent, board: NSPasteboard?) {
+        guard let id = event.id, let request = networkRequests[id], request.op == event.event,
+              request.groupEpoch == event.groupEpoch, request.session == event.session,
+              core.groupEpoch == request.groupEpoch, networkInfo?.session == request.session else { return }
+        networkRequests.removeValue(forKey: id)
+        guard qrReady, !inBackground, !NSApp.isHidden else { return }
+        if request.op == "pairQR" { presentQR(event.qr) }
+        else { copyPairURI(event.uri, board: board ?? .general) }
     }
 
     // This event is private to the pipe. Never place it in the desktop model,

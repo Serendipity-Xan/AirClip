@@ -37,6 +37,7 @@ const (
 
 // Config represents the persistent desktop client configuration.
 type Config struct {
+	MacNetworkInitialized  bool              `json:"mac_network_initialized,omitempty"` // Distinguishes an intentional omitted false from a pre-server Mac install.
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`

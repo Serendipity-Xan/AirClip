@@ -2,6 +2,7 @@ import AppKit
 import Network
 import WebKit
 import ServiceManagement
+import Carbon
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -10,7 +11,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var devices = Devices()
     let defaults = UserDefaults.standard
     var state: CoreEvent?
-    var qr: NSImage?
+    var networkInfo: CoreEvent?
+    var networkRequests: [String: NetworkRequest] = [:]
+    var networkReceipts: [Command] = []
+    var launchedAtLogin = false
+
+    static let reopen = Notification.Name("io.github.serendipity-xan.AirClip.reopen")
+
+    // Registration status describes a future login, not why this process started.
+    static func isLoginLaunch(_ event: NSAppleEventDescriptor?) -> Bool {
+        event?.eventClass == AEEventClass(kCoreEventClass) && event?.eventID == AEEventID(kAEOpenApplication) &&
+            event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+    weak var pairingSheet: NSWindow?
+    var qrReady: Bool {
+        guard let info = networkInfo, state != nil else { return false }
+        return state?.lanReady == true || (info.connected == true && info.disconnected != true)
+    }
     var window: NSWindow?
     var web: DesktopView?
     var loaded = false
@@ -57,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let notifications = TransferNotifications()
     var inBackground: Bool { window?.isVisible != true || window?.isMiniaturized == true }
     func applicationWillFinishLaunching(_ notification: Notification) {
+        launchedAtLogin = Self.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent)
         notifications.install { [weak self] id in
             guard let self = self else { return }
             self.page = "transfers"
@@ -68,10 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         journal.onFailure = { [weak self] in self?.report("无法保存传输记录，请检查本机存储。", error: true) }
         installMenus()
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reopenWindow(_:)),
+            name: Self.reopen, object: Bundle.main.bundleIdentifier)
         quickSend.start()
         configureZone()
         applyTheme()
-        showWindow()
+        if !launchedAtLogin && !Self.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent) { showWindow() }
         startService()
         // The first path is the startup snapshot. Keep the first discovery result.
         network.pathUpdateHandler = { [weak self] _ in
@@ -127,7 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func disconnected(_ reason: String) {
         guard !exiting else { return }
         state = nil
-        qr = nil
+        resetNetworkInfo()
         waitID = ""
         waitTarget = ""
         waitPanel.hide()
@@ -186,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshWork?.cancel()
         network.cancel()
         quickSend.stop()
+        DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         zone.stop()
         window?.close()
@@ -194,6 +215,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         journal.flush()
         NSStatusBar.system.removeStatusItem(tray)
     }
+
+    @objc private func reopenWindow(_ notification: Notification) {
+        if !exiting { showWindow() }
+    }
+
+    func applicationDidHide(_ notification: Notification) { clearSecrets() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -221,6 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let bar = NSMenu()
         let appMenu = NSMenu(title: "AirClip")
+        appMenu.addItem(withTitle: "关于 AirClip", action: #selector(showAbout), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         appMenu.addItem(withTitle: "退出 AirClip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -249,7 +277,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !devices.targets.isEmpty {
             let sub = NSMenu()
             for device in devices.targets {
-                let row = sub.addItem(withTitle: "\(device.name) · \(device.id.suffix(6))" + (device.online != true ? " · 离线" : device.mask == 0 ? " · 在线，无可用通道" : ""), action: #selector(selectDevice(_:)), keyEquivalent: "")
+                let status = device.lan && !device.available ? "在线，无可用局域网通道" : device.presence
+                let row = sub.addItem(withTitle: "\(device.name) · \(device.id.suffix(6)) · \(status)", action: #selector(selectDevice(_:)), keyEquivalent: "")
                 row.target = self
                 row.representedObject = device.id
                 row.state = devices.selected == device.id ? .on : .off
@@ -261,18 +290,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("发送剪贴板", #selector(sendClipboard), devices.destination != nil)
         item("打开投递区", #selector(showZone))
         item("打开接收目录", #selector(openFolder), state != nil)
-        item("显示配对二维码", #selector(displayQR), qr != nil)
+        item("显示配对二维码", #selector(displayQR), qrReady)
         item("刷新设备", #selector(refreshDevices), state != nil)
         if state == nil { item("重新启动传输服务", #selector(restart)) }
         menu.addItem(.separator())
         item("设置…", #selector(showSettings))
+        item("关于 AirClip", #selector(showAbout))
         item("退出 AirClip", #selector(quit))
     }
 
     @objc func cancelWait() {
         if !waitID.isEmpty { core.send(["op": "cancelWait", "id": waitID]) }
     }
-    @objc private func quit() { NSApp.terminate(nil) }
+    @objc func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+    @objc func quit() { NSApp.terminate(nil) }
     @objc private func showZone() { zone.show() }
     @objc private func showSettings() { page = "settings"; showWindow() }
     @objc private func selectDevice(_ sender: NSMenuItem) {

@@ -17,7 +17,7 @@
   const expect = (op, id = '', value = '') => {
     const result = requests.shift();
     assert(!requests.length && result?.op === op && result.id === id && result.value === value,
-      `expected ${op} ${id} ${value}, got ${JSON.stringify(result)}`);
+      `expected ${op} ${id}, got ${result?.op}`);
   };
   const click = (action, selector = '') => {
     const root = find('dialog[open]') || document;
@@ -33,7 +33,10 @@
     ID: `received${i}`, Name, Size: (i + 2.4) * mb, At: new Date(Date.now() - i * 60000).toISOString(),
     Sending: false, Route: 'lan', State: 'success', Peer: device.name, CanOpen: true, CanCopy: true,
   }));
+  const network = {deviceID:'mac-' + 'a'.repeat(48), serverURL:'https://example.invalid/path', hasToken:true,
+    status:'已连接', connected:true, disconnected:false, sendLANOnly:true, relayMaxThreads:6, session:'101', groupEpoch:'8'};
   const model = {
+    network,
     ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
     name: '我的 MacBook', dir: '~/Downloads/AirClip', theme: 'light', version: '1.0',
     auto: true, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
@@ -121,6 +124,148 @@
     assert(!find('dialog[open]').innerText.includes(conflict) && find('#filesKeyStatus').innerText.includes('已保存'), 'stale Finder conflict');
     click('close'); update();
   }
+  const seen = new Set();
+  const receive = (op, id = '', session = network.session) => {
+    const request = requests.shift();
+    assert(!requests.length && request?.op === op && request.id === id && request.session === session &&
+      request.groupEpoch === network.groupEpoch && request.requestID && !seen.has(request.requestID), `bad ${op} request`);
+    seen.add(request.requestID);
+    const reply = fields => window.airclipNetworkResult({op, requestID:request.requestID, session, groupEpoch:network.groupEpoch, error:'', ...fields});
+    return {reply,value:request.value};
+  };
+  async function checkNetworkInteraction() {
+    const dialog = find('dialog'), main = find('main');
+    update(); click('nav3');
+    click('copyID'); expect('copyID',network.deviceID);
+    for (const op of ['about','quit']) { click(op); expect(op); }
+    click('jump','[data-id="4"]');
+    assert(document.activeElement === find('#group4') && main.scrollTop > 0, 'settings jump failed');
+    update({network:{...network,status:'已连接，通道同步失败，将自动重试'}});
+    assert(document.activeElement === find('#group4') && button('editServer').innerText.includes('同步失败'), 'lost anchor focus or sync warning');
+    find('[data-toggle=lanOnly]').click();
+    const lan = receive('lanOnly');
+    assert(lan.value === 'false' && find('[data-toggle=lanOnly]').checked, 'optimistic LAN toggle');
+    lan.reply({error:'保存失败'});
+    assert(find('#toast').textContent.includes('保存失败'), 'missing host error');
+    click('disconnect'); receive('disconnect');
+    update({network:{...network,disconnected:true,session:'102'}});
+    click('editVps'); assert(!dialog.open && !requests.length, 'disconnected VPS');
+    click('reconnect'); receive('reconnect','','102');
+    update(); click('threads');
+    const slider = find('#threads');
+    assert(slider.min === '1' && slider.max === '12' && slider.value === '6', 'wrong thread range');
+    slider.value = 12; slider.dispatchEvent(new Event('input'));
+    click('saveThreads'); const threads = receive('threads');
+    assert(threads.value === '12', 'thread count'); threads.reply();
+    click('editServer');
+    const url = find('#serverURL'), secret = find('#secret');
+    assert(url.value === network.serverURL && !secret.value && secret.type === 'password', 'bad server form');
+    await shot('mac-connection');
+    const top = main.scrollTop;
+    url.focus(); url.dispatchEvent(new CompositionEvent('compositionstart'));
+    url.value = 'https://example.invalid/测试'; url.setSelectionRange(10,12);
+    update({network:{...network,status:'重连中',connected:false},tasks:[]});
+    assert(document.activeElement === url && url.value.endsWith('测试') && url.selectionStart === 10 && main.scrollTop === top, 'snapshot interrupted editing');
+    url.dispatchEvent(new CompositionEvent('compositionend'));
+    for (const invalid of ['ftp://x','http:///path','https://me@example.invalid','http://x?a=1','http://x#part','http://x:0','https://x:']) {
+      url.value = invalid; click('saveServer'); assert(!requests.length && find('#hint').textContent, 'invalid endpoint');
+    }
+    url.value = network.serverURL;
+    click('showToken'); const late = receive('showToken');
+    secret.value = 'typed'; secret.dispatchEvent(new Event('input'));
+    late.reply({token:'ignored'}); assert(secret.value === 'typed', 'token overwrote user input');
+    window.airclipClearSecrets();
+    click('showToken'); receive('showToken').reply({token:'sample'});
+    assert(secret.value === 'sample' && secret.type === 'text', 'reveal missing');
+    click('showToken'); assert(secret.type === 'password', 'hide missing');
+    click('saveServer'); const saved = receive('server');
+    assert(JSON.parse(saved.value).token === '', 'read-only secret sent');
+    saved.reply({error:'写入失败'});
+    assert(dialog.open && !url.disabled && find('#hint').textContent === '写入失败', 'lost failed edit');
+    click('generateToken'); receive('generateToken').reply({token:'proposal',generated:true});
+    assert(secret.value === 'proposal' && !requests.length, 'generated token saved without consent');
+    click('saveServer'); const change = receive('server');
+    const fields = JSON.parse(change.value);
+    assert(fields.serverURL === network.serverURL && fields.token === 'proposal' && fields.disconnected === false, 'bad server payload');
+    update({network:{...network,groupEpoch:'9',session:'103'}});
+    assert(!dialog.open && !secret.value, 'group change retained secrets');
+    change.reply({groupEpoch:'9',session:'103'});
+    assert(find('#toast').textContent === '连接设置已保存', 'session change lost server save feedback');
+    update(); click('editServer'); click('showToken'); const old = receive('showToken');
+    click('close'); click('editServer'); old.reply({token:'ignored'});
+    assert(!find('#secret').value, 'closed form accepted old result');
+    click('close'); click('editVps');
+    assert(find('#mb').disabled && find('#hours').disabled && button('vpsSet').disabled, 'writing before read');
+    click('vpsGet'); const stale = receive('vpsGet');
+    update({network:{...network,disconnected:true,session:'102'}}); update(); click('editVps');
+    stale.reply({mb:100,hours:10}); assert(button('vpsSet').disabled, 'stale read accepted');
+    const values = {mb:100,hours:2,totalBytes:1024*mb};
+    click('vpsGet'); receive('vpsGet').reply(values);
+    assert(find('#mb').value === '100' && find('#hours').value === '2' && find('#vpsInfo').innerText.includes('总容量'), 'missing VPS limits');
+    await shot('mac-server-limits');
+    for (const [m,h] of [[49,1],[50.5,1],[50,0],[50,1.5],[50,2562048],[8796093022208,1]]) {
+      find('#mb').value=m; find('#hours').value=h; click('vpsSet');
+      assert(!requests.length && find('#hint').textContent, 'bad limits');
+    }
+    find('#mb').value=50; find('#hours').value=1; click('vpsSet'); const write = receive('vpsSet');
+    assert(write.value === JSON.stringify({mb:50,hours:1}), 'wrong server limits');
+    write.reply(values); assert(dialog.open && button('vpsSet').disabled, 'ignored server mismatch');
+    click('vpsGet'); receive('vpsGet').reply(values);
+    click('vpsSet'); receive('vpsSet').reply(values); assert(!dialog.open, 'matching VPS response');
+    await checkPolicyInteraction();
+  }
+  async function checkPolicyInteraction() {
+    const peer = {...device,id:'peer-123456',available:false,lanOnline:false,serverOnline:true,policyMask:0,mask:1};
+    const state = {devices:[peer, {...device,id:'peer-654321',mask:0,policyMask:6,pending:true}],target:peer.id};
+    update(state); click('nav0');
+    assert(find('.presence').innerText.includes('仅服务器在线') && find('.connection').innerText.includes('15 秒'), 'server misreported as LAN');
+    click('picker'); expect('picker',peer.id);
+    update({...state,lanReady:false});
+    assert(find('.presence').innerText.includes('仅服务器在线') && button('picker').disabled && button('push').disabled &&
+      find('.channel').innerText.includes('无可用通道'), 'server-only device misreported without discovery');
+    const manual = {...peer,address:'10.77.0.2:18443',lanOnline:true,available:true};
+    update({...state,lanReady:false,devices:[manual]});
+    assert(find('.presence').innerText.includes('局域网在线') && find('.channel').innerText.includes('局域网直连'), 'manual LAN hidden');
+    click('picker'); expect('picker',peer.id); click('push'); expect('push',peer.id);
+    update({...state,lanReady:false,devices:[{...manual,mask:0,available:false}]});
+    assert(button('picker').disabled && button('push').disabled, 'manual address bypassed policy');
+    update(state); click('nav2');
+    assert(find('section').innerText.includes('待同步') && find('section').innerText.includes('无可用通道'), 'pending or blocked device missing');
+    click('manageDevice','[data-id=peer-123456]');
+    assert(!find('dialog [data-action=remove]'), 'removed server-online device');
+    click('manual');
+    for (const address of ['host:1','127.0.0.1:0','10.0.0.1:65536','999.0.0.1:10','::1:100']) {
+      find('#address').value = address; click('saveAddress'); assert(!requests.length && find('#hint').textContent, 'invalid manual address');
+    }
+    const address = '[::1]:18088';
+    find('#address').value = address; click('saveAddress');
+    const save = receive('address',peer.id); assert(save.value === JSON.stringify({address}), 'missing IPv6 address'); save.reply();
+    click('nav3');
+    const open = () => click('policy','[data-id=peer-123456]');
+    const set = mask => { for (let i=0;i<3;i++) find('#channel'+i).checked = !!(mask & (1<<i)); };
+    open();
+    assert(find('#channel0').checked && !find('#channel1').checked && !find('#channel2').checked, 'default policy wrong');
+    set(0); click('savePolicy'); assert(!requests.length, 'empty policy');
+    for (let mask=1;mask<=7;mask++) {
+      if (mask>1) open();
+      set(mask); click('savePolicy'); const policy = receive('route',peer.id);
+      assert(policy.value === JSON.stringify({mask}), 'wrong policy or clobbered manual address'); policy.reply();
+    }
+    update({...state,network:{...network,serverURL:''}});
+    assert(!button('disconnect') && !button('reconnect'), 'invalid disconnect without server');
+    open(); set(6); click('savePolicy');
+    assert(!requests.length && find('#hint').textContent.includes('局域网'), 'LAN removed without server'); click('close');
+    const conflict = {...peer,policyMask:3,conflict:4};
+    update({devices:[conflict]}); open();
+    const summary = find('.policy-summary').innerText;
+    assert(summary.includes('本机') && summary.includes('对方') && summary.includes('中转'), 'missing conflict choices');
+    await shot('mac-policy-conflict');
+    click('useRemote'); click('useLocal'); assert(find('#channel0').checked && !find('#channel2').checked, 'wrong local preset');
+    click('useRemote'); click('savePolicy'); const answer = receive('resolve',peer.id);
+    assert(answer.value === JSON.stringify({mask:4}), 'wrong conflict resolution'); answer.reply();
+    open(); update(state); click('savePolicy'); assert(!requests.length && find('#hint').innerText.includes('变化'), 'stale conflict resolved');
+    click('close'); update();
+  }
   async function exercise() {
     expect('ready');
     update();
@@ -130,7 +275,18 @@
       await pause(180);
       assert(Math.abs(innerWidth - width / scale) < 2, 'wrong scale');
       const suffix = width + '-' + (scale * 100);
-      click('nav0');
+      const compact = innerWidth <= 720;
+      const checkRail = small => {
+        const aside = find('aside');
+        assert(document.body.classList.contains('compact') === small && button('menu').getAttribute('aria-expanded') === String(!small), 'sidebar state');
+        assert(document.querySelectorAll('nav button').length === 4 && (getComputedStyle(find('nav .caption')).display === 'none') === small, 'sidebar navigation');
+        assert(aside.scrollWidth <= aside.clientWidth+1 && aside.scrollHeight <= aside.clientHeight+1, `sidebar overflow ${suffix}`);
+      };
+      click('nav0'); checkRail(compact);
+      click('menu'); update({tasks:[]}); checkRail(!compact);
+      if (innerWidth < 400) await shot('mac-small-expanded');
+      click('menu'); update(); checkRail(compact);
+      assert(!requests.length, 'sidebar preference persisted');
       const [left, right] = document.querySelectorAll('.home > div');
       assert((right.offsetLeft > left.offsetLeft) === (innerWidth >= 660), 'wrong home layout');
       await shot('mac-home-' + suffix);
@@ -140,7 +296,9 @@
       click('detail'); await shot('mac-detail-' + suffix);
       update(); click('tab1'); await shot('mac-sent-' + suffix);
       click('nav2'); await shot('mac-devices-' + suffix);
-      click('nav3'); await shot('mac-settings-' + suffix);
+      click('nav3');
+      assert(button('editServer') && find('section').innerText.includes(network.deviceID), 'missing server settings or full local ID');
+      await shot('mac-settings-' + suffix);
     }
     await request('resize', {width: 1040, height: 700, zoom: 1 / initial});
     await pause(180);
@@ -236,7 +394,19 @@
       find('#deviceName').value = value; click('saveName');
       assert(find('dialog[open] #hint').innerText && !requests.length, 'invalid name accepted');
     }
-    find('#deviceName').value = '  书房电脑  '; click('saveName'); expect('rename', '', '书房电脑');
+    const saveName = (op, id, value) => {
+      const input = find('#deviceName');
+      input.value = value; click('saveName');
+      const first = receive(op,id);
+      assert(first.value === value.trim() && find('dialog[open]') && input.disabled && button('saveName').disabled, 'name closed before receipt');
+      first.reply({error:'无法保存设备设置'});
+      assert(document.activeElement === input && !input.disabled && input.value === value && find('#hint').innerText.includes('无法保存'), 'name lost after failure');
+      click('saveName'); const retry = receive(op,id);
+      first.reply(); assert(find('dialog[open]'), 'stale name receipt');
+      assert(retry.value === value.trim(), 'retry changed name');
+      retry.reply(); assert(!find('dialog[open]'), 'name stayed open after success');
+    };
+    saveName('rename','','  书房电脑  ');
     click('pairURI'); expect('pairURI');
     assert(!document.body.innerText.includes('airclip://'), 'pairing secret on page');
     const offline = {...device, available: false, presence: '离线', alias: '我的手机'};
@@ -247,9 +417,8 @@
     click('showArchived');
     click('manageDevice', '[data-id=phone]');
     assert(find('#deviceName').value === offline.alias, 'alias not editable');
-    find('#deviceName').value = ''; click('saveName'); expect('alias', 'phone');
-    click('manageDevice', '[data-id=two]'); find('#deviceName').value = '备用手机';
-    click('saveName'); expect('alias', 'two', '备用手机');
+    saveName('alias','phone','');
+    click('manageDevice', '[data-id=two]'); saveName('alias','two','备用手机');
     click('manageDevice', '[data-id=phone]'); click('pin'); expect('pin', 'phone');
     click('manageDevice', '[data-id=phone]'); click('hide'); click('close');
     assert(!requests.length, 'hide without confirmation');
@@ -285,11 +454,21 @@
     for (const [key,min,max] of [['lanPort',1,65535],['cacheDays',1,365],['cacheMB',64,102400]]) {
       for (const value of [min-1,max+1,1.2,'']) {
         find('#'+key).value=value;click('saveLimits');
-        assert(find('#hint').innerText && !requests.length,'bad limits accepted');
+        assert(find('#hint').innerText && !requests.length && document.activeElement === find('#'+key) &&
+          find('#'+key).getAttribute('aria-invalid') === 'true','bad limits accepted or missing focus');
       }
       find('#'+key).value=max;
     }
-    click('saveLimits');expect('limits','',JSON.stringify({lanPort:65535,cacheDays:365,cacheMB:102400}));
+    const limits = {lanPort:65535,cacheDays:365,cacheMB:102400};
+    click('saveLimits'); const failed = receive('limits');
+    assert(failed.value === JSON.stringify(limits) && find('dialog[open]') && button('saveLimits').disabled, 'limits closed before receipt');
+    update({activePort:1234,lanPort:4567,cacheDays:7,cacheMB:2048});
+    failed.reply({error:'无法保存端口与缓存设置'});
+    assert(document.activeElement === find('#hint') && !button('saveLimits').disabled &&
+      Object.entries(limits).every(([key,value]) => find('#'+key).valueAsNumber === value), 'failed save lost values or focus');
+    click('saveLimits'); const retry = receive('limits');
+    assert(retry.value === JSON.stringify(limits), 'retry changed limits');
+    retry.reply(); assert(!find('dialog[open]') && find('#toast').innerText.includes('重启'), 'limits stayed open or lost restart hint');
     for (const legacy of [undefined, false, true]) {
       update({allowFilePull:legacy, auto:false});
       assert(!find('[data-toggle=pullPermission]') && !button('confirmPull') && !find('dialog[open]') && !requests.length, 'legacy pull permission restored');
@@ -319,6 +498,14 @@
     assert(find('dialog[open] #hint').innerText && !requests.length, 'empty modifier accepted');
     find('#cmd').click(); update({tasks: []}); click('saveKeys'); expect('dragKey', '', 'cmd');
     await checkSettingsInteraction();
+    await checkNetworkInteraction();
+    await request('resize', {width:680,height:510,zoom:2 / initial});
+    await pause(180);
+    for (const op of ['editServer','editVps','policy','threads']) {
+      click(op); await shot('mac-small-' + op.toLowerCase()); click('close');
+    }
+    await request('resize', {width:1040,height:700,zoom:1 / initial});
+    await pause(180);
     update({approval: true, permission: true}); click('loginSettings'); expect('loginSettings');
     assert(!button('permission'), 'stale permission');
     click('nav0');

@@ -89,8 +89,12 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         render()
     }
 
+    func windowDidMiniaturize(_ notification: Notification) { clearSecrets() }
+
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
+        clearSecrets()
+        resetNetworkRequests()
         web?.configuration.userContentController.removeScriptMessageHandler(forName: "airclip")
         web?.navigationDelegate = nil
         web?.stopLoading()
@@ -107,6 +111,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === web else { return }
+        resetNetworkRequests()
         loaded = false
         rendering = false
         webView.reload()
@@ -134,8 +139,10 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             return URL(fileURLWithPath: path).lastPathComponent
         } ?? ""
         let lan = state?.lanReady == true
-        return ["name": state?.name ?? "AirClip", "version": state?.version ?? "", "server": false,
-                "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qr != nil,
+        let version = state?.version ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        return ["name": state?.name ?? "AirClip", "version": version,
+                "platform": "macOS", "server": networkInfo?.connected == true, "network": networkSnapshot(),
+                "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qrReady,
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
                 "theme": theme, "accent": airClipAccentKey(),
                 "devices": devices.rows, "defaultTarget": devices.preferred,
@@ -157,8 +164,13 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         rendering = true
         dirty = false
         let data = snapshot()
+        // A save can change the session. Publish the new snapshot before its
+        // acknowledgement, even when multiple renders were coalesced.
+        let receipts = networkReceipts
+        networkReceipts.removeAll()
         page = ""
-        view.callAsyncJavaScript("window.airclipUpdate(data)", arguments: ["data": data], in: nil, in: .page) {
+        view.callAsyncJavaScript("window.airclipUpdate(data); for (const result of receipts) window.airclipNetworkResult(result)",
+                                 arguments: ["data": data, "receipts": receipts], in: nil, in: .page) {
             [weak self, weak view] result in
             guard let self = self, let view = view, self.web === view else { return }
             self.rendering = false
@@ -175,12 +187,21 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
               let request = message.body as? Command, let op = request["op"] as? String else { return }
         let id = request["id"] as? String ?? ""
         let value = request["value"] as? String ?? ""
+        // An older page may still have actions queued while the helper changes
+        // groups. Don't retag these actions with the newly active epoch.
+        if let epoch = request["groupEpoch"] as? String, epoch != String(core.groupEpoch) { return }
         if state == nil && ["refresh", "import", "open", "directory", "picker", "push", "auto", "pair"].contains(op) { return }
         switch op {
         case "ready": view.modal = false; loaded = true; render()
         case "modal": view.modal = value == "true"
         case "refresh": refreshDevices(); report("正在探测局域网设备…")
         case "restart": restart()
+        case "about": showAbout()
+        case "quit": quit()
+        case "copyID": copyDeviceID(id)
+        case "server", "disconnect", "reconnect", "lanOnly", "threads", "route", "resolve", "address", "limits", "rename", "alias",
+             "showToken", "generateToken", "vpsGet", "vpsSet":
+            networkAction(op, id, value, request)
         case "picker", "push":
             guard id == devices.destination?.id else { offline(); return }
             if op == "picker" { sendFiles() } else { sendClipboard() }
@@ -189,7 +210,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "open": openFolder()
         case "directory": chooseFolder()
         case "select": devices.select(id); render()
-        case "default", "rename", "alias", "pin", "unpin", "hide", "restore", "remove", "pairURI": deviceAction(op, id, value)
+        case "default", "pin", "unpin", "hide", "restore", "remove", "pairURI": deviceAction(op, id)
         case "cancelWait" where id == waitID: cancelWait()
         case "pause", "resume", "cancel": controlTransfers(op, id, value)
         case "copy", "openFile", "reveal", "retry", "dismiss": recordAction(op, id)
@@ -202,10 +223,6 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             render()
         case "batchMode", "singleImageMode":
             if state != nil { core.send(["op": "clipboardSettings", op: value]) }
-        case "limits":
-            guard state != nil, let limits = try? JSONDecoder().decode([String: Int].self, from: Data(value.utf8)),
-                  let port = limits["lanPort"], let days = limits["cacheDays"], let size = limits["cacheMB"] else { return }
-            core.send(["op": op, "lanPort": port, "cacheDays": days, "cacheMB": size])
         case "clean" where state != nil: core.send(["op": op])
         case "configuration":
             guard let folder = try? Core.supportFolder(), NSWorkspace.shared.open(folder) else {

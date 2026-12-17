@@ -16,8 +16,9 @@ struct AirClip {
         let lock = open(folder.appendingPathComponent("instance.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else {
             if let id = Bundle.main.bundleIdentifier {
-                let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
-                others.first(where: { $0.processIdentifier != getpid() })?.activate(options: [.activateIgnoringOtherApps])
+                // Activation alone cannot restore a released window in a menu bar app.
+                DistributedNotificationCenter.default().postNotificationName(AppDelegate.reopen,
+                    object: id, userInfo: nil, deliverImmediately: true)
             }
             return
         }

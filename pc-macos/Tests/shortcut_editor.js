@@ -4,10 +4,10 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const nodes = {}, requests = [];
-const $ = id => (nodes[id] ??= {dataset: {}, showModal() { this.open = true; }, close() { this.open = false; }});
+const $ = id => (nodes[id] ??= {dataset: {}, setAttribute() {}, showModal() { this.open = true; }, close() { this.open = false; }});
 const context = vm.createContext({$, icons: {}, navigation: () => '', matchMedia: () => ({}),
   window: {webkit: {messageHandlers: {airclip: {postMessage: data => requests.push({...data})}}}},
-  document: {documentElement: {classList: {toggle() {}}, style: {setProperty() {}}, dataset: {}}, addEventListener() {}},
+  document: {body: {classList: {toggle() {}}}, documentElement: {classList: {toggle() {}}, style: {setProperty() {}}, dataset: {}}, addEventListener() {}},
   tool: id => id, esc: v => String(v).replaceAll('<', '&lt;'), btn: id => id});
 const run = src => vm.runInContext(src, context);
 run(fs.readFileSync(path.join(__dirname, '../../pc-windows/cmd/airclip/mac.js'), 'utf8'));
