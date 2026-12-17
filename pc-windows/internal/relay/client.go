@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,20 @@ type Options struct {
 	P2PPunchTimeout    time.Duration // optional override
 }
 
+// Transfer IDs are local to a relay. Keep the original scope across retries
+// and reconnects without retaining the bearer token in the receipt cache.
+type pullKey struct {
+	server, from, to, id string
+	group                [sha256.Size]byte
+}
+
+func newPullKey(server, token string, m protocol.TransferMeta) pullKey {
+	return pullKey{
+		server: strings.TrimRight(server, "/"), group: sha256.Sum256([]byte(token)),
+		from: m.FromDeviceID, to: m.ToDeviceID, id: m.TransferID,
+	}
+}
+
 // Client maintains the persistent VPS WebSocket signaling connection, periodic LAN IP reporting,
 // and streaming relay pulls / offline acks.
 type Client struct {
@@ -82,8 +97,8 @@ type Client struct {
 
 	mu                sync.RWMutex
 	status            Status
-	inFlightPull      map[string]*relayPull // nil marks a legacy v1 pull
-	completedPull     map[string]time.Time
+	inFlightPull      map[pullKey]*relayPull // nil marks a legacy v1 pull
+	completedPull     map[pullKey]time.Time
 	clipboardRequests map[string]time.Time // accepted IDs survive WS reconnects
 	clipboardSlots    chan struct{}
 
@@ -117,8 +132,8 @@ func NewClient(opts Options) *Client {
 		lanInterval: lanWatchInterval,
 		// No overall client Timeout so large streamed files don't abort mid-download.
 		httpClient:    &http.Client{Transport: transport},
-		inFlightPull:  make(map[string]*relayPull),
-		completedPull: make(map[string]time.Time),
+		inFlightPull:  make(map[pullKey]*relayPull),
+		completedPull: make(map[pullKey]time.Time),
 		reconfigCh:    make(chan struct{}, 1),
 	}
 }
@@ -497,7 +512,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			c.publishDevices(cfg.DeviceID, msg.Devices)
 			if len(msg.PendingItems) > 0 {
 				items := append([]protocol.TransferMeta(nil), msg.PendingItems...)
-				go c.drainPendingItems(ctx, cfg, items)
+				c.wg.Go(func() { c.drainPendingItems(ctx, cfg, items) })
 			}
 
 		case "devices_updated":
@@ -514,7 +529,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 						c.pullTransfer(clientCtx, cfg, tr)
 					}()
 				} else {
-					go c.pullTransfer(ctx, cfg, tr)
+					c.wg.Go(func() { c.pullTransfer(ctx, cfg, tr) })
 				}
 			}
 
@@ -524,7 +539,11 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			}
 
 		case "clipboard_pull_request":
-			if msg.RequestID != "" {
+			if c.allowRelay != nil {
+				if connected && c.clipboardSlots != nil && (msg.ToDeviceID == "" || msg.ToDeviceID == cfg.DeviceID) {
+					c.requestClipboard(socketCtx, cfg, msg.RequestID, msg.FromDeviceID)
+				}
+			} else if msg.RequestID != "" {
 				reqID := msg.RequestID
 				go c.handleClipboardPullRequest(clientCtx, cfg, reqID, msg.FromDeviceID)
 			}
@@ -566,6 +585,18 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 	if generation != c.opts.GetConfig().GroupGeneration {
 		return
 	}
+	if c.allowRelay != nil {
+		if !validInvitation(meta, cfg.DeviceID) || !c.relayAllowed(cfg, meta) {
+			return
+		}
+		if meta.RelayV != 2 {
+			if err := c.receiveFor(ctx, cfg, meta); err != nil {
+				c.logf("receive relay %s: %v", meta.TransferID, err)
+			}
+			return
+		}
+		// Keep the Windows V2 task and its explicit retry control.
+	}
 	if meta.RelayV >= 2 && !validRelayMeta(meta, cfg.DeviceID) {
 		c.logf("ignore invalid relay metadata %q", meta.TransferID)
 		return
@@ -584,12 +615,13 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 		return
 	}
 
+	key := newPullKey(cfg.ServerURL, cfg.Token, meta)
 	c.mu.Lock()
-	if _, dup := c.inFlightPull[meta.TransferID]; dup {
+	if _, dup := c.inFlightPull[key]; dup {
 		c.mu.Unlock()
 		return
 	}
-	if ts, done := c.completedPull[meta.TransferID]; done {
+	if ts, done := c.completedPull[key]; done {
 		if time.Since(ts) < completedPullTTL {
 			c.mu.Unlock()
 			if meta.Mode == protocol.ModeOffline {
@@ -597,18 +629,18 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 			}
 			return
 		}
-		delete(c.completedPull, meta.TransferID)
+		delete(c.completedPull, key)
 	}
 	var p *relayPull
 	if meta.RelayV == 2 {
 		p = newRelayPull(ctx, c, cfg, meta)
 	}
-	c.inFlightPull[meta.TransferID] = p
+	c.inFlightPull[key] = p
 	c.mu.Unlock()
 
 	defer func() {
 		c.mu.Lock()
-		delete(c.inFlightPull, meta.TransferID)
+		delete(c.inFlightPull, key)
 		c.mu.Unlock()
 	}()
 
@@ -685,17 +717,17 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 		return
 	}
 
-	c.recordCompletedPull(meta.TransferID)
+	c.recordCompletedPull(key)
 	if meta.Mode == protocol.ModeOffline {
 		c.ackOfflineTransfer(cfg, meta.TransferID)
 	}
 }
 
-func (c *Client) recordCompletedPull(transferID string) {
+func (c *Client) recordCompletedPull(key pullKey) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.completedPull[transferID] = now
+	c.completedPull[key] = now
 	if len(c.completedPull) > completedPullCap {
 		for id, ts := range c.completedPull {
 			if now.Sub(ts) >= completedPullTTL {
@@ -761,7 +793,7 @@ func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Conf
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	if err := c.postClipboard(reqCtx, cfg, requestID, snap, nil); err != nil {
+	if err := c.postClipboard(reqCtx, cfg, requestID, peer, snap, nil); err != nil {
 		c.logf("post clipboard pull response %s failed: %v", requestID, err)
 	}
 }
@@ -786,7 +818,7 @@ func (b *clipboardBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *Client) postClipboard(ctx context.Context, cfg config.Config, requestID string, snap protocol.ClipboardSnapshot, allowed func() bool) error {
+func (c *Client) postClipboard(ctx context.Context, cfg config.Config, requestID, peer string, snap protocol.ClipboardSnapshot, allowed func() bool) error {
 	postURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/clipboard/pull/" + url.PathEscape(requestID)
 	src := bytes.NewReader(snap.Body)
 	var body io.Reader = src
@@ -800,6 +832,10 @@ func (c *Client) postClipboard(ctx context.Context, cfg config.Config, requestID
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	if allowed != nil {
+		req.Header.Set(protocol.HeaderFromID, cfg.DeviceID)
+		req.Header.Set(protocol.HeaderToID, peer)
+	}
 	req.Header.Set(protocol.HeaderKind, snap.Kind)
 	if snap.MimeType != "" {
 		req.Header.Set(protocol.HeaderMime, snap.MimeType)

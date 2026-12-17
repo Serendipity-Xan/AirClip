@@ -48,6 +48,14 @@ func (o SendBatchOptions) check(ctx context.Context) error {
 	return err
 }
 
+type clipboardPullKey struct{}
+
+// WithClipboardPull marks a reverse response to an explicit clipboard request.
+// This is a hint for text deduplication, never permission to start a transfer.
+func WithClipboardPull(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clipboardPullKey{}, true)
+}
+
 // These fields are carried inside existing authenticated frames. Older peers
 // ignore the extra FILE_START property and send an empty FILE_START_ACK.
 func (o SendBatchOptions) fileStart(ctx context.Context, meta FileStartMeta) ([]byte, error) {
@@ -65,10 +73,13 @@ func (o SendBatchOptions) fileStart(ctx context.Context, meta FileStartMeta) ([]
 			policy = &p
 		}
 	}
+	pull := ctx.Value(clipboardPullKey{}) == true && meta.Kind == protocol.KindText &&
+		meta.SyncSource == protocol.SyncSourceClipboard && meta.BatchIndex == 0 && meta.BatchTotal == 1
 	return json.Marshal(struct {
 		FileStartMeta
-		Policy *config.Policy `json:"policy,omitempty"`
-	}{meta, policy})
+		Policy       *config.Policy `json:"policy,omitempty"`
+		ExplicitPull bool           `json:"explicit_pull,omitempty"`
+	}{meta, policy, pull})
 }
 
 func (o SendBatchOptions) handleRouteReply(ctx context.Context, frame Frame) error {

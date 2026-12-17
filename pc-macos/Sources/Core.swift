@@ -16,7 +16,10 @@ struct Device: Codable, Equatable {
     var address: String?
 
     // Keep availability LAN-only. Direct is permission to attempt P2P, not a live connection.
-    var canStore, canDirect: Bool?
+    var canStore, canDirect, canPull: Bool?
+    var phoneAvailable: Bool {
+        !id.isEmpty && hidden != true && online == true && platform.lowercased() == "android" && canPull == true
+    }
     var prefersP2P: Bool { !available && canDirect == true && serverOnline == true }
     var lan: Bool { lanOnline ?? (online == true && serverOnline != true) }
     var available: Bool { lan && ((mask ?? 1) & 1) != 0 }
@@ -54,6 +57,7 @@ struct CoreEvent: Decodable {
     let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
     let direction, device, target, phase, path: String?
     let storageOffer: String?
+    let body: Data? // Private phoneClipboard bytes, decoded off the main queue.
     let size, done, speed, deadlineMs: Int64?
     let paths, ids: [String]?
     let devices: [Device]?

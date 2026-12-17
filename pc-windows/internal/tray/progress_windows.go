@@ -24,9 +24,10 @@ var sendWindowMessage = modUser32.NewProc("SendMessageW")
 var progressCallback = syscall.NewCallback(progressProc)
 
 type PendingFile struct {
-	ID      string `json:"transfer_id"`
-	Name    string `json:"filename"`
-	Expires int64  `json:"expires_at"`
+	ID       string `json:"transfer_id"`
+	Name     string `json:"filename"`
+	Expires  int64  `json:"expires_at"`
+	InFlight bool   `json:"in_flight"`
 }
 type progressRow struct {
 	key, label, subtitle  string
@@ -305,7 +306,7 @@ func (p *progressPanel) loadPending(id string) {
 				return
 			}
 			for _, item := range items {
-				p.rows = append(p.rows, progressRow{key: item.ID, label: item.Name, subtitle: time.Unix(item.Expires, 0).Format("01-02 15:04 到期")})
+				p.rows = append(p.rows, progressRow{key: item.ID, label: item.Name, remote: item.InFlight, subtitle: time.Unix(item.Expires, 0).Format("01-02 15:04 到期")})
 			}
 		})
 	}()
@@ -434,7 +435,11 @@ func (p *progressPanel) paint() {
 		text(r.label, x, y+4, 260, white, false)
 		text(r.subtitle, x, y+32, 267, muted, false)
 		if p.pending {
-			text("撤回", 386, y+20, 55, red, false)
+			if r.remote {
+				text("领取中", 370, y+20, 72, muted, false)
+			} else {
+				text("撤回", 386, y+20, 55, red, false)
+			}
 			continue
 		}
 		fill(x, y+64, 255, 4, rgbColor(72, 86, 107))
@@ -501,8 +506,18 @@ func (p *progressPanel) click(x, y int) {
 	}
 	r := p.rows[i]
 	if p.pending {
-		if x >= 375 {
-			p.loadPending(r.key)
+		if x >= 375 && !r.remote && r.key != "" {
+			msg, err := windows.UTF16PtrFromString("撤回服务器上的暂存项目「" + r.label + "」？本机原件会保留。")
+			if err != nil {
+				return
+			}
+			title, _ := windows.UTF16PtrFromString("AirClip · 撤回暂存")
+			p.confirming = true
+			answer, _, _ := procMessageBoxW.Call(p.handle, uintptr(unsafe.Pointer(msg)), uintptr(unsafe.Pointer(title)), 0x124)
+			p.confirming = false
+			if answer == 6 {
+				p.loadPending(r.key)
+			}
 		}
 		return
 	}

@@ -28,6 +28,31 @@ import (
 	"airclip/pc-windows/internal/receiver"
 )
 
+func TestClipboardPullFileStart(t *testing.T) {
+	for _, tc := range []struct {
+		kind, source string
+		request, tag bool
+	}{
+		{"text", "clipboard", true, true},
+		{"text", "clipboard", false, false},
+		{"text", "share", true, false},
+		{"file", "clipboard", true, false},
+	} {
+		ctx := t.Context()
+		if tc.request {
+			ctx = WithClipboardPull(ctx)
+		}
+		raw, err := (SendBatchOptions{}).fileStart(ctx, FileStartMeta{Kind: tc.kind, SyncSource: tc.source, BatchTotal: 1})
+		var got map[string]any
+		if err != nil || json.Unmarshal(raw, &got) != nil || got["sync_source"] != tc.source {
+			t.Fatal("bad FILE_START", err)
+		}
+		if v, present := got["explicit_pull"]; present != tc.tag || present && v != true {
+			t.Fatalf("unexpected explicit_pull for %+v", tc)
+		}
+	}
+}
+
 func TestWireKeyAndPunchVectors(t *testing.T) {
 	const token = "test-cluster-token-0123456789abcdef"
 	const sessionID = "p2p_0123456789abcdef"

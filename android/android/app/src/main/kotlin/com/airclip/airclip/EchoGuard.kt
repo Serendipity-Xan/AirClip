@@ -66,10 +66,22 @@ object EchoGuard {
         prefs?.setLastSyncedClipHash(hash)
     }
 
-    /**
-     * Record text that originated from a remote device (or was copied from AirClip history)
-     * right before writing it to Android's ClipboardManager.
-     */
+    // Only automatic clipboard deliveries may skip the write. A failed write throws
+    // before changing either the in-memory cursor or its persisted counterpart.
+    internal fun applyRemoteText(
+        text: String,
+        prefs: AirClipPrefs?,
+        syncSource: String,
+        explicitPull: Boolean,
+        write: () -> Unit
+    ): Boolean {
+        val duplicate = !explicitPull && syncSource == "clipboard" && isAlreadySynced(text, prefs)
+        if (!duplicate) write()
+        recordRemoteClipboard(text, prefs = prefs)
+        return !duplicate
+    }
+
+    /** Record a successful clipboard write or refresh the echo window of a duplicate. */
     fun recordRemoteClipboard(
         text: String,
         nowMs: Long = System.currentTimeMillis(),

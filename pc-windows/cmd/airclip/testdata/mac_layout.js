@@ -346,6 +346,25 @@
     assert(modals.map(m => m.value).join() === 'true,false', 'modal drag protection');
     click('target'); click('default', '[data-id=two]'); expect('default', 'two');
     click('default', '[data-id=""]'); expect('default'); click('close');
+    const phones = [{...device,canPull:true}, {...device,id:'and-other',canPull:true,available:false,serverOnline:true},
+      {...device,id:'hidden',canPull:true,hidden:true}, {...device,id:'blocked',canPull:false},
+      {...device,id:'and-pc',platform:'windows',canPull:true}, {...device,id:'away',available:false,keep:true,canPull:true}];
+    update({devices:phones,target:''});
+    click('choosePhone');
+    assert(!requests.length && find('dialog').innerText.includes('前台') &&
+      document.querySelectorAll('dialog [data-action=pullPhone]').length === 2, 'pull must require an explicit visible Android');
+    update({devices:phones.filter(d => d.id !== 'and-other'),target:''});
+    assert(!find('dialog [data-id=and-other]') && !requests.length, 'stale phone still available');
+    update({devices:phones,target:''});
+    click('pullPhone','[data-id=and-other]');
+    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch, 'unbound phone request');
+    expect('pullPhone','and-other');
+    update({devices:phones,phonePullBusy:true});
+    assert(button('choosePhone').disabled, 'duplicate pull enabled');
+    update({devices:phones}); click('choosePhone');
+    update({devices:phones,network:{...network,session:'102'}});
+    assert(!find('dialog').open && !requests.length, 'phone chooser survived a different session');
+    update();
     const invite = {id:'invite-a',device:'phone',target:'and-123456',batch:'group',kind:'file',name:'<img id="unsafe">.pdf',
       size:2048,index:0,total:3,route:'stream'};
     const invitationState = {tasks:[],records:[],relayInvites:[invite]};

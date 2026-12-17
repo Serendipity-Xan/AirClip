@@ -3,6 +3,7 @@
 package clipboard
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -28,6 +29,7 @@ const (
 var (
 	user32                         = windows.NewLazySystemDLL("user32.dll")
 	kernel32                       = windows.NewLazySystemDLL("kernel32.dll")
+	procGetClipboardSequence       = user32.NewProc("GetClipboardSequenceNumber")
 	procOpenClipboard              = user32.NewProc("OpenClipboard")
 	procEmptyClipboard             = user32.NewProc("EmptyClipboard")
 	procSetClipboardData           = user32.NewProc("SetClipboardData")
@@ -166,7 +168,30 @@ func readClipboardBytes(format uintptr) ([]byte, error) {
 	return buf, nil
 }
 
+var ErrClipboardChanged = errors.New("本机剪贴板已有新内容，未覆盖")
+
+func (w *WinClipboard) Sequence() uint32 {
+	seq, _, _ := procGetClipboardSequence.Call()
+	return uint32(seq)
+}
+
+func (w *WinClipboard) WriteTextIfCurrent(text string, revision uint32) error {
+	return w.setBytesIfCurrent(cfUnicodeText, EncodeUTF16LE(text), &revision)
+}
+
+func (w *WinClipboard) WriteImageIfCurrent(data []byte, revision uint32) error {
+	dib, err := EncodeDIB(data)
+	if err != nil {
+		return err
+	}
+	return w.setBytesIfCurrent(cfDIB, dib, &revision)
+}
+
 func (w *WinClipboard) setClipboardBytes(format uintptr, data []byte) error {
+	return w.setBytesIfCurrent(format, data, nil)
+}
+
+func (w *WinClipboard) setBytesIfCurrent(format uintptr, data []byte, revision *uint32) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -179,8 +204,9 @@ func (w *WinClipboard) setClipboardBytes(format uintptr, data []byte) error {
 	}
 	defer procCloseClipboard.Call()
 
-	if r, _, err := procEmptyClipboard.Call(); r == 0 {
-		return fmt.Errorf("EmptyClipboard failed: %w", err)
+	// Compare while holding the OS clipboard, after retrying OpenClipboard.
+	if revision != nil && w.Sequence() != *revision {
+		return ErrClipboardChanged
 	}
 
 	hMem, _, err := procGlobalAlloc.Call(uintptr(gmemMoveable|gmemZeroInit), uintptr(len(data)))
@@ -199,6 +225,10 @@ func (w *WinClipboard) setClipboardBytes(format uintptr, data []byte) error {
 	}
 	procGlobalUnlock.Call(hMem)
 
+	if r, _, err := procEmptyClipboard.Call(); r == 0 {
+		procGlobalFree.Call(hMem)
+		return fmt.Errorf("EmptyClipboard failed: %w", err)
+	}
 	r, _, err := procSetClipboardData.Call(format, hMem)
 	if r == 0 {
 		// System only takes ownership when SetClipboardData succeeds.

@@ -37,10 +37,13 @@ internal class RelayDownload<T : Any>(private val size: Long, private val file: 
     }
 
     init { require(size > 0) }
+    // The checkpoint, not the HTTP attempt, owns the server's claim. Never persist it.
+    val pullId = AirClipNet.randomHex(16)
     private val count = 1 + (size - 1) / CHUNK
     private var written = 0L
     private var confirmed = 0L
     private var published: T? = null
+    val hasPublished get() = published != null
     val position get() = offset(confirmed)
     private fun offset(index: Long) = if (index == count) size else index * CHUNK
     private sealed class Event {

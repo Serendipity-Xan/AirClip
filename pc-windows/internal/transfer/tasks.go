@@ -194,6 +194,11 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 	}
 	t.cleanup = nil
 	t.v.Receipt = receipt
+	// Publish the actual per-item route together with completion. A stream
+	// can end in authorized offline storage. Route() would reset byte counts.
+	if t.v.Sending && receipt.Mode != "" {
+		t.v.Route = receipt.Mode
+	}
 	t.local = Done
 	t.releaseGroup()
 	t.v.Finished = time.Now()

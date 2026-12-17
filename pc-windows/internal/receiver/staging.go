@@ -144,6 +144,12 @@ func (c *CacheManager) PruneStaging(days, mb int, now time.Time) (CleanupStats, 
 		if !expired && !over && (days != 0 || mb != 0) {
 			break
 		}
+		if c.BeforePrune != nil {
+			if err := c.BeforePrune(); err != nil {
+				failures = append(failures, err)
+				break
+			}
+		}
 		if err := root.RemoveAll(run.path); err != nil {
 			failures = append(failures, err)
 			// The directory may be partially removed. Do not evict newer

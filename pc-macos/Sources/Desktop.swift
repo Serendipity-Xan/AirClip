@@ -146,7 +146,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qrReady,
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
                 "theme": theme, "accent": airClipAccentKey(),
-                "devices": devices.rows, "defaultTarget": devices.preferred,
+                "devices": devices.rows, "defaultTarget": devices.preferred, "phonePullBusy": phonePull != nil,
                 "relayInvites": relayInvites.map(\.row),
                 "relayOutgoing": (relayOutgoing ?? []).map(\.row), "outgoingLoaded": relayOutgoing != nil,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
@@ -268,6 +268,14 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "server", "disconnect", "reconnect", "lanOnly", "threads", "route", "resolve", "address", "limits", "rename", "alias",
              "showToken", "generateToken", "vpsGet", "vpsSet":
             networkAction(op, id, value, request)
+        case "pullPhone":
+            guard loaded, phonePull == nil else { return }
+            guard let command = phoneCommand(id, request: request, board: .general) else {
+                report("手机或连接已变化，请重新选择。", error: true, notify: false)
+                return
+            }
+            core.send(command)
+            report("正在拉取剪贴板，请保持手机 AirClip 在前台。")
         case "picker", "push":
             guard id == devices.destination?.id else { offline(); return }
             if op == "picker" { sendFiles() } else { sendClipboard() }

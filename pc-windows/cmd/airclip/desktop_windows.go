@@ -3,6 +3,7 @@ package main
 import (
 	"airclip/pc-windows/assets"
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/receiver"
 	"airclip/pc-windows/internal/tray"
 	"airclip/pc-windows/internal/version"
 	"context"
@@ -56,9 +57,12 @@ type response struct {
 }
 type desktop struct {
 	sync.Mutex
+	cache  *receiver.Staging
 	active bool
 	page   string
 	handle func(command) (any, error)
+	sends  *windowsSends
+	phone  desktopPhonePull
 }
 
 func (d *desktop) open(ctx context.Context, page string) {
@@ -100,7 +104,7 @@ func (d *desktop) open(ctx context.Context, page string) {
 				break
 			}
 			wg.Add(1)
-			go func(req command) {
+			reply := func(req command) {
 				defer wg.Done()
 				v, e := d.handle(req)
 				res := response{Seq: req.Seq, Data: v}
@@ -110,8 +114,16 @@ func (d *desktop) open(ctx context.Context, page string) {
 				writeMu.Lock()
 				_ = enc.Encode(res)
 				writeMu.Unlock()
-			}(req)
+			}
+			// Register pulls in pipe order before EOF can close the session.
+			// Network work runs asynchronously in desktopPhonePull.start.
+			if req.Action == "pullPhone" || req.Action == "cancelPhone" {
+				reply(req)
+			} else {
+				go reply(req)
+			}
 		}
+		d.phone.stop(0)
 		wg.Wait()
 		if child.Wait() != nil && ctx.Err() == nil {
 			tray.ShowMessageBox("AirClip", "无法启动桌面窗口，请检查 Microsoft Edge WebView2 运行时。托盘仍可使用。", true)
@@ -231,13 +243,13 @@ func runDesktop() {
 		}
 		return res.Data, nil
 	}
-	var selected string
+	var selected command
 	var picking bool
-	submit := func(id string, paths []string) {
+	submit := func(selection command, paths []string) {
 		if len(paths) == 0 {
 			return
 		}
-		_, err := request(command{Action: "drop", ID: id, Files: paths})
+		_, err := request(command{Action: "drop", ID: selection.ID, Version: selection.Version, Value: selection.Value, Files: paths})
 		if err != nil {
 			tray.ShowMessageBox("AirClip", err.Error(), true)
 		} else {
@@ -269,12 +281,12 @@ func runDesktop() {
 						tray.ShowMessageBox("AirClip", err.Error(), true)
 						return
 					}
-					submit(q.ID, paths)
+					submit(q, paths)
 				})
 			}
 			return nil, nil
 		case "rect":
-			selected = q.ID
+			selected = q
 			r := q.Rect
 			if r[2] <= 0 || r[3] <= 0 {
 				uiUser.NewProc("ShowWindow").Call(drop, 0)

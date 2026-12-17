@@ -561,7 +561,7 @@ object AirClipNet {
                     val devices = mutableListOf<DeviceInfo>()
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
-                        val d = DeviceInfo.fromJson(obj)
+                        val d = DeviceInfo.fromJson(obj, fallbackPlatform = "")
                         if (d.deviceId.isNotBlank()) devices.add(d)
                     }
                     Result.success(Pair(devices, elapsedMs))
@@ -739,7 +739,7 @@ object AirClipNet {
                 discovered[deviceId] = DeviceInfo(
                     deviceId = deviceId,
                     name = json.optString("name", "局域网设备").ifBlank { "局域网设备" },
-                    platform = json.optString("platform", "windows").ifBlank { "windows" },
+                    platform = DeviceInfo.advertisedPlatform(json).ifBlank { existing?.platform.orEmpty() },
                     online = true,
                     lanAddrs = mergedAddrs,
                     lanCertFp = lanCertFp,
@@ -777,8 +777,8 @@ object AirClipNet {
     }
 
     fun probeAndRefreshAll(prefs: AirClipPrefs): RefreshSummary {
-        val config = prefs.loadConfig()
-        val cachedById = prefs.getCachedDevices().groupBy { it.deviceId }.mapValues { (_, entries) ->
+        val (config, cached) = synchronized(Routes) { prefs.loadConfig() to prefs.getCachedDevices() }
+        val cachedById = cached.groupBy { it.deviceId }.mapValues { (_, entries) ->
             entries.last().copy(lanAddrs = entries.flatMap { it.lanAddrs }.distinct())
         }
 
@@ -802,7 +802,10 @@ object AirClipNet {
                     val prev = mergedById[d.deviceId] ?: cachedById[d.deviceId]
                     val mergedAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct()
                     val fp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() }
-                    mergedById[d.deviceId] = d.copy(lanAddrs = mergedAddrs, lanCertFp = fp)
+                    mergedById[d.deviceId] = d.copy(
+                        platform = DeviceInfo.resolvePlatform(d.platform, prev),
+                        lanAddrs = mergedAddrs, lanCertFp = fp
+                    )
                 }
             } else {
                 vpsError = regResult.exceptionOrNull()?.message ?: "无法连接公网服务端"
@@ -830,17 +833,7 @@ object AirClipNet {
         for (u in udpDevices) {
             if (u.deviceId == config.deviceId) continue
             val existing = mergedById[u.deviceId] ?: cachedById[u.deviceId]
-            if (existing != null) {
-                mergedById[u.deviceId] = existing.copy(
-                    name = u.name.ifBlank { existing.name },
-                    online = true,
-                    lanAddrs = (u.lanAddrs + existing.lanAddrs).distinct(),
-                    lanCertFp = u.lanCertFp.ifBlank { existing.lanCertFp },
-                    lastSeen = u.lastSeen
-                )
-            } else {
-                mergedById[u.deviceId] = u
-            }
+            mergedById[u.deviceId] = u.mergeUdp(existing)
         }
 
         // 4. Even peers with LAN file transfer disabled can exchange settings.
@@ -889,8 +882,11 @@ object AirClipNet {
             }
         }
 
-        prefs.saveCachedDevices(probedDevices)
-        probedDevices.filter { it.lanReachable }.forEach { Routes.syncLan(prefs, it, it.bestLanAddr) }
+        if (prefs.saveCachedDevices(probedDevices, config.connectionEpoch)) {
+            probedDevices.filter { it.lanReachable }.forEach {
+                Routes.syncLan(prefs, it, it.bestLanAddr, config.connectionEpoch)
+            }
+        }
 
         val candidates=prefs.candidates(probedDevices,config)
 
@@ -925,7 +921,7 @@ object AirClipNet {
             )
         }
         return streamPushOkHttp(
-            client = lanClient,
+            client = lanClient.forSend(),
             urlStr = "https://$cleanAddr/api/v1/lan/push",
             token = token,
             req = req,
@@ -1088,9 +1084,9 @@ object AirClipNet {
             val completeReq = Request.Builder()
                 .url("$baseUrl/api/v1/lan/multipart/$encodedTrId/complete")
                 .header("Authorization", "Bearer $token")
-                .post(ByteArray(0).toRequestBody(null))
+                .post(EmptySendBody)
                 .build()
-            lanClient.newCall(completeReq).execute().use { resp ->
+            lanClient.forSend().newCall(completeReq).execute().use { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
                 if (code in 200..299) {
@@ -1113,7 +1109,7 @@ object AirClipNet {
                         bytesTransferred = bytesSent.get(),
                         errorCode = errCode,
                         errorMessage = mapProtocolError(code, errCode, rawErr),
-                        networkFailure = code >= 500
+                        networkFailure = false
                     )
                 }
             }
@@ -1123,8 +1119,8 @@ object AirClipNet {
                 httpCode = -1,
                 mode = "failed",
                 bytesTransferred = bytesSent.get(),
-                errorMessage = e.message ?: "提交局域网并发分片失败",
-                networkFailure = true
+                errorMessage = "局域网提交回执不明，请核对接收结果，未自动重投",
+                networkFailure = false
             )
         }
     }
@@ -1219,35 +1215,11 @@ object AirClipNet {
         )
     }
 
-    private fun streamPushRelayLegacy(
-        serverUrl: String,
-        token: String,
-        req: PushItemRequest,
-        streamProvider: () -> InputStream,
-        onProgress: (bytesSent: Long) -> Unit
-    ): PushItemResult {
-        val base = serverUrl.trim().trimEnd('/')
-        if (base.isEmpty()) {
-            return PushItemResult(
-                ok = false,
-                httpCode = -1,
-                mode = "failed",
-                bytesTransferred = 0L,
-                errorMessage = "未配置公网服务器地址",
-                networkFailure = true
-            )
-        }
-        return streamPushRelayOkHttp(
-            urlStr = "$base/api/v1/relay/push",
-            token = token,
-            req = req,
-            streamProvider = streamProvider,
-            onProgress = onProgress
-        )
-    }
+    private val sendClient by lazy { relayHttpClient.forSend() }
+    private val chunkClient by lazy { multipartHttp1Client.forSend() }
 
     /** Always negotiate online files, including a single block or a single worker. */
-    fun streamPushRelaySmart(
+    internal fun streamPushRelaySmart(
         serverUrl: String,
         token: String,
         req: PushItemRequest,
@@ -1255,18 +1227,33 @@ object AirClipNet {
         maxWorkers: Int = MULTIPART_DEFAULT_WORKERS,
         enabled: () -> Boolean = { true },
         resumeId: String? = null,
+        consent: SendWindow? = null,
+        cleanupAllowed: () -> Boolean = enabled,
         onProgress: (bytesSent: Long) -> Unit
     ): PushItemResult {
         val base = serverUrl.trim().trimEnd('/')
-        if (resumeId != null || (base.isNotEmpty() && req.size > 0 && !req.kind.equals("text", true))) {
-            RelayV2Sender(base, token, req, streamProvider, maxWorkers, enabled, onProgress,
-                TransferTasks.get(req), relayHttpClient, multipartHttp1Client).send(resumeId)?.let { return it }
+        val task = TransferTasks.get(req)
+        fun current() = enabled() && task?.active != false && consent?.permits(req) != false
+        if (base.isEmpty() || !current() || (resumeId == null && consent?.claim(req) == false)) {
+            return PushItemResult(false, -1, "failed", 0, errorMessage = "发送授权已失效")
         }
-        if (!enabled()) return PushItemResult(false, -1, "failed", 0, errorMessage = "中转已关闭或连接配置已更改")
+        val permit = try {
+            if (resumeId == null) RelayPermit.request(sendClient, base, token, req, consent != null, ::current) else null
+        } catch (_: RelayPermit.Offline) {
+            return PushItemResult(false, 409, "failed", 0, "PREFLIGHT_OFFLINE", "目标设备已离线，未上传")
+        } catch (_: Exception) {
+            return PushItemResult(false, -1, "failed", 0, "PERMIT_REQUIRED", "中转预检失败，未上传。请检查授权和服务器版本")
+        }
+        if (resumeId != null || (req.size > 0 && !req.kind.equals("text", true))) {
+            RelayV2Sender(base, token, req, streamProvider, maxWorkers, ::current, onProgress,
+                task, sendClient, chunkClient, cleanupAllowed = cleanupAllowed).send(resumeId, permit)?.let { return it }
+        }
+        if (permit == null || !current()) return PushItemResult(false, -1, "failed", 0, errorMessage = "中转授权已失效")
         return if (shouldUseMultipart(req.size, maxWorkers, req.kind)) {
-            streamPushRelayMultipartLegacy(serverUrl, token, req, streamProvider, maxWorkers, onProgress)
+            streamPushRelayMultipartLegacy(base, token, req, streamProvider, maxWorkers, permit, onProgress)
         } else {
-            streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
+            streamPushOkHttp(sendClient, "$base/api/v1/relay/push", token, req, "stream", STREAM_BUFFER_SIZE,
+                streamProvider, onProgress, permit)
         }
     }
 
@@ -1284,7 +1271,8 @@ object AirClipNet {
         token: String,
         req: PushItemRequest,
         streamProvider: () -> InputStream,
-        maxWorkers: Int = MULTIPART_DEFAULT_WORKERS,
+        maxWorkers: Int,
+        permit: RelayPermit,
         onProgress: (bytesSent: Long) -> Unit
     ): PushItemResult {
         val base = serverUrl.trim().trimEnd('/')
@@ -1298,9 +1286,7 @@ object AirClipNet {
                 networkFailure = true
             )
         }
-        if (!shouldUseMultipart(req.size, maxWorkers, req.kind)) {
-            return streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
-        }
+
 
         val initialChunkSize = MULTIPART_CHUNK_SIZE
         val initialChunkCount = ((req.size + initialChunkSize - 1L) / initialChunkSize).toInt().coerceAtLeast(1)
@@ -1308,7 +1294,7 @@ object AirClipNet {
         // Step 1: POST /api/v1/relay/multipart/init (handles 409 TARGET_OFFLINE_TOO_LARGE before reading 1 byte!)
         val initReqBuilder = Request.Builder()
             .url("$base/api/v1/relay/multipart/init")
-            .post(ByteArray(0).toRequestBody(null))
+            .post(EmptySendBody)
         applyAirClipHeaders(initReqBuilder, token, req)
         initReqBuilder.header("X-AirClip-Chunk-Size", initialChunkSize.toString())
         initReqBuilder.header("X-AirClip-Chunk-Count", initialChunkCount.toString())
@@ -1318,35 +1304,34 @@ object AirClipNet {
         val chunkSize: Int
         val chunkCount: Int
         try {
-            relayHttpClient.newCall(initReqBuilder.build()).execute().use { resp ->
+            permit.attach(initReqBuilder)
+            sendClient.newCall(initReqBuilder.build()).execute().use { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
                 if (code !in 200..299) {
                     val json = runCatching { JSONObject(respBody) }.getOrNull()
                     val errCode = json?.optString("code", "").orEmpty().ifBlank { null }
-                    val rawErr = json?.optString("error", "").orEmpty().ifBlank { null }
-                    // Backward compatibility: if server hasn't been upgraded to v1.2 multipart route (plain 404), fall back
-                    if (code == 404 && errCode != "TARGET_NOT_FOUND") {
-                        return streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
-                    }
                     return PushItemResult(
                         ok = false,
                         httpCode = code,
                         mode = "failed",
                         bytesTransferred = 0L,
                         errorCode = errCode,
-                        errorMessage = mapProtocolError(code, errCode, rawErr),
+                        errorMessage = mapProtocolError(code, errCode, null),
                         networkFailure = false
                     )
                 }
                 val json = JSONObject(respBody)
                 transferId = json.optString("transfer_id", "").trim()
-                if (transferId.isEmpty()) {
-                    return streamPushRelayLegacy(serverUrl, token, req, streamProvider, onProgress)
+                initMode = json.getString("mode")
+                chunkSize = json.getInt("chunk_size")
+                chunkCount = json.getInt("chunk_count")
+                check(code == 200 && json.opt("ok") == true && transferId.matches(Regex("[a-zA-Z0-9_-]+")) &&
+                    (initMode == "stream" || (permit.storage && initMode == "offline")) &&
+                    chunkSize in 65536..2097152 && chunkCount.toLong() == (req.size - 1) / chunkSize + 1) {
+                    "分片初始化回执不明，已停止发送"
                 }
-                initMode = json.optString("mode", "stream").ifBlank { "stream" }
-                chunkSize = json.optInt("chunk_size", initialChunkSize).coerceIn(65536, 2097152)
-                chunkCount = json.optInt("chunk_count", initialChunkCount).coerceAtLeast(1)
+                permit.verify()
             }
         } catch (e: Exception) {
             return PushItemResult(
@@ -1354,7 +1339,7 @@ object AirClipNet {
                 httpCode = -1,
                 mode = "failed",
                 bytesTransferred = 0L,
-                errorMessage = e.message ?: "初始化多路分片上传失败",
+                errorMessage = "分片初始化未确认，未自动重投",
                 networkFailure = true
             )
         }
@@ -1382,7 +1367,8 @@ object AirClipNet {
                             encodedTransferId = encodedTrId,
                             token = token,
                             chunkIndex = job.index,
-                            chunkBytes = job.bytes
+                            chunkBytes = job.bytes,
+                            permit = permit
                         )
                         if (!chunkRes.ok) {
                             abortFailure.compareAndSet(null, chunkRes)
@@ -1412,6 +1398,7 @@ object AirClipNet {
         var producedChunks = 0
         var totalBytesRead = 0L
         try {
+            permit.verify()
             streamProvider().use { rawIn ->
                 val bufferedIn = if (rawIn is BufferedInputStream || rawIn is ByteArrayInputStream) {
                     rawIn
@@ -1423,6 +1410,7 @@ object AirClipNet {
                     var offset = 0
                     while (offset < chunkSize) {
                         TransferTasks.get(req)?.await()
+                        permit.verify()
                         val n = bufferedIn.read(buf, offset, chunkSize - offset)
                         if (n == -1) break
                         offset += n
@@ -1433,7 +1421,7 @@ object AirClipNet {
                     producedChunks += 1
                     totalBytesRead += offset
 
-                    if (chunkIndex >= chunkCount) {
+                    if (chunkIndex >= chunkCount || totalBytesRead > req.size) {
                         abortFailure.compareAndSet(
                             null,
                             PushItemResult(
@@ -1471,8 +1459,8 @@ object AirClipNet {
                 queue.clear()
             }
             repeat(workerCount) {
-                while (!queue.offer(poison, 200, TimeUnit.MILLISECONDS)) {
-                    if (abortFailure.get() != null) queue.clear()
+                while (workersDone.count > 0 && !queue.offer(poison, 200, TimeUnit.MILLISECONDS)) {
+                    // Never discard a previous worker's stop marker.
                 }
             }
             runCatching { workersDone.await(180, TimeUnit.SECONDS) }
@@ -1481,9 +1469,8 @@ object AirClipNet {
 
         abortFailure.get()?.let { return it }
 
-        if (producedChunks != chunkCount) {
-            // Stream ended shorter than declared ContentResolver size — retry cleanly via single-stream push
-            return streamPushRelayLegacy(serverUrl, token, req.copy(size = -1L), streamProvider, onProgress)
+        if (producedChunks != chunkCount || totalBytesRead != req.size || bytesAcked.get() != req.size) {
+            return PushItemResult(false, -1, "failed", bytesAcked.get(), errorMessage = "文件大小变化，已停止发送")
         }
 
         // Step 3: POST /api/v1/relay/multipart/{transfer_id}/complete
@@ -1492,33 +1479,14 @@ object AirClipNet {
             val completeReq = Request.Builder()
                 .url("$base/api/v1/relay/multipart/$encodedTrId/complete")
                 .header("Authorization", "Bearer $token")
-                .post(ByteArray(0).toRequestBody(null))
+                .post(EmptySendBody)
                 .build()
-            relayHttpClient.newCall(completeReq).execute().use { resp ->
+            permit.verify()
+            sendClient.newCall(completeReq).execute().use { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
                 when (code) {
-                    200 -> {
-                        val json = runCatching { JSONObject(respBody) }.getOrNull()
-                        val mode = json?.optString("mode", initMode).orEmpty().ifBlank { initMode }
-                        val serverBytes = json?.optLong("bytes", totalBytesRead) ?: totalBytesRead
-                        PushItemResult(
-                            ok = true,
-                            httpCode = code,
-                            mode = mode,
-                            bytesTransferred = if (serverBytes > 0) serverBytes else totalBytesRead
-                        )
-                    }
-                    202 -> {
-                        val json = runCatching { JSONObject(respBody) }.getOrNull()
-                        val serverBytes = json?.optLong("bytes", totalBytesRead) ?: totalBytesRead
-                        PushItemResult(
-                            ok = true,
-                            httpCode = code,
-                            mode = "offline",
-                            bytesTransferred = if (serverBytes > 0) serverBytes else totalBytesRead
-                        )
-                    }
+                    200, 202 -> relayReceipt(code, respBody, totalBytesRead, permit.storage, transferId)
                     else -> {
                         val json = runCatching { JSONObject(respBody) }.getOrNull()
                         val errCode = json?.optString("code", "").orEmpty().ifBlank { null }
@@ -1552,7 +1520,8 @@ object AirClipNet {
         encodedTransferId: String,
         token: String,
         chunkIndex: Int,
-        chunkBytes: ByteArray
+        chunkBytes: ByteArray,
+        permit: RelayPermit
     ): PushItemResult {
         val url = "$baseUrl/api/v1/relay/multipart/$encodedTransferId/$chunkIndex"
         var lastError: PushItemResult? = null
@@ -1563,16 +1532,17 @@ object AirClipNet {
                     .header("Authorization", "Bearer $token")
                     .put(chunkBytes.toRequestBody(octetStreamMediaType))
                     .build()
-                multipartHttp1Client.newCall(req).execute().use { resp ->
+                permit.verify()
+                chunkClient.newCall(req).execute().use { resp ->
                     val code = resp.code
                     val body = resp.body?.string().orEmpty()
                     if (code in 200..299) {
-                        return PushItemResult(
-                            ok = true,
-                            httpCode = code,
-                            mode = "stream",
-                            bytesTransferred = chunkBytes.size.toLong()
-                        )
+                        val ack = runCatching { JSONObject(body) }.getOrNull()
+                        if (code != 200 || ack?.opt("ok") != true || ack.optInt("chunk_index", -1) != chunkIndex ||
+                            ack.optInt("bytes", -1) != chunkBytes.size) {
+                            return PushItemResult(false, code, "failed", 0, errorMessage = "分片回执不明，已停止发送")
+                        }
+                        return PushItemResult(true, code, "stream", chunkBytes.size.toLong())
                     }
                     val json = runCatching { JSONObject(body) }.getOrNull()
                     val errCode = json?.optString("code", "").orEmpty().ifBlank { null }
@@ -1627,24 +1597,6 @@ object AirClipNet {
         builder.header("X-AirClip-Sync-Source", req.syncSource.ifBlank { "share" })
     }
 
-    private fun streamPushRelayOkHttp(
-        urlStr: String,
-        token: String,
-        req: PushItemRequest,
-        streamProvider: () -> InputStream,
-        onProgress: (bytesSent: Long) -> Unit
-    ): PushItemResult {
-        return streamPushOkHttp(
-            client = relayHttpClient,
-            urlStr = urlStr,
-            token = token,
-            req = req,
-            defaultSuccessMode = "stream",
-            bufferSize = STREAM_BUFFER_SIZE,
-            streamProvider = streamProvider,
-            onProgress = onProgress
-        )
-    }
 
     private fun streamPushOkHttp(
         client: OkHttpClient,
@@ -1654,8 +1606,10 @@ object AirClipNet {
         defaultSuccessMode: String,
         bufferSize: Int,
         streamProvider: () -> InputStream,
-        onProgress: (bytesSent: Long) -> Unit
+        onProgress: (bytesSent: Long) -> Unit,
+        permit: RelayPermit? = null
     ): PushItemResult {
+        val started = java.util.concurrent.atomic.AtomicBoolean()
         val bytesWritten = AtomicLong(0L)
         val mime = req.mimeType.ifBlank { "application/octet-stream" }
         val mediaType = runCatching { mime.toMediaType() }.getOrDefault(octetStreamMediaType)
@@ -1666,6 +1620,8 @@ object AirClipNet {
             override fun isOneShot(): Boolean = true
 
             override fun writeTo(sink: BufferedSink) {
+                permit?.verify()
+                started.set(true)
                 val buffer = ByteArray(bufferSize)
                 var written = 0L
                 streamProvider().use { rawIn ->
@@ -1676,8 +1632,10 @@ object AirClipNet {
                     }
                     while (true) {
                         TransferTasks.get(req)?.await()
+                        permit?.verify()
                         val read = bufferedIn.read(buffer)
                         if (read == -1) break
+                        permit?.verify()
                         sink.write(buffer, 0, read)
                         written += read
                         bytesWritten.set(written)
@@ -1694,10 +1652,12 @@ object AirClipNet {
         applyAirClipHeaders(reqBuilder, token, req)
 
         return try {
+            permit?.attach(reqBuilder)
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
                 val written = bytesWritten.get()
+                if (permit != null && code in 200..299) return relayReceipt(code, respBody, written, permit.storage)
                 when (code) {
                     200 -> {
                         val json = runCatching { JSONObject(respBody) }.getOrNull()
@@ -1742,8 +1702,8 @@ object AirClipNet {
                 httpCode = -1,
                 mode = "failed",
                 bytesTransferred = bytesWritten.get(),
-                errorMessage = e.message ?: "网络连接中断",
-                networkFailure = true
+                errorMessage = if (started.get()) "发送回执不明，请核对接收结果，未自动重投" else "连接失败或授权已失效",
+                networkFailure = !started.get()
             )
         }
     }
@@ -1879,8 +1839,11 @@ object AirClipNet {
 
     private fun mapProtocolError(httpCode: Int, code: String?, rawErr: String?): String {
         return when {
-            code == "TARGET_OFFLINE_TOO_LARGE" || httpCode == 409 ->
-                "目标电脑离线，超过 50MB 的文件不暂存服务器"
+            code == "DELIVERY_UNCONFIRMED" -> "交付回执不明，请核对收件端，未自动重投"
+            code == "STORAGE_CONSENT_REQUIRED" -> "中转许可无效或已过期"
+            code == "TARGET_OFFLINE_TOO_LARGE" -> "超过服务器单项暂存上限"
+            code == "TARGET_OFFLINE" -> "目标设备已离线"
+            httpCode == 409 -> "传输被拒绝，请核对设备和通道状态"
             code == "TARGET_NOT_FOUND" || httpCode == 404 ->
                 "目标设备未注册或不存在"
             code == "OFFLINE_QUOTA_FULL" || httpCode == 507 ->
@@ -1889,7 +1852,7 @@ object AirClipNet {
                 "目标电脑响应超时（20秒内未拉取）"
             httpCode == 401 || httpCode == 403 ->
                 "密钥鉴权失败，请重新核对 Token"
-            !rawErr.isNullOrBlank() -> rawErr
+            !rawErr.isNullOrBlank() && !Regex("[0-9a-fA-F]{64}").containsMatchIn(rawErr) -> rawErr
             else -> "上传失败 (HTTP $httpCode)"
         }
     }
@@ -1959,138 +1922,39 @@ object AirClipNet {
         val base = serverUrl.trim().trimEnd('/')
         if (base.isEmpty()) return Result.failure(IllegalStateException("未配置服务器地址"))
         if (token.isBlank()) return Result.failure(IllegalStateException("未配置集群密钥"))
-        if(!Routes.accept(prefs.loadConfig(),meta.fromDeviceId,meta.batchId,meta.batchTotal,RELAY))return Result.failure(IllegalStateException("该设备已关闭公网中转"))
+        val epoch = prefs.loadConfig().connectionEpoch
+        fun allowed() = prefs.loadConfig().let { it.connectionEpoch == epoch && RelayReceiverV2.allowed(it, base, token, meta) }
+        if (!allowed()) return Result.failure(IllegalStateException("中转已关闭或接收设备不匹配"))
         val transferId = meta.transferId.trim()
         if (transferId.isEmpty()) return Result.failure(IllegalArgumentException("transfer_id 为空"))
 
         if (meta.relayVersion != 1) {
-            return RelayReceiverV2.receive(context, prefs, base, token, meta, postNotification)
+            return RelayReceiverV2.receive(context, prefs, base, token, meta, postNotification, epoch)
         }
 
-        if (isTransferRecentlyCompleted(transferId)) {
-            if (meta.mode.equals("offline", ignoreCase = true) || meta.mode.isBlank()) {
-                ackRelayItem(base, token, transferId)
-            }
-            return Result.success(
-                AirClipReceiverSink.ReceiveOutcome(
-                    ok = true,
-                    bytesReceived = 0L,
-                    kind = meta.kind.ifBlank { "file" },
-                    skipped = true
-                )
-            )
-        }
-
-        if (!inFlightPullIds.add(transferId)) {
-            return Result.success(
-                AirClipReceiverSink.ReceiveOutcome(
-                    ok = true,
-                    bytesReceived = 0L,
-                    kind = meta.kind.ifBlank { "file" },
-                    skipped = true
-                )
-            )
-        }
+        val key = sha256Hex(listOf(base, token, meta.toDeviceId, meta.fromDeviceId, transferId)
+            .joinToString("\u0000").toByteArray())
+        fun skipped() = Result.success(AirClipReceiverSink.ReceiveOutcome(true, 0L, meta.kind, skipped = true))
+        if (!inFlightPullIds.add(key)) return skipped()
 
         return try {
-            val encodedTrId = URLEncoder.encode(transferId, "UTF-8")
-            val req = Request.Builder()
-                .url("$base/api/v1/relay/pull/$encodedTrId")
-                .header("Authorization", "Bearer $token")
-                .get()
-                .build()
-            relayHttpClient.newCall(req).execute().use { resp ->
-                val code = resp.code
-                if (code == 409 || code == 404) {
-                    // Already being pulled by another connection or already ACKed & deleted.
-                    resp.body?.close()
-                    return Result.success(
-                        AirClipReceiverSink.ReceiveOutcome(
-                            ok = true,
-                            bytesReceived = 0L,
-                            kind = meta.kind.ifBlank { "file" },
-                            skipped = true
-                        )
-                    )
-                }
-                if (code !in 200..299) {
-                    val errBody = resp.body?.string().orEmpty()
-                    val msg = extractErrorMessage(errBody) ?: "拉取失败 (HTTP $code)"
-                    return Result.failure(IllegalStateException(msg))
-                }
-
-                val hdrFromId = resp.header("X-AirClip-From-Id")?.trim().orEmpty()
-                val hdrFromName = urlDecodeHeader(resp.header("X-AirClip-From-Name")?.trim().orEmpty())
-                val hdrBatchId = resp.header("X-AirClip-Batch-Id")?.trim().orEmpty()
-                val hdrBatchIdx = resp.header("X-AirClip-Batch-Index")?.trim()?.toIntOrNull()
-                val hdrBatchTotal = resp.header("X-AirClip-Batch-Total")?.trim()?.toIntOrNull()
-                val hdrKind = resp.header("X-AirClip-Kind")?.trim().orEmpty()
-                val hdrFilename = urlDecodeHeader(resp.header("X-AirClip-Filename")?.trim().orEmpty())
-                val hdrMime = resp.header("X-AirClip-Mime")?.trim().orEmpty()
-                    .ifBlank { resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty() }
-                val hdrSize = resp.header("X-AirClip-Size")?.trim()?.toLongOrNull()
-                val hdrSyncSource = resp.header("X-AirClip-Sync-Source")?.trim().orEmpty()
-
-                val incoming = AirClipReceiverSink.IncomingMeta(
-                    transferId = transferId,
-                    batchId = hdrBatchId.ifBlank { meta.batchId },
-                    batchIndex = hdrBatchIdx ?: meta.batchIndex,
-                    batchTotal = (hdrBatchTotal ?: meta.batchTotal).coerceAtLeast(1),
-                    fromDeviceId = hdrFromId.ifBlank { meta.fromDeviceId },
-                    fromDeviceName = hdrFromName.ifBlank { meta.fromDeviceName },
-                    kind = hdrKind.ifBlank { meta.kind },
-                    filename = hdrFilename.ifBlank { meta.filename },
-                    mimeType = hdrMime.ifBlank { meta.mimeType },
-                    size = hdrSize ?: meta.size,
-                    mode = meta.mode.ifBlank { "offline" },
-                    syncSource = hdrSyncSource.ifBlank { meta.syncSource }
-                )
-
-                val bodyStream = resp.body?.byteStream()
-                    ?: return Result.failure(IllegalStateException("拉取响应体为空"))
-                val outcome = bodyStream.use { input ->
-                    AirClipReceiverSink.receiveStream(
-                        context = context,
-                        prefs = prefs,
-                        meta = incoming,
-                        inputStream = input,
-                        postNotification = postNotification
-                    )
-                }
-                if (outcome.ok) {
-                    markTransferCompleted(transferId)
-                    Result.success(outcome)
-                } else {
-                    Result.failure(IllegalStateException(outcome.error ?: "写入本地失败"))
-                }
+            if (isTransferRecentlyCompleted(key)) return skipped()
+            val incoming = AirClipReceiverSink.IncomingMeta(transferId, meta.batchId, meta.batchIndex, meta.batchTotal,
+                meta.fromDeviceId, meta.fromDeviceName, meta.kind, meta.filename, meta.mimeType, meta.size,
+                meta.mode, meta.syncSource)
+            val outcome = RelayReadV1(relayHttpClient, base, token, meta).receive(
+                checkAllowed = { check(allowed()) { "中转配置已更改" } },
+                onSaved = { markTransferCompleted(key) }
+            ) { input ->
+                val saved = AirClipReceiverSink.receiveStream(context, prefs, incoming, input, postNotification)
+                check(TransferTasks.get(incoming)?.state != "cancelled") { "传输已取消" }
+                saved
             }
+            Result.success(outcome)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
-            inFlightPullIds.remove(transferId)
-        }
-    }
-
-    fun ackRelayItem(serverUrl: String, token: String, transferId: String): Boolean {
-        val base = serverUrl.trim().trimEnd('/')
-        if (base.isEmpty() || token.isBlank() || transferId.isBlank()) return false
-        return try {
-            val encodedTrId = URLEncoder.encode(transferId, "UTF-8")
-            val client = relayHttpClient.newBuilder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(5, TimeUnit.SECONDS)
-                .callTimeout(6, TimeUnit.SECONDS)
-                .build()
-            val req = Request.Builder()
-                .url("$base/api/v1/relay/ack/$encodedTrId")
-                .header("Authorization", "Bearer $token")
-                .delete()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                resp.code in 200..299
-            }
-        } catch (_: Exception) {
-            false
+            inFlightPullIds.remove(key)
         }
     }
 
@@ -2099,7 +1963,7 @@ object AirClipNet {
      *  - Keeps ALL files, images, videos, and explicit non-clipboard text shares intact.
      *  - Coalesces queued clipboard text items (kind=="text" && syncSource=="clipboard") so ONLY
      *    the single latest clipboard item is pulled; older superseded clipboard items are returned
-     *    in the second list to be silently ACKed without replaying stale history.
+     *    in the second list for local exclusion only. Never ACK an item we did not receive.
      */
     fun coalescePendingItems(items: List<TransferMeta>): Pair<List<TransferMeta>, List<TransferMeta>> {
         if (items.size <= 1) return Pair(items, emptyList())
@@ -2134,6 +1998,10 @@ object AirClipNet {
         }
         return Pair(toPull, staleClipboard)
     }
+
+    internal fun canReceivePending(config: AirClipConfig, item: TransferMeta) =
+        item.mode == "offline" && item.relayVersion == 1 && item.toDeviceId == config.deviceId &&
+            item.fromDeviceId.isNotBlank() && item.fromDeviceId != config.deviceId && Routes.canPull(config, item)
 
     fun pullPendingItems(
         context: Context,
@@ -2176,15 +2044,12 @@ object AirClipNet {
                 )
             }
 
-            val rawItems = pendingRes.getOrThrow().filter { Routes.canPull(config, it) }
+            val rawItems = pendingRes.getOrThrow().filter { canReceivePending(config, it) }
             if (rawItems.isEmpty()) {
                 return PullPendingSummary(ok = true, pulledCount = 0, textCount = 0, fileCount = 0)
             }
 
-            val (items, staleClipboardItems) = coalescePendingItems(rawItems)
-            for (stale in staleClipboardItems) {
-                ackRelayItem(base, config.token, stale.transferId)
-            }
+            val items = coalescePendingItems(rawItems).first
 
             var pulled = 0
             var texts = 0
@@ -2198,7 +2063,7 @@ object AirClipNet {
                     prefs = prefs,
                     serverUrl = base,
                     token = config.token,
-                    meta = item.copy(mode = item.mode.ifBlank { "offline" }),
+                    meta = item,
                     postNotification = postNotification
                 )
                 if (res.isSuccess) {
@@ -2211,7 +2076,6 @@ object AirClipNet {
                         } else {
                             files++
                         }
-                        ackRelayItem(base, config.token, item.transferId)
                     }
                 } else {
                     lastErr = res.exceptionOrNull()?.message
@@ -2335,6 +2199,12 @@ object AirClipNet {
         }
     }
 
+    // Validate the wire length before the pull result replaces it with body.size.
+    private fun readClipboardBody(conn: HttpURLConnection, kind: String): ByteArray =
+        conn.inputStream.use { input ->
+            if (kind == "text") ReceivedText.readBytes(input, conn.contentLengthLong) else input.readBytes()
+        }
+
     fun pullClipboardLan(
         lanAddr: String,
         certFp: String,
@@ -2346,6 +2216,7 @@ object AirClipNet {
         return try {
             val pinned = createPinnedTls(certFp)
             conn = (URL("https://$lanAddr/api/v1/lan/clipboard").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
+                instanceFollowRedirects = false
                 setRequestProperty("X-AirClip-From-Id",fromId)
                 sslSocketFactory = pinned.socketFactory
                 hostnameVerifier = pinned.hostnameVerifier
@@ -2369,7 +2240,7 @@ object AirClipNet {
             val msg = urlDecodeHeader(conn.getHeaderField("X-AirClip-Message").orEmpty()).ifBlank { null }
             val fromId = conn.getHeaderField("X-AirClip-From-Id")?.trim().orEmpty()
             val fromName = urlDecodeHeader(conn.getHeaderField("X-AirClip-From-Name").orEmpty())
-            val body = conn.inputStream.use { it.readBytes() }
+            val body = readClipboardBody(conn, kind)
             ClipboardPullHttpResult(
                 ok = true,
                 kind = kind,
@@ -2411,6 +2282,7 @@ object AirClipNet {
                 put("to_device_id", toDeviceId)
             }.toString().toByteArray(Charsets.UTF_8)
             conn = (URL("$base/api/v1/clipboard/pull").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
+                instanceFollowRedirects = false
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 5000
@@ -2440,7 +2312,7 @@ object AirClipNet {
             if (!allowContent && kind != "queued") {
                 return ClipboardPullHttpResult(ok = false, mode = "stream", error = "已关闭公网中转，请通过直连发送剪贴板内容")
             }
-            val body = if (allowContent) conn.inputStream.use { it.readBytes() } else ByteArray(0)
+            val body = if (allowContent) readClipboardBody(conn, kind) else ByteArray(0)
             ClipboardPullHttpResult(
                 ok = true,
                 kind = kind,

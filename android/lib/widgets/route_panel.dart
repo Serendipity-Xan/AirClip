@@ -118,7 +118,7 @@ class RoutePanel extends StatelessWidget {
               for (final (bit, title, hint) in const [
                 (1, '局域网直连', '同一局域网内的设备可直接传输文件'),
                 (2, 'P2P 直连', '服务器协助连接，文件在两端直传'),
-                (4, '公网中转', '经服务器传输，支持离线暂存'),
+                (4, '公网中转', '主动发送需逐批确认，可在线转发或离线暂存'),
               ])
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,

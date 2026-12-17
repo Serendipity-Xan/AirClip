@@ -47,10 +47,11 @@ function moveDrop() {
     rect = [x, y, Math.max(0, Math.min(innerWidth, r.right) - x), Math.max(0, Math.min(innerHeight, r.bottom) - y)]
       .map((v) => Math.round(v * devicePixelRatio));
   }
-  const sig = JSON.stringify([rect, s.target]);
+  const selection = sendTarget();
+  const sig = JSON.stringify([rect, selection]);
   if (rectSig !== sig) {
     rectSig = sig;
-    call("rect", { rect, id: s.target || "" });
+    call("rect", { rect, ...selection });
   }
 }
 $("main").onscroll = moveDrop;
@@ -103,11 +104,54 @@ function target() {
   // Match sender.ResolveTarget. The host sorts LAN and online devices first.
   return peers.length === 1 ? peers[0] : peers.find((d) => d.lan || d.online);
 }
+function sendTarget() {
+  return { id: s.target || (s.devices && target()?.id) || "", version: s.sendGroup, value: s.disconnect ? "" : s.server };
+}
+function renderSendWait(offer) {
+  const el = $("#sendWait");
+  if (!offer) {
+    if (!el.hidden) { el.hidden = true; el.replaceChildren(); delete el.dataset.offer; moveDrop(); }
+    return;
+  }
+  if (el.dataset.offer !== offer.ID) {
+    el.dataset.offer = offer.ID;
+    el.hidden = false;
+    el.innerHTML = `<div class="row"><div class="grow"><h3 class="cut">等待与 ${esc(offer.Target)} 直连</h3>
+      <p class="cut">${esc(offer.Summary)}</p></div><strong></strong></div>
+      <p>超时自动取消。${offer.CanStore ? '改用公网暂存将允许服务器保存本批内容。' : ''}</p>
+      <div class="actions"><button class="secondary">取消等待</button>${offer.CanStore ? '<button class="primary" data-store>改用公网暂存</button>' : ''}</div>`;
+    for (const button of el.querySelectorAll('button')) {
+      button.onclick = async () => {
+        for (const b of el.querySelectorAll('button')) b.disabled = true;
+        try { await call('sendChoice', { id: offer.ID, flag: button.hasAttribute('data-store') }); }
+        catch (error) { report(error); }
+        finally { await poll(); }
+      };
+    }
+    moveDrop();
+  }
+  el.querySelector('strong').textContent = `${offer.Seconds} 秒`;
+}
 function targetOptions(current, allPeers = false) {
   const peers = visible().filter((d) => allPeers || d.available);
   return `<option value="">自动选择（优先局域网）</option>` +
     (current && !peers.some((d) => d.id === current) ? `<option selected value="${esc(current)}">未发现 · ${esc(current.slice(-6))}</option>` : "") +
     peers.map((d) => `<option value="${esc(d.id)}" ${current === d.id ? "selected" : ""}>${esc(nameOf(d))} · ${esc(d.id.slice(-6))} · ${esc(d.presence)}</option>`).join("");
+}
+let phoneRequest = 0;
+function choosePhone() {
+  const phones = visible().filter(d => d.id && d.id !== s.id && /^android$/i.test(d.platform));
+  const version = s.phoneGroup, value = s.disconnect ? '' : s.server;
+  const hint = '请让手机 AirClip 保持前台。拉取的文本或图片将替换本机剪贴板内容。';
+  if (!phones.length) return modal('拉取剪贴板', `<p>未发现可用的 Android 手机，请配对后重新探测。</p><p>${hint}</p>`);
+  const options = phones.map(d => `<option value="${esc(d.id)}">${esc(nameOf(d))} · ${esc(d.id)} · ${esc(d.presence)}</option>`);
+  modal('拉取剪贴板', `<select id="phoneSource" aria-label="选择 Android 手机">
+    <option value="" disabled selected>请选择 Android 手机</option>${options.join('')}</select><p>${hint}</p>`, '拉取剪贴板', async () => {
+    const id = $('#phoneSource').value;
+    if (!id) throw Error('请选择要拉取的手机');
+    phoneRequest = await call('pullPhone', { id, version, value });
+    toast('正在拉取，请让手机 AirClip 保持前台');
+  });
 }
 function chooseTarget() {
   modal("默认发送目标", `<select aria-label="目标设备" id="target">${targetOptions(s.target, true)}</select>
@@ -199,13 +243,13 @@ function home() {
       </div>
       ${heading('发送文件', btn('pair', '扫码配对', 'pair', 'small'))}
       <div class="grid">${card('picker','folder','good','选择文件','支持多选文件')}${card('drop','upload','blue','拖到这里发送','从资源管理器拖入')}</div>
-      ${heading('剪贴板与收件', btn('keys','快捷键','key','small'))}
-      <div class="grid">${card('push','clip','purple','发送剪贴板',s.clipboardKey || '发送当前剪贴板内容')}${card('open','inbox','accent','打开接收目录',s.dir || '查看已接收文件')}</div>
+      ${heading('剪贴板', btn('keys','快捷键','key','small'))}
+      <div class="grid">${card('push','clip','purple','发送剪贴板',s.clipboardKey || '发送当前剪贴板内容')}${phoneRequest ? card('cancelPhone','close','warn','取消拉取','正在拉取手机剪贴板') : card('pullPhone','download','accent','拉取剪贴板','从 Android 手机拉取')}</div>
     </div><div>
       ${attention()}${active}
       ${heading('最近收到', btn('recent', '全部记录', 'right', 'small more'))}
       ${list(received.map(r => record(r, true)).join('') || empty('inbox', '暂无收件'))}
-      <div class="row location">${svg('folder')}<span class="grow cut selectable" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('local', '更改', '', 'small')}</div>
+      <div class="row location">${btn('open','打开接收目录','folder','small')}<span class="grow cut selectable" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('local', '更改', '', 'small')}</div>
     </div></div>`;
 }
 
@@ -216,7 +260,7 @@ function transfers() {
   if (tab === 3) {
     const rows = pending.map((r, i) => `<div class="row">${svg("timer")}<div class="grow">
       <h3 class="cut" title="${esc(r.name)}">${esc(r.name)}</h3><p>${r.expires ? new Date(r.expires * 1000).toLocaleString() + " 到期" : "等待对方接收"}</p></div>
-      ${btn("revoke" + i, "撤回", "", "danger")}</div>`).join("");
+      ${r.inFlight ? '<span>领取中</span>' : r.expires && r.expires * 1000 <= Date.now() ? '<span>已过期</span>' : btn("revoke" + i, "撤回", "", "danger")}</div>`).join("");
     return head + heading("已发送 · 等待对方接收", btn("pending", "刷新", "refresh", "small")) +
       list(rows || empty("timer", pendingStatus || "暂无待接收的文件"));
   }
@@ -247,6 +291,11 @@ async function control(action) {
   await poll();
 }
 let pendingStatus = "", requestID = 0;
+function resetPending() {
+  requestID++;
+  pending = [];
+  pendingStatus = '请点击刷新查看已发出的暂存项目';
+}
 async function loadPending() {
   const id = ++requestID;
   pending = [];
@@ -375,7 +424,7 @@ function limits() {
   modal("缓存、端口与中转并发", `<div class="fields">
     ${numeric("cacheDays", "缓存保留天数", s.cacheDays, 1, 365)}${numeric("cacheMB", "缓存上限（MiB）", s.cacheMB, 64, 102400)}
     ${numeric("lanPort", "局域网直连端口", s.lanPort, 1, 65535)}${numeric("relayThreads", "大文件并发线程数", s.relayThreads, 1, 12)}</div>
-    <p>更改端口后需要重启 AirClip。公网大文件按体积调整并发，建议上限为 6 个线程。</p>`, "保存", () => {
+    <p>缓存限制只适用于已结束的会话。保留最近一小时的缓存和所有已接收文件。更改端口后需要重启 AirClip。公网大文件建议最多使用 6 个线程。</p>`, "保存", () => {
     const values = Object.fromEntries(all("dialog input").map((input) => [input.id, input.valueAsNumber]));
     return call("limits", { value: JSON.stringify(values) });
   });
@@ -444,7 +493,7 @@ function selectTab(i) {
   detail = "";
   selected.clear();
   if (i === 1 || i === 2) lastTab = tab;
-  if (i === 3) return loadPending();
+  if (i === 3) resetPending();
   render();
 }
 function show(i, requestedTab) {
@@ -485,7 +534,14 @@ async function poll() {
       records = h.list || [];
       version = h.version;
     }
+    const changed = snapshot.server !== s.server || snapshot.disconnect !== s.disconnect || snapshot.sendGroup !== s.sendGroup;
+    if (changed) resetPending();
     s = snapshot;
+    renderSendWait(s.sendWait);
+    if (phoneRequest && s.phonePull?.ID === phoneRequest && s.phonePull.Message) {
+      phoneRequest = 0;
+      toast(s.phonePull.Message);
+    }
     appearance();
     $(".count").textContent = s.tasks?.some(needsAction) ? "!" : groups().length || "";
     $("footer").innerHTML = `<div class="row" title="${esc(s.name)} · ${serverState()}">${svg("computer")}<div class="caption grow">
@@ -497,8 +553,8 @@ async function poll() {
       await call("focus");
       if (request === "pair") await pair();
       if (request === "network") config(true);
-      if (request === "picker") await call("picker", { id: s.target || "" });
-    } else if (page !== 1 || !tab || historyChanged) render();
+      if (request === "picker") await call("picker", sendTarget());
+    } else if (page !== 1 || !tab || historyChanged || changed) render();
   } finally {
     polling = false;
     if (repoll) { repoll = false; poll(); }
@@ -549,9 +605,14 @@ async function action(a, job) {
   if (["pause", "cancel", "resume"].includes(a)) return control(a);
   if (a === "pending") return loadPending();
   if (a.startsWith("revoke")) {
-    const r = pending[+a.slice(6)];
+    const r = pending[+a.slice(6)], version = requestID;
+    if (!r || r.inFlight || (r.expires && r.expires * 1000 <= Date.now())) return;
     return modal("撤回待接收文件？", `<p>${esc(r.name)}</p><p>将从服务器移除暂存文件，保留本机原件。</p>`, "撤回", async () => {
-      pending = await call("revoke", { value: r.id }) || [];
+      if (version !== requestID) throw Error('列表已变化，请刷新');
+      const id = ++requestID;
+      const rows = await call("revoke", { value: r.id });
+      if (id !== requestID) return;
+      pending = rows || [];
       render();
     }, true);
   }
@@ -569,6 +630,11 @@ async function action(a, job) {
     const confirm = submit;
     await confirm();
     if (submit === confirm) dlg.close();
+    return poll();
+  }
+  if (a === 'pullPhone') return choosePhone();
+  if (a === 'cancelPhone') {
+    await call('cancelPhone', { version: phoneRequest });
     return poll();
   }
   if (a === "target") return chooseTarget();
@@ -614,11 +680,12 @@ async function action(a, job) {
   }
   if (a === "clean") {
     const r = await call("clean");
-    return toast(`已清理 ${bytes(r.FreedBytes)} 临时文件`);
+    return toast(`已清理 ${r.RemovedDirs} 个旧会话，释放 ${bytes(r.FreedBytes)}。保留运行中及最近一小时的缓存`);
   }
   if (a === "quit") return modal("退出 AirClip？", "<p>退出后将停止后台收发和快捷键服务。</p>", "退出", () => call("quit"), true);
   if (a === "refresh") toast("正在刷新设备");
-  if (["picker", "push", "refresh", "open", "openConfig", "dropzone"].includes(a)) return call(a, { id: s.target || "" });
+  if (a === "picker" || a === "push") return call(a, sendTarget());
+  if (["refresh", "open", "openConfig", "dropzone"].includes(a)) return call(a, { id: s.target || "" });
 }
 document.onkeydown = e => {
   if (dlg.open || e.isComposing || e.defaultPrevented) return;

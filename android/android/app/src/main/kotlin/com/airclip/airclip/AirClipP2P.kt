@@ -149,8 +149,12 @@ object AirClipP2P {
         val filename: String,
         val mimeType: String,
         val size: Long,
-        val syncSource: String = "share"
-    )
+        val syncSource: String = "share",
+        val explicitPull: Boolean = false
+    ) {
+        val explicitTextPull: Boolean get() = explicitPull && kind == "text" &&
+            syncSource == "clipboard" && batchIndex == 0 && batchTotal == 1
+    }
 
     data class BatchItem(
         val req: PushItemRequest,
@@ -600,6 +604,7 @@ object AirClipP2P {
         fromDeviceId: String,
         toDeviceId: String,
         items: List<BatchItem>,
+        setupRemainingMs: () -> Long,
         prefs: AirClipPrefs? = null,
         onStatus: (String) -> Unit = {},
         onItemProgress: (fileIdx: Int, bytesAcked: Long) -> Unit = { _, _ -> }
@@ -607,6 +612,10 @@ object AirClipP2P {
         if (items.isEmpty()) {
             return BatchSendResult(ok = true, completedCount = 0, bytesTransferred = 0L)
         }
+        // Only setup spends the original selection's budget. Once the peer is
+        // connected a large transfer may legitimately take much longer.
+        fun expired() = BatchSendResult(false, 0, 0, errorCode = "P2P_TIMEOUT", errorMessage = "等待直连已超时")
+        if (setupRemainingMs() <= 0) return expired()
         val base = serverUrl.trim().trimEnd('/')
         if (base.isEmpty() || token.isBlank()) {
             return BatchSendResult(
@@ -634,7 +643,9 @@ object AirClipP2P {
             val peer = Triple(base, fromDeviceId, toDeviceId)
             val quick = recentFailures.recent(peer, System.nanoTime())
             onStatus("正在探测 P2P 候选地址...")
-            val localCandidates = discoverCandidates(socket, if (quick) 350 else STUN_TIMEOUT_MS)
+            val discoveryMs = minOf(setupRemainingMs(), if (quick) 350L else STUN_TIMEOUT_MS.toLong())
+            if (discoveryMs <= 0) return expired()
+            val localCandidates = discoverCandidates(socket, discoveryMs.toInt())
             if (localCandidates.isEmpty()) {
                 return BatchSendResult(
                     ok = false,
@@ -650,6 +661,8 @@ object AirClipP2P {
 
             onStatus("正在通过信令协商 P2P 国内直连...")
             if (prefs?.loadConfig()?.disconnected == true) return BatchSendResult(false, 0, 0, errorMessage = "已断开服务器")
+            val offerMs = minOf(setupRemainingMs(), if (quick) 1500L else 3000L)
+            if (offerMs <= 0) return expired()
             val offerRes = postP2POffer(
                 serverBaseUrl = base,
                 token = token,
@@ -657,7 +670,7 @@ object AirClipP2P {
                 fromDeviceId = fromDeviceId,
                 toDeviceId = toDeviceId,
                 candidates = localCandidates,
-                quick = quick
+                timeoutMs = offerMs
             )
             if (!offerRes.ok) {
                 if (offerRes.errorCode == "P2P_TIMEOUT") recentFailures.record(peer, System.nanoTime(), true)
@@ -683,13 +696,16 @@ object AirClipP2P {
             }
 
             onStatus("正在 UDP 打洞建立国内直连...")
+            val punchMs = minOf(setupRemainingMs(), if (quick) 650L else PUNCH_TIMEOUT_MS)
+            if (punchMs <= 0) return expired()
             val remoteAddr = punchAsInitiator(
                 transport = transport,
                 peerCandidates = peerAddrs,
                 sessionKey = sessionKey,
                 sessionId = sessionId,
-                timeoutMs = if (quick) 650L else PUNCH_TIMEOUT_MS
+                timeoutMs = punchMs
             )
+            if (setupRemainingMs() <= 0) return expired()
             recentFailures.record(peer, System.nanoTime(), remoteAddr == null)
             if (remoteAddr == null) {
                 val localFamilies = publicFamilies(parseCandidateAddresses(localCandidates))
@@ -730,7 +746,7 @@ object AirClipP2P {
         fromDeviceId: String,
         toDeviceId: String,
         candidates: List<String>,
-        quick: Boolean
+        timeoutMs: Long
     ): OfferResponse = try {
         val bodyJson = encodeOfferRequestJson(sessionId, fromDeviceId, toDeviceId, candidates)
         val req = Request.Builder()
@@ -740,7 +756,7 @@ object AirClipP2P {
             .build()
 
         val call = AirClipNet.p2pSignalingClient().newCall(req)
-        if (quick) call.timeout().timeout(1500L, TimeUnit.MILLISECONDS)
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
         call.execute().use { resp ->
             decodeOfferResponse(resp.code, resp.body?.string().orEmpty(), sessionId)
         }
@@ -775,12 +791,13 @@ object AirClipP2P {
         if (peerCandidates.isEmpty()) return null
         val punchPkt = buildPunchPacket(TYPE_PUNCH, ROLE_INITIATOR, sessionKey, sessionId)
         val punchAckPkt = buildPunchPacket(TYPE_PUNCH_ACK, ROLE_INITIATOR, sessionKey, sessionId)
-        val deadline = System.currentTimeMillis() + timeoutMs
-        var nextSendAt = 0L
+        fun nowMs() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+        val deadline = nowMs() + timeoutMs
+        var nextSendAt = nowMs()
         val recvBuf = ByteArray(2048)
 
-        while (System.currentTimeMillis() < deadline) {
-            val now = System.currentTimeMillis()
+        while (nowMs() < deadline) {
+            val now = nowMs()
             if (now >= nextSendAt) {
                 for (cand in peerCandidates) {
                     runCatching { transport.send(punchPkt, punchPkt.size, cand) }
@@ -788,8 +805,9 @@ object AirClipP2P {
                 nextSendAt = now + PUNCH_INTERVAL_MS
             }
 
-            val waitMs = (minOf(deadline, nextSendAt) - System.currentTimeMillis()).toInt().coerceIn(5, 45)
+            val waitMs = (minOf(deadline, nextSendAt) - nowMs()).toInt().coerceIn(1, 45)
             val pkt = transport.receive(recvBuf, waitMs) ?: continue
+            if (nowMs() >= deadline) return null
             val punchType = verifyPunchPacket(pkt.data, pkt.length, sessionKey, sessionId, ROLE_RESPONDER)
             if (punchType != null) {
                 if (punchType == TYPE_PUNCH) {
@@ -1850,6 +1868,7 @@ object AirClipP2P {
             append(",\"mime_type\":\"").append(escapeJson(meta.mimeType)).append('"')
             append(",\"size\":").append(meta.size)
             append(",\"sync_source\":\"").append(escapeJson(meta.syncSource)).append('"')
+            if (meta.explicitTextPull) append(",\"explicit_pull\":true")
             if (policy != null) append(",\"policy\":").append(policy.json())
             append('}')
         }
@@ -1868,7 +1887,8 @@ object AirClipP2P {
             filename = (map["filename"] as? String).orEmpty().ifBlank { "file" },
             mimeType = (map["mime_type"] as? String).orEmpty().ifBlank { "application/octet-stream" },
             size = (map["size"] as? Number)?.toLong() ?: -1L,
-            syncSource = (map["sync_source"] as? String).orEmpty().ifBlank { "share" }
+            syncSource = (map["sync_source"] as? String).orEmpty().ifBlank { "share" },
+            explicitPull = map["explicit_pull"] == true
         )
     }
 

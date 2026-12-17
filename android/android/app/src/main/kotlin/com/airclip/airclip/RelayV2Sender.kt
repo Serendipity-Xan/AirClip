@@ -29,7 +29,8 @@ internal class RelayV2Sender(
     private val task: TransferTasks.Job?,
     controlClient: OkHttpClient,
     uploadClient: OkHttpClient,
-    private val now: () -> Long = { System.nanoTime() / 1_000_000 }
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val cleanupAllowed: () -> Boolean = enabled
 ) {
     private companion object {
         const val BLOCK = 524_288
@@ -43,9 +44,9 @@ internal class RelayV2Sender(
                           val temporary: Boolean = false) : IOException(reason)
     private data class Chunk(val index: Long, val bytes: ByteArray)
     private val root = "$base/api/v2/relay"
-    private val control = controlClient.newBuilder().retryOnConnectionFailure(false)
+    private val control = controlClient.forSend().newBuilder()
         .callTimeout(15, TimeUnit.SECONDS).build()
-    private val upload = uploadClient.newBuilder().retryOnConnectionFailure(false)
+    private val upload = uploadClient.forSend().newBuilder()
         .callTimeout(35, TimeUnit.SECONDS).build()
     private val count = (req.size - 1) / BLOCK + 1
     private val limit = minOf(maxWorkers.coerceIn(1, AirClipNet.MULTIPART_MAX_WORKERS).toLong(), count).coerceAtLeast(1).toInt()
@@ -61,14 +62,15 @@ internal class RelayV2Sender(
     private val position get() = if (next == count) req.size else next * BLOCK
 
     /** null means explicit legacy negotiation, never an ambiguous upload outcome. */
-    fun send(resumeId: String?): PushItemResult? {
+    fun send(resumeId: String?, permit: RelayPermit? = null): PushItemResult? {
         try {
             if (req.size <= 0 || req.kind.equals("text", true)) throw Failure("无法恢复此中转文件")
             checkRunning()
             if (resumeId == null) {
                 oldServer?.let { if (it.first == root && now() < it.second) return null }
                 task?.note("正在连接中转服务器")
-                val init = Request.Builder().url("$root/init").post(ByteArray(0).toRequestBody())
+                val init = Request.Builder().url("$root/init").post(EmptySendBody)
+                permit?.attach(init)
                 AirClipNet.applyAirClipHeaders(init, token, req)
                 val response = requestState(init.build(), init = true)
                 if (response == null || (response.optString("mode") == "legacy" && !response.has("transfer_id"))) {
@@ -91,7 +93,7 @@ internal class RelayV2Sender(
             val failure = e as? Failure
             if (failure?.http == 410) task?.action("cancelled", true)
             val cancelled = task?.state == "cancelled" || failure?.http == 410
-            val retry = failure?.temporary == true && !cancelled && enabled()
+            val retry = id != null && failure?.temporary == true && !cancelled && enabled()
             if (id != null && !done) {
                 if (retry && task != null) task.retryCleanup(cancelSession())
                 else if (cancelled || failure?.code == "SOURCE_ERROR" || task == null) cancelSession().invoke()
@@ -119,7 +121,7 @@ internal class RelayV2Sender(
 
     // Keep just the DELETE request and policy in a failed row, not its URI or outstanding buffers.
     private fun cancelSession(): () -> Unit {
-        val allowed = enabled
+        val allowed = cleanupAllowed
         val client = control
         val request = Request.Builder().url("$root/$id").header("Authorization", "Bearer $token").delete().build()
         return {
@@ -218,13 +220,14 @@ internal class RelayV2Sender(
             try {
                 return await(pool.submit(Callable { exchange(control, request, init) }))
             } catch (e: Failure) {
-                if (!e.temporary) throw e
+                if (init || !e.temporary) throw e
                 backoff(e)
             }
         }
     }
 
     private fun exchange(client: OkHttpClient, request: Request, init: Boolean = false): JSONObject? {
+        if (!enabled() || task?.active == false) throw Failure("发送授权已失效")
         val call = client.newCall(request)
         synchronized(calls) {
             if (pool.isShutdown) throw Failure("发送已停止")
@@ -252,13 +255,14 @@ internal class RelayV2Sender(
                     status == 404 -> if (init) "目标设备不存在" else "中转会话已失效，请核对接收结果后重发"
                     status == 410 -> "传输已取消"
                     status == 409 -> "中转文件信息冲突"
-                    else -> json?.optString("error")?.takeIf { it.isNotBlank() } ?: "中转请求失败 (HTTP $status)"
+                    else -> "中转请求失败 (HTTP $status)"
                 }
                 throw Failure(reason, status, code, status == 408 || status == 425 || status == 429 || status in 500..599)
             }
         } catch (e: IOException) {
             if (e is Failure) throw e
-            throw Failure(e.message ?: "中转网络连接中断", temporary = true)
+            if (init) throw Failure("中转初始化回执不明，未自动重投")
+            throw Failure("中转网络连接中断", temporary = true)
         } finally {
             synchronized(calls) { calls.remove(call) }
         }
@@ -304,13 +308,14 @@ internal class RelayV2Sender(
 
     /** A pipe may not support skip or seek. Read the prefix once on resume and keep the stream
      * open across temporary network failures. A wrong advertised length must fail before the last PUT. */
-    private class RelaySource(private val open: () -> InputStream) : Closeable {
+    private inner class RelaySource(private val open: () -> InputStream) : Closeable {
         @Volatile private var input: InputStream? = null
         @Volatile private var closed = false
         private var position = 0L
 
         fun read(offset: Long, size: Int, last: Boolean): ByteArray {
             try {
+                checkRunning()
                 val stream = input ?: open().also { input = it }
                 if (closed) {
                     stream.close()
@@ -323,7 +328,7 @@ internal class RelayV2Sender(
                     position += skipped
                     val prefix = if (size < 65_536) ByteArray(65_536) else bytes
                     while (position < offset) {
-                        if (closed) throw IOException("发送已停止")
+                        if (closed || !enabled()) throw IOException("发送已停止")
                         val n = stream.read(prefix, 0, minOf(offset - position, prefix.size.toLong()).toInt())
                         if (n <= 0) throw IOException("无法定位已确认位置")
                         position += n
@@ -331,11 +336,13 @@ internal class RelayV2Sender(
                 }
                 var filled = 0
                 while (filled < size) {
+                    if (closed || !enabled()) throw IOException("发送已停止")
                     val n = stream.read(bytes, filled, size - filled)
                     if (n <= 0) throw IOException("文件短于声明大小")
                     filled += n
                 }
                 position += size
+                if (closed || !enabled()) throw IOException("发送已停止")
                 if (last && stream.read() != -1) throw IOException("文件超过声明大小")
                 return bytes
             } catch (e: Exception) {

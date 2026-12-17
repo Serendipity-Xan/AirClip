@@ -181,7 +181,12 @@ func (a *Aggregator) record(k batchKey, cfg config.Config, item *receivedItem) (
 	}
 	if item.path != "" {
 		dir := cfg.ReceiveDir
-		if dir == "" {
+		if a.cache != nil && a.cache.PrepareReceiveDir != nil {
+			dir, err = a.cache.PrepareReceiveDir(dir)
+			if err != nil {
+				return nil, false, err
+			}
+		} else if dir == "" {
 			dir = filepath.Join(a.cache.Root(), SanitizeBatchID(k.batch))
 		}
 		if err := publishInDir(item, dir); err != nil {

@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let defaults = UserDefaults.standard
     var state: CoreEvent?
     var networkInfo: CoreEvent?
+    var phonePull: PhonePull?
     var relayInvites: [RelayItem] = []
     var relayOutgoing: [RelayItem]?
     var revoking: (item: RelayItem, sheet: NSWindow)?
@@ -122,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func networkChanged() {
+        invalidatePhonePull()
         refreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.core.send(["op": "networkChanged"]) }
         refreshWork = work

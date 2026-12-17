@@ -16,14 +16,14 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -37,8 +37,6 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object AirClipReceiverSink {
     private const val BUFFER_SIZE = 262_144 // 256 KiB
-    private const val MAX_TEXT_BYTES = 1024 * 1024 // 1 MiB
-    private const val MAX_HISTORY_TEXT_PREVIEW_CHARS = 4000
     private const val CHANNEL_RECEIVED = "airclip_received"
     private const val NOTIF_BASE_ID = 4600
     private val notifCounter = AtomicInteger(0)
@@ -74,7 +72,8 @@ object AirClipReceiverSink {
         prefs: AirClipPrefs,
         meta: IncomingMeta,
         inputStream: InputStream,
-        postNotification: Boolean = true
+        postNotification: Boolean = true,
+        explicitPull: Boolean = false
     ): ReceiveOutcome {
         val appCtx = context.applicationContext
         val startMs = System.currentTimeMillis()
@@ -96,7 +95,8 @@ object AirClipReceiverSink {
                     normalizedSyncSource,
                     source,
                     startMs,
-                    postNotification
+                    postNotification,
+                    explicitPull
                 )
                 else -> handleMediaOrFileStream(
                     appCtx,
@@ -118,7 +118,7 @@ object AirClipReceiverSink {
             )
         }
         job.finish(outcome.ok)
-        if(job.state=="cancelled" && meta.mode=="offline") runCatching {prefs.loadConfig().let {AirClipNet.ackRelayItem(it.normalizedServerUrl(),it.token,meta.transferId)}}
+        // Cancellation is not a receipt. Only RelayReadV1 can commit a saved claim.
         return outcome
     }
 
@@ -248,38 +248,17 @@ object AirClipReceiverSink {
         syncSource: String,
         inputStream: InputStream,
         startMs: Long,
-        postNotification: Boolean
+        postNotification: Boolean,
+        explicitPull: Boolean
     ): ReceiveOutcome {
-        val baos = ByteArrayOutputStream()
-        val buf = ByteArray(8192)
-        var total = 0L
-        while (true) {
-            val read = inputStream.read(buf)
-            if (read == -1) break
-            if (total + read > MAX_TEXT_BYTES) {
-                val allowed = (MAX_TEXT_BYTES - total).toInt().coerceAtLeast(0)
-                if (allowed > 0) {
-                    baos.write(buf, 0, allowed)
-                    total += allowed
-                }
-                break
-            }
-            baos.write(buf, 0, read)
-            total += read
+        val bytes = ReceivedText.readBytes(inputStream, meta.size)
+        val total = bytes.size.toLong()
+        val text = ReceivedText.decode(bytes)
+        val storedPreview = ReceivedText.preview(text, ReceivedText.HISTORY_LIMIT)
+        val written = EchoGuard.applyRemoteText(text, prefs, syncSource, explicitPull) {
+            writeClipboardOnMain(context, text)
         }
-
-        val text = baos.toString(Charsets.UTF_8.name())
-        EchoGuard.ensureHydrated(prefs)
-
-        val storedPreview = if (text.length > MAX_HISTORY_TEXT_PREVIEW_CHARS) {
-            text.substring(0, MAX_HISTORY_TEXT_PREVIEW_CHARS)
-        } else {
-            text
-        }
-
-        // Incremental deduplication: skip redundant clipboard writes/notifications if identical content was already synced
-        if (syncSource == "clipboard" && EchoGuard.isAlreadySynced(text, prefs)) {
-            EchoGuard.recordRemoteClipboard(text, prefs = prefs)
+        if (!written) {
             return ReceiveOutcome(
                 ok = true,
                 bytesReceived = total,
@@ -288,8 +267,6 @@ object AirClipReceiverSink {
             )
         }
 
-        EchoGuard.recordRemoteClipboard(text, prefs = prefs)
-        writeClipboardOnMain(context, text)
         val summary = snippetText(text).ifBlank { "空文本" }
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
@@ -613,30 +590,39 @@ object AirClipReceiverSink {
         return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
-    private fun writeClipboardOnMain(context: Context, text: String) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            setClipSafe(context, text)
-            return
-        }
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            try {
-                setClipSafe(context, text)
-            } finally {
-                latch.countDown()
-            }
-        }
-        try {
-            latch.await(1500L, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
+    internal fun copyText(context: Context, prefs: AirClipPrefs, text: String): Boolean {
+        if (text.isEmpty()) return false
+        return try {
+            writeClipboardOnMain(context, text)
+            EchoGuard.recordRemoteClipboard(text, prefs = prefs)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
-    private fun setClipSafe(context: Context, text: String) {
-        try {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    private fun writeClipboardOnMain(context: Context, text: String) {
+        val task = FutureTask<Unit> {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: throw IOException("剪贴板服务不可用")
             cm.setPrimaryClip(ClipData.newPlainText("AirClip", text))
-        } catch (_: Exception) {
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run()
+        } else if (!mainHandler.post(task)) {
+            throw IOException("无法提交剪贴板写入")
+        }
+        try {
+            task.get(1500L, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("剪贴板写入被中断", e)
+        } catch (e: TimeoutException) {
+            throw IOException("剪贴板写入超时", e)
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw IOException("写入剪贴板失败", e.cause)
+        } finally {
+            if (task.cancel(false)) mainHandler.removeCallbacks(task)
         }
     }
 
@@ -674,10 +660,12 @@ object AirClipReceiverSink {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val copyPayload = if (text.length > 65536) text.substring(0, 65536) else text
+        val copyPayload = ReceivedText.preview(text, ReceivedText.NOTIFICATION_LIMIT)
+        val truncated = copyPayload.length < text.length
         val copyIntent = Intent(context, ClipboardCopyReceiver::class.java).apply {
             action = ClipboardCopyReceiver.ACTION_COPY_TEXT
             putExtra(ClipboardCopyReceiver.EXTRA_TEXT, copyPayload)
+            putExtra(ClipboardCopyReceiver.EXTRA_TRUNCATED, truncated)
         }
         val copyPi = PendingIntent.getBroadcast(
             context,
@@ -694,10 +682,12 @@ object AirClipReceiverSink {
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(400)))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                ReceivedText.preview(text, 400) + if (text.length > 400) "…" else ""
+            ))
             .setAutoCancel(true)
             .setContentIntent(openPi)
-            .addAction(android.R.drawable.ic_menu_edit, "复制", copyPi)
+            .addAction(android.R.drawable.ic_menu_edit, if (truncated) "仅复制预览（已截断）" else "复制", copyPi)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
         try {
@@ -814,7 +804,7 @@ object AirClipReceiverSink {
 
     private fun snippetText(text: String, maxLen: Int = 60): String {
         val clean = text.replace("\r", " ").replace("\n", " ").trim()
-        return if (clean.length > maxLen) clean.substring(0, maxLen) + "…" else clean
+        return if (clean.length > maxLen) ReceivedText.preview(clean, maxLen) + "…" else clean
     }
 
     private fun formatBytes(bytes: Long): String {

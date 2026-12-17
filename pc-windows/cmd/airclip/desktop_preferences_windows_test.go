@@ -30,7 +30,12 @@ func newDesktopTestHost(t *testing.T) (*config.Store, func(command) (any, error)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	pair := func() string { return qr.BuildPairURI(store.Network(), "192.168.0.10:18443", "fp") }
-	handler := desktopHandler(ctx, &desktop{}, store, root, filepath.Join(root, "staging", "run"), &journal{},
+	cache, err := newWindowsStaging(root, store.Get())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cache.Close() })
+	handler := desktopHandler(ctx, &desktop{cache: cache}, store, root, cache.Root(), &journal{},
 		func() []protocol.DeviceInfo { return nil }, nil, nil, nil, pair, nil, func() bool { return true }, sender.New(store.Network), nil)
 	return store, handler
 }
@@ -229,12 +234,13 @@ func TestDesktopRelaySettingsAndRevoke(t *testing.T) {
 			fmt.Fprint(w, `{"max_offline_mb":50,"offline_ttl_seconds":7200}`)
 		case "GET /api/v1/relay/outgoing":
 			if revoked.Load() == 0 {
-				fmt.Fprint(w, `{"items":[{"transfer_id":"a1","filename":"a.txt","expires_at":1100}]}`)
+				fmt.Fprint(w, `{"items":[{"transfer_id":"a1","filename":"a.txt","expires_at":4102444800},{"transfer_id":"busy","filename":"b.txt","in_flight":true}]}`)
 			} else {
 				fmt.Fprint(w, `{"items":[]}`)
 			}
 		case "DELETE /api/v1/relay/outgoing/a1":
 			revoked.Add(1)
+			fmt.Fprint(w, `{"ok":true}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -254,12 +260,22 @@ func TestDesktopRelaySettingsAndRevoke(t *testing.T) {
 	}{
 		{command{Action: "vps"}, objectMap{"mb": int64(100), "hours": float64(24)}},
 		{command{Action: "vps", Value: "50", Address: "2"}, objectMap{"mb": int64(50), "hours": float64(2)}},
-		{command{Action: "pending", Value: "a1"}, []objectMap{{"id": "a1", "name": "a.txt", "expires": int64(1100)}}},
-		{command{Action: "revoke", Value: "a1"}, []objectMap{}},
+		{command{Action: "pending", Value: "a1"}, []objectMap{{"id": "a1", "name": "a.txt", "expires": int64(4102444800), "inFlight": false}, {"id": "busy", "name": "b.txt", "expires": int64(0), "inFlight": true}}},
 	} {
 		if got, err := handle(tc.q); err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s got %v, %v", tc.q.Action, got, err)
 		}
+	}
+	for _, id := range []string{"busy", "notlisted"} {
+		if _, err := handle(command{Action: "revoke", Value: id}); err == nil || requests.Load() != 3 {
+			t.Fatal("unavailable item accepted")
+		}
+	}
+	if _, err := handle(command{Action: "revoke", Value: "a1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle(command{Action: "revoke", Value: "a1"}); err == nil {
+		t.Fatal("duplicate revoke accepted")
 	}
 	if revoked.Load() != 1 || requests.Load() != 5 {
 		t.Fatal("expected exactly one revoke and one list refresh")

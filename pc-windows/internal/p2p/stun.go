@@ -170,6 +170,9 @@ func DiscoverCandidates(ctx context.Context, conn *net.UDPConn, stunServers []st
 
 func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, timeout time.Duration) []string {
 	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	resolveCtx, cancelResolve := context.WithDeadline(ctx, deadline)
 	defer cancelResolve()
 

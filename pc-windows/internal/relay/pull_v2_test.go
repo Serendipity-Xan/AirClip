@@ -126,9 +126,10 @@ func TestRelayV2LostAcknowledgementsAndWSReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	client.Start(ctx)
+	key := newPullKey(cfg.ServerURL, cfg.Token, meta)
 	for {
 		client.mu.RLock()
-		_, done := client.completedPull[meta.TransferID]
+		_, done := client.completedPull[key]
 		client.mu.RUnlock()
 		if done {
 			break

@@ -37,6 +37,11 @@ type CacheManager struct {
 	fileMu   sync.Mutex
 	sessions *os.Root // Only staging caches own a parent directory of private runs.
 	pruneMu  sync.Mutex
+
+	// Optional platform guards, set before starting the receiver. Resolve the
+	// destination on every publication and check live settings before pruning.
+	PrepareReceiveDir func(string) (string, error)
+	BeforePrune       func() error
 }
 
 // NewCacheManager creates a CacheManager rooted at dir.

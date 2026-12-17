@@ -33,20 +33,27 @@ class DashboardPage extends StatelessWidget {
   final bool pullingClipboard;
   final bool pushingClipboard;
   final VoidCallback onProbe;
-  final VoidCallback onPullClipboardFromPc;
-  final VoidCallback onPushClipboardToPc;
+  final ValueChanged<String?> onPullClipboardFromPc;
+  final ValueChanged<String?> onPushClipboardToPc;
   final VoidCallback onPinShortcutMenu;
   final ValueChanged<DeviceInfo> onSelectDefaultTarget;
-  final VoidCallback onPickMedia;
-  final VoidCallback onPickFiles;
+  final void Function(String? targetId, String? targetName) onPickMedia;
+  final ValueChanged<String?> onPickFiles;
   final VoidCallback onOpenPairing;
+
+  String? get _defaultId {
+    final id = config.defaultTargetId;
+    return id.trim().isEmpty || id == config.deviceId ? null : id;
+  }
 
   DeviceInfo? get _activeTarget {
     if (devices.isEmpty) return null;
-    if (config.defaultTargetId.isNotEmpty) {
+    final defaultId = _defaultId;
+    if (defaultId != null) {
       for (final d in devices) {
-        if (d.deviceId == config.defaultTargetId) return d;
+        if (d.deviceId == defaultId) return d;
       }
+      return null;
     }
     for (final d in devices) {
       if (d.lanReachable) return d;
@@ -60,7 +67,11 @@ class DashboardPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    // Bind each action to this frame, even if a probe finishes during selection.
     final target = _activeTarget;
+    final targetId = target?.deviceId ?? _defaultId;
+    final targetName = target?.name ??
+        (targetId == null ? null : '默认设备（未发现）$targetId');
 
     return RefreshIndicator(
       onRefresh: () async => onProbe(),
@@ -130,7 +141,7 @@ class DashboardPage extends StatelessWidget {
           ValueListenableBuilder(
             valueListenable: RoutePanel.state,
             builder: (context, _, child) =>
-                _buildConnectionCard(context, target),
+                _buildConnectionCard(context, target, targetName),
           ),
           const SizedBox(height: 18),
 
@@ -144,7 +155,7 @@ class DashboardPage extends StatelessWidget {
                   title: '图片 / 视频',
                   subtitle: '支持多选原图流式发送',
                   accent: AirClipTheme.lanGreen,
-                  onTap: onPickMedia,
+                  onTap: () => onPickMedia(targetId, targetName),
                 ),
               ),
               const SizedBox(width: 10),
@@ -154,7 +165,7 @@ class DashboardPage extends StatelessWidget {
                   title: '任意文件',
                   subtitle: '大文件零内存占用',
                   accent: AirClipTheme.relayBlue,
-                  onTap: onPickFiles,
+                  onTap: () => onPickFiles(targetId),
                 ),
               ),
             ],
@@ -184,7 +195,9 @@ class DashboardPage extends StatelessWidget {
                   subtitle: '电脑 → 手机最新一条',
                   accent: scheme.primary,
                   loading: pullingClipboard,
-                  onTap: pullingClipboard ? null : onPullClipboardFromPc,
+                  onTap: pullingClipboard
+                      ? null
+                      : () => onPullClipboardFromPc(targetId),
                 ),
               ),
               const SizedBox(width: 10),
@@ -195,7 +208,9 @@ class DashboardPage extends StatelessWidget {
                   subtitle: '手机 → 电脑最新一条',
                   accent: AirClipTheme.clipboardPurple,
                   loading: pushingClipboard,
-                  onTap: pushingClipboard ? null : onPushClipboardToPc,
+                  onTap: pushingClipboard
+                      ? null
+                      : () => onPushClipboardToPc(targetId),
                 ),
               ),
             ],
@@ -205,7 +220,11 @@ class DashboardPage extends StatelessWidget {
     );
   }
 
-  Widget _buildConnectionCard(BuildContext context, DeviceInfo? target) {
+  Widget _buildConnectionCard(
+    BuildContext context,
+    DeviceInfo? target,
+    String? targetName,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
@@ -224,6 +243,13 @@ class DashboardPage extends StatelessWidget {
       headline = '扫码直连电脑';
       detail = '在电脑端托盘右键「显示配对二维码」，扫码即可完成配置';
       showingLanLatency = false;
+    } else if (target == null && targetName != null) {
+      showingLanLatency = false;
+      statusColor = AirClipTheme.offlineAmber;
+      statusLabel = '待探测';
+      latencyText = '';
+      headline = targetName;
+      detail = '仍以默认设备为目标。请重新探测或手动切换设备。';
     } else if ((offline || !config.hasServerUrl) && mask & 1 == 0) {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
@@ -372,7 +398,7 @@ class DashboardPage extends StatelessWidget {
               ),
             ),
           ] else ...[
-            if (devices.length > 1) ...[
+            if (devices.length > 1 || (target == null && devices.isNotEmpty)) ...[
               const SizedBox(height: 12),
               Wrap(
                 spacing: 8,

@@ -12,12 +12,13 @@ const val DIRECT = 2
 const val RELAY = 4
 
 internal fun AirClipConfig.allowsTransfer(original: AirClipConfig, peer: String, via: Int): Boolean =
-    deviceId == original.deviceId && token == original.token && isConfigured &&
+    connectionEpoch == original.connectionEpoch && deviceId == original.deviceId && token == original.token && isConfigured &&
         (via == LAN || (effectiveVpsEnabled && normalizedServerUrl() == original.normalizedServerUrl())) &&
         original.allowed(peer) and via != 0 && allowed(peer) and via != 0
 
 object Routes {
-    private val batches = mutableMapOf<Triple<String, String, Int>, Long>()
+    private data class BatchKey(val epoch: Long, val device: String, val peer: String, val batch: String, val via: Int)
+    private val batches = mutableMapOf<BatchKey, Long>()
 
     fun canPull(c: AirClipConfig, meta: TransferMeta) = accept(c, meta.fromDeviceId, meta.batchId, meta.batchTotal, RELAY, false)
 
@@ -25,7 +26,7 @@ object Routes {
         if (c.disconnected && via != LAN) return false
         val ok = c.allowed(peer) and via != 0
         if (total <= 1 || batch.isEmpty()) return ok
-        val key = Triple(peer, batch, via)
+        val key = BatchKey(c.connectionEpoch, c.deviceId, peer, batch, via)
         val now = System.currentTimeMillis()
         batches.entries.removeAll { now - it.value > 86_400_000L }
         if (key in batches) return true
@@ -144,7 +145,7 @@ object Routes {
             val reply = post(AirClipNet.relayHttpClient, sent.normalizedServerUrl() + "/api/v1/routes", sent.token, request(sent), timeoutMs)
             synchronized(this) {
                 val c = prefs.loadConfig()
-                if (!canSyncServer(c) || sent.deviceId != c.deviceId || sent.token != c.token ||
+                if (!canSyncServer(c) || sent.connectionEpoch != c.connectionEpoch || sent.deviceId != c.deviceId || sent.token != c.token ||
                     sent.normalizedServerUrl() != c.normalizedServerUrl()) return SyncResult(false)
                 val updated = mergeServer(c, reply, sent)
                 if (updated != c.routes) prefs.saveRoutes(updated)
@@ -163,8 +164,9 @@ object Routes {
         }
     }
 
-    fun syncLan(prefs: AirClipPrefs, device: DeviceInfo, address: String): Boolean = runCatching {
+    fun syncLan(prefs: AirClipPrefs, device: DeviceInfo, address: String, epoch: Long): Boolean = runCatching {
         val c = prefs.loadConfig()
+        if (c.connectionEpoch != epoch) return false
         val id = device.deviceId
         if (!c.isConfigured || address.isBlank() || device.lanCertFp.length != 64 || id == c.deviceId) return false
         val body = JSONObject().put("device", c.deviceId).put("target", id).put("policy", c.routes[id]?.policy?.json())
@@ -172,7 +174,10 @@ object Routes {
         check(reply.optString("target") == c.deviceId && reply.optString("device") == id)
         val policy = reply.optJSONObject("policy")
         check(RoutePolicy.read(policy, c.deviceId, id) != null)
-        exchange(prefs, id, policy, c.token)
+        synchronized(this) {
+            if (prefs.loadConfig().connectionEpoch != epoch) return false
+            exchange(prefs, id, policy, c.token)
+        }
         true
     }.getOrDefault(false)
 
@@ -183,38 +188,8 @@ object Routes {
         var lan = false
         for (device in prefs.getRemoteDevices()) {
             val addr = device.bestLanAddr.ifBlank { c.manual(device.deviceId) }.ifBlank { device.lanAddrs.firstOrNull().orEmpty() }
-            if (syncLan(prefs, device, addr)) lan = true
+            if (syncLan(prefs, device, addr, c.connectionEpoch)) lan = true
         }
         return server.copy(ok = server.ok || lan)
-    }
-
-    fun sendSingle(prefs: AirClipPrefs, target: DeviceInfo, lanAddr: String?, req: PushItemRequest,
-                   source: () -> java.io.InputStream, retry: Boolean = true): PushItemResult {
-        val c = prefs.loadConfig()
-        val peer = target.deviceId
-        val allowed = c.allowed(peer)
-        val lan = if (lanAddr != null && allowed and LAN != 0)
-            AirClipNet.streamPushLan(lanAddr, target.lanCertFp, c.token, req, source) {} else null
-        val result = if (lan == null || (lan.networkFailure && allowed and (DIRECT or RELAY) != 0 && prefs.loadConfig().allowed(peer) == allowed))
-            push(prefs, c, peer, req, source) else lan
-        if (retry && result.errorCode == "ROUTE_DISABLED") {
-            val fresh = AirClipClipboardSync.resolveTargetAndRoute(prefs.loadConfig(), prefs, peer) ?: return result
-            return sendSingle(prefs, fresh.device, fresh.address, req, source, retry = false)
-        }
-        return result
-    }
-
-    private fun push(prefs: AirClipPrefs, c: AirClipConfig, peer: String, req: PushItemRequest, source: () -> java.io.InputStream): PushItemResult {
-        val allowed = c.allowed(peer)
-        if (prefs.loadConfig().allowsTransfer(c, peer, DIRECT)) {
-            val result = AirClipP2P.sendBatchOverP2P(c.normalizedServerUrl(), c.token, c.deviceId, peer,
-                listOf(AirClipP2P.BatchItem(req, source)), onStatus = {}, onItemProgress = { _, _ -> }, prefs = prefs)
-            if (result.ok) return PushItemResult(true, 200, "p2p", result.bytesTransferred)
-            if (result.errorCode == "ROUTE_DISABLED") return PushItemResult(false, 409, "failed", 0, "ROUTE_DISABLED", "对方已关闭 P2P 直连")
-        }
-        if (allowed and RELAY == 0 || !prefs.loadConfig().allowsTransfer(c, peer, RELAY))
-            return PushItemResult(false, 409, "failed", 0, errorMessage = "直连不可用，未启用中转")
-        return AirClipNet.streamPushRelaySmart(c.normalizedServerUrl(), c.token, req, source, c.relayMaxThreads,
-            enabled = { prefs.loadConfig().allowsTransfer(c, peer, RELAY) }) {}
     }
 }

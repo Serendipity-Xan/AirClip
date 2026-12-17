@@ -42,8 +42,28 @@ data class DeviceInfo(
         "best_lan_addr" to bestLanAddr
     )
 
+    internal fun mergeUdp(previous: DeviceInfo?): DeviceInfo {
+        val resolved = resolvePlatform(platform, previous)
+        if (previous == null) return copy(platform = resolved)
+        return previous.copy(
+            name = name.ifBlank { previous.name },
+            platform = resolved,
+            online = true,
+            lanAddrs = (lanAddrs + previous.lanAddrs).distinct(),
+            lanCertFp = lanCertFp.ifBlank { previous.lanCertFp },
+            lastSeen = lastSeen
+        )
+    }
+
     companion object {
-        fun fromJson(obj: JSONObject): DeviceInfo {
+        // Discovery must distinguish a missing platform from an explicit Windows update.
+        fun advertisedPlatform(obj: JSONObject): String =
+            (obj.opt("platform") as? String).orEmpty().trim().lowercase()
+
+        fun resolvePlatform(platform: String, previous: DeviceInfo?): String =
+            platform.trim().lowercase().ifBlank { previous?.platform.orEmpty().ifBlank { "windows" } }
+
+        fun fromJson(obj: JSONObject, fallbackPlatform: String = "windows"): DeviceInfo {
             val addrsArr = obj.optJSONArray("lan_addrs")
             val addrs = mutableListOf<String>()
             if (addrsArr != null) {
@@ -55,7 +75,7 @@ data class DeviceInfo(
             return DeviceInfo(
                 deviceId = obj.optString("device_id", "").trim(),
                 name = obj.optString("name", "未命名设备").ifBlank { "未命名设备" },
-                platform = obj.optString("platform", "windows").ifBlank { "windows" },
+                platform = advertisedPlatform(obj).ifBlank { fallbackPlatform },
                 online = obj.optBoolean("online", false),
                 lanAddrs = addrs,
                 lanCertFp = obj.optString("lan_cert_fp", "").trim().lowercase(),
@@ -87,7 +107,9 @@ data class AirClipConfig(
     val allowLan: Boolean = true,
     val allowVps: Boolean = true,
     val routes: Map<String,PairRoute> = emptyMap(),
-    val disconnected:Boolean=false
+    val disconnected: Boolean = false,
+    // Local only. Returning to the same credentials cannot revive old work.
+    val connectionEpoch: Long = 0
 ) {
     val isConfigured: Boolean
         get() = token.trim().isNotEmpty()
@@ -242,7 +264,7 @@ data class TransferHistoryEntry(
             durationMs = obj.optLong("duration_ms", 0L),
             direction = obj.optString("direction", "sent").ifBlank { "sent" },
             syncSource = obj.optString("sync_source", "share").ifBlank { "share" },
-            textPreview = obj.optString("text_preview", "").ifBlank { null },
+            textPreview = obj.optString("text_preview", "").ifEmpty { null },
             savedUri = obj.optString("saved_uri", "").ifBlank { null },
             fallback = obj.optString("fallback", "").ifBlank { null }
         )
@@ -255,7 +277,8 @@ data class PairingPayload(
     val targetId: String,
     val targetName: String,
     val lanAddr: String,
-    val certFp: String
+    val certFp: String,
+    val platform: String = ""
 ) {
     companion object {
         fun parse(raw: String): PairingPayload? {
@@ -300,7 +323,9 @@ data class PairingPayload(
                 targetId = targetId,
                 targetName = targetName,
                 lanAddr = lan,
-                certFp = fp
+                certFp = fp,
+                platform = params["platform"].orEmpty().trim()
+                    .ifBlank { params["target_platform"].orEmpty().trim() }.lowercase()
             )
         }
 

@@ -96,7 +96,7 @@ func (p *relayPull) cleanup() {
 		_ = os.Remove(p.path)
 	}
 	if p.delivered {
-		p.client.recordCompletedPull(p.meta.TransferID)
+		p.client.recordCompletedPull(newPullKey(p.server, p.token, p.meta))
 	}
 }
 
@@ -107,6 +107,12 @@ func (p *relayPull) run() {
 		p.task = transfer.Incoming(p.meta)
 		p.task.SetBytes(p.confirmed * relayChunkSize)
 		err := p.attempt()
+		if p.delivered && p.client.allowRelay != nil {
+			if err != nil {
+				p.client.logf("relay %s published, receipt unconfirmed: %v", p.meta.TransferID, err)
+			}
+			return
+		}
 		if err == nil {
 			p.task.Finish(true)
 			return

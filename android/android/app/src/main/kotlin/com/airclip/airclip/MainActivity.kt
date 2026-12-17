@@ -3,7 +3,6 @@ package com.airclip.airclip
 import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -31,6 +30,7 @@ class MainActivity : FlutterActivity() {
 
     private lateinit var prefs: AirClipPrefs
     private val ioExecutor = Executors.newCachedThreadPool()
+    private val outbox = OutgoingSelection()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var eventSink: EventChannel.EventSink? = null
@@ -59,8 +59,25 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var clipboardResumed = false
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        LiveClipboardReader.focus(this, clipboardResumed && hasFocus)
+    }
+
+    override fun onPause() {
+        clipboardResumed = false
+        LiveClipboardReader.focus(this, false)
+        SendPrompt.pause(this)
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        SendPrompt.resume(this)
+        clipboardResumed = true
+        LiveClipboardReader.focus(this, hasWindowFocus())
         mainHandler.removeCallbacks(deferredForegroundStart)
         if (coldStartForegroundPending) {
             coldStartForegroundPending = false
@@ -209,11 +226,15 @@ class MainActivity : FlutterActivity() {
                         result.success(enabled)
                     }
                     "outgoing" -> {
-                        val id=call.argument<String>("transfer_id")
+                        val id = call.argument<String>("transfer_id")
+                        val original = prefs.loadConfig()
                         ioExecutor.execute {
-                            val cfg=prefs.loadConfig()
-                            val data=runCatching {Outgoing.fetch(cfg,id)}
-                            mainHandler.post {data.fold({result.success(it)},{result.error("pending", "暂存列表不可用，请检查服务器版本或网络",null)})}
+                            val data = runCatching { outbox.run(original, id, prefs::loadConfig) }
+                            mainHandler.post {
+                                if (data.isSuccess && prefs.loadConfig().connectionEpoch == original.connectionEpoch) {
+                                    result.success(data.getOrThrow())
+                                } else result.error("pending", "暂存列表不可用，请刷新并检查连接", null)
+                            }
                         }
                     }
                     "routes" -> ioExecutor.execute {
@@ -320,7 +341,7 @@ class MainActivity : FlutterActivity() {
                         val (nativeText, nativeUri) = readNativeClipboardItem()
                         val finalText = suppliedText?.takeIf { it.isNotEmpty() } ?: nativeText
                         ioExecutor.execute {
-                            val outcome = AirClipClipboardSync.pushToComputer(
+                            val outcome = UploadForegroundService.queueClipboard(
                                 context = applicationContext,
                                 prefs = prefs,
                                 localClipboardText = finalText,
@@ -364,14 +385,7 @@ class MainActivity : FlutterActivity() {
                     }
                     "copyToClipboard" -> {
                         val text = call.argument<String>("text").orEmpty()
-                        if (text.isEmpty()) {
-                            result.success(false)
-                        } else {
-                            EchoGuard.recordRemoteClipboard(text, prefs = prefs)
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("AirClip", text))
-                            result.success(true)
-                        }
+                        result.success(AirClipReceiverSink.copyText(this, prefs, text))
                     }
                     "openUri" -> {
                         val rawUri = call.argument<String>("uri").orEmpty().trim()

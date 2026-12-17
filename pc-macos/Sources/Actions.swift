@@ -24,6 +24,7 @@ extension AppDelegate {
             receivedDevices = true
             let changed = first || devices.known != list || devices.preferred != event.target
             devices.update(list, preferred: event.target)
+            if let pull = phonePull, devices.peer(pull.target)?.phoneAvailable != true { invalidatePhonePull() }
             if message == "正在探测局域网设备…" { report("探测完成 · \(devices.online.count) 台在线") }
             if let paths = launchFiles {
                 launchFiles = nil
@@ -82,6 +83,9 @@ extension AppDelegate {
             if let record = journal.update(event, group: devices.group) {
                 announce(record)
             }
+        case "phoneClipboard":
+            handlePhoneClipboard(event, board: board)
+            return
         case "read":
             guard let id = event.id else { return }
             let value = Clipboard.read(allowFiles: event.allowFiles == true, board: board ?? .general)
@@ -179,6 +183,7 @@ extension AppDelegate {
             guard uri.hasPrefix("airclip://pair?"), uri.utf8.count < 16384 else {
                 self.report("请复制完整的 AirClip 配对链接。", error: true); return
             }
+            self.invalidatePhonePull()
             self.core.send(["op": "pair", "uri": uri])
         }
     }

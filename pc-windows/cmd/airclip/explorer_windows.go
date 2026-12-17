@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 	"unsafe"
 )
 
@@ -82,6 +83,24 @@ func serveExplorer(name *uint16, ready chan struct{}, send func(string, []string
 		}()
 	}
 }
+
+func forwardLaunch(launch string, forward func([]string) bool, notify func(string, string, bool)) {
+	// The tray takes the mutex before it starts listening. Only retry page
+	// requests, never file batches or an already submitted request.
+	paths := []string{launch}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for !forward(paths) {
+		if launch == "::airclip-home::" {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			notify("AirClip 未能打开页面", "无法连接托盘，请稍后重试或重新启动 AirClip。", true)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func forwardExplorer(paths []string) bool { return forwardToPipe(pipeEndpoint(), paths) }
 func forwardToPipe(name *uint16, paths []string) bool {
 	if name == nil || len(paths) == 0 {

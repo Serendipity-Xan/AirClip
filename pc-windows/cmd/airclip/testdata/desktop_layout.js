@@ -46,7 +46,7 @@
       case 'theme': captionDark = q.flag; return;
       case 'system': return {autostart: true, sendTo: true};
       case 'vps': return {mb: 1024, hours: 24};
-      case 'pending': return [{id: 'demo', name: '资料归档.zip', expires: Math.floor(start / 1000) + 86400}];
+      case 'pending': return [{id: 'demo', name: '资料归档.zip', expires: Math.floor(start / 1000) + 86400}, {id:'busy', name:'正在接收.zip', inFlight:true}];
       case 'default': snapshot.target = q.id; return;
       case 'appearance': snapshot.theme = q.value; return;
       case 'focus': return;
@@ -130,6 +130,8 @@
         calls.push(structuredClone(q));
       }
       switch (q.action) {
+        case 'pullPhone': calls.push(structuredClone(q)); return 31;
+        case 'cancelPhone': calls.push(structuredClone(q)); snapshot.phonePull = {ID:q.version, Message:'已取消拉取'}; return;
         case 'picker': case 'push': return;
         case 'device': pad.mask = q.mask; pad.conflict = 0; return;
         case 'resolve': snapshot.tasks = snapshot.tasks.filter(t => t.ID !== q.id); return;
@@ -160,6 +162,25 @@
       verifyDrop(true);
       check(targetID === pad.id && find('[data-action="peer1"][aria-pressed="true"]'), 'selected recipient not applied');
       for (const action of ['picker', 'push']) await click(action, {action, id: pad.id});
+
+      scene = 'pull phone';
+      snapshot.phoneGroup = 7;
+      snapshot.devices.push({...phone, id:'hidden', hidden:true}, {...phone, id:'pc', platform:'windows'});
+      await poll();
+      await click('pullPhone');
+      const phones = find('dialog #phoneSource');
+      check(!phones.value && phones.options.length === 3 && find('dialog').innerText.includes('前台'), 'expected two visible phones without preselection');
+      await click('confirm');
+      check(find('dialog[open] #error')?.textContent, 'accepted blank phone');
+      phones.value = phone.id;
+      await click('confirm', {action:'pullPhone', id:phone.id, version:7, value:snapshot.server});
+      check(snapshot.target === pad.id, 'changed send target during pull');
+      await click('cancelPhone', {action:'cancelPhone', version:31});
+      check(find('[data-action="pullPhone"]') && find('#toast').textContent === '已取消拉取', 'cancel did not finish');
+      delete snapshot.phonePull;
+      delete snapshot.phoneGroup;
+      snapshot.devices.splice(2);
+      await poll();
 
       scene = 'channel conflict';
       await click('device1');
@@ -205,6 +226,9 @@
 
       scene = 'revoke';
       await click('tab3');
+      check(!find('[data-action="revoke0"]'), 'outbox loaded without refresh');
+      await click('pending');
+      check(!find('[data-action="revoke1"]') && find('main').textContent.includes('领取中'), 'busy claim allows revoke');
       await click('revoke0');
       await click('close');
       await click('revoke0');
@@ -258,6 +282,7 @@
     selectTab(2);
     await shot('05-received', 1, history[15].Name);
     await selectTab(3);
+    await loadPending();
     await shot('06-pending', 1, '资料归档.zip');
     show(2);
     await poll();

@@ -32,6 +32,7 @@ type ClipboardPullPayload struct {
 type clipboardWaiter struct {
 	ctx                      context.Context
 	fromDeviceID, toDeviceID string
+	requireIDs               bool
 	ch                       chan ClipboardPullPayload
 }
 
@@ -365,6 +366,12 @@ func (h *Hub) DeliverP2PAnswer(sessionID, fromDeviceID string, candidates []stri
 
 // RegisterClipboardPull registers a one-shot waiter for an on-demand remote clipboard pull.
 func (h *Hub) RegisterClipboardPull(ctx context.Context, requestID, fromDeviceID, toDeviceID string) (<-chan ClipboardPullPayload, error) {
+	return h.RegisterClipboardRequest(ctx, requestID, fromDeviceID, toDeviceID, false)
+}
+
+// RegisterClipboardRequest binds paired-ID clients to an explicit reverse reply.
+// Legacy phones request desktop data without these optional request headers.
+func (h *Hub) RegisterClipboardRequest(ctx context.Context, requestID, fromDeviceID, toDeviceID string, requireIDs bool) (<-chan ClipboardPullPayload, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, exists := h.clipboardWaiters[requestID]; exists {
@@ -372,6 +379,7 @@ func (h *Hub) RegisterClipboardPull(ctx context.Context, requestID, fromDeviceID
 	}
 	ch := make(chan ClipboardPullPayload, 1)
 	h.clipboardWaiters[requestID] = &clipboardWaiter{
+		requireIDs:   requireIDs,
 		ctx:          ctx,
 		fromDeviceID: fromDeviceID,
 		toDeviceID:   toDeviceID,
@@ -411,10 +419,15 @@ func (h *Hub) CancelClipboardPull(requestID string) {
 
 // DeliverClipboardPull delivers an in-memory clipboard payload to the waiting pull HTTP handler.
 func (h *Hub) DeliverClipboardPull(requestID string, payload ClipboardPullPayload) bool {
+	return h.DeliverClipboardReply(requestID, "", "", payload)
+}
+
+// DeliverClipboardReply checks identity and consumes the slot under one lock.
+func (h *Hub) DeliverClipboardReply(requestID, from, to string, payload ClipboardPullPayload) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	w := h.liveClipboardPullLocked(requestID)
-	if w == nil {
+	if w == nil || (w.requireIDs || from != "" || to != "") && (w.fromDeviceID != to || w.toDeviceID != from) {
 		return false
 	}
 	delete(h.clipboardWaiters, requestID)

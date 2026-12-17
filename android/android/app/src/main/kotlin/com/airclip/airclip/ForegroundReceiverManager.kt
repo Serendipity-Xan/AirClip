@@ -79,6 +79,7 @@ object ForegroundReceiverManager {
     private var activeLanDeviceName: String = ""
     private var activeWsUrl: String = ""
     private var activeWsToken: String = ""
+    private var activeWsEpoch: Long = -1
     @Volatile
     private var lanAddrs: List<String> = emptyList()
     private var reconnectBackoffMs: Long = 2_000L
@@ -206,7 +207,7 @@ object ForegroundReceiverManager {
                 )
             } else {
                 val wantUrl = cfg.normalizedServerUrl()
-                val wsChanged = wantUrl != activeWsUrl || cfg.token != activeWsToken
+                val wsChanged = wantUrl != activeWsUrl || cfg.token != activeWsToken || cfg.connectionEpoch != activeWsEpoch
                 if (wsChanged || webSocket == null || !currentState.wsConnected) {
                     if (wsChanged && webSocket != null) {
                         runCatching { webSocket?.close(1000, "config updated") }
@@ -410,13 +411,17 @@ object ForegroundReceiverManager {
 
         activeWsUrl = base
         activeWsToken = config.token
+        activeWsEpoch = config.connectionEpoch
 
         webSocket?.cancel()
         webSocket = okHttpClient?.newWebSocket(request, object : WebSocketListener() {
+            @Volatile private var desktops: Set<String> = emptySet()
+            @Volatile private var closed = false
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectBackoffMs = 2_000L
                 val freshCfg = p.loadConfig()
-                if (!freshCfg.effectiveVpsEnabled || freshCfg.token != config.token) {
+                if (freshCfg.normalizedServerUrl() != base || freshCfg.token != config.token || freshCfg.deviceId != config.deviceId) {
                     webSocket.cancel()
                     return
                 }
@@ -436,19 +441,41 @@ object ForegroundReceiverManager {
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (webSocket === this@ForegroundReceiverManager.webSocket) {
-                    handleWsMessage(text, base, config.token)
+                    val json = runCatching { JSONObject(text) }.getOrNull() ?: return
+                    when (json.optString("type")) {
+                        "welcome", "devices_updated" -> desktops = ClipboardPull.desktops(json.optJSONArray("devices"))
+                        "clipboard_pull_request" -> {
+                            val ctx = appContext ?: return
+                            val pull = ClipboardPull.ws(json, config.deviceId) ?: return
+                            val initial = p.loadConfig()
+                            if (initial.connectionEpoch != config.connectionEpoch || initial.token != config.token || initial.normalizedServerUrl() != base ||
+                                initial.deviceId != config.deviceId || pull.desktop !in desktops) return
+                            val responder = LiveClipboardReader.responder(ctx, pull, initial) {
+                                !closed && isStarted.get() && webSocket === this@ForegroundReceiverManager.webSocket &&
+                                    pull.desktop in desktops && pull.allowed(initial, p.loadConfig(),
+                                        p.getRemoteDevices().singleOrNull { it.deviceId == pull.desktop })
+                            }
+                            // Never block the WS reader or queue behind incoming file downloads.
+                            p2pExecutor.execute { runCatching { responder.relay() } }
+                            return
+                        }
+                    }
+                    handleWsMessage(json, base, config.token, config.connectionEpoch)
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                closed = true
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                closed = true
                 if (webSocket === this@ForegroundReceiverManager.webSocket) onWsDisconnected(null)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                closed = true
                 if (webSocket === this@ForegroundReceiverManager.webSocket) onWsDisconnected(t.message)
             }
         })
@@ -481,13 +508,12 @@ object ForegroundReceiverManager {
         try { retry() } finally { onTransferFinished() }
     }
 
-    private fun handleWsMessage(raw: String, wsBase: String, wsToken: String) {
+    private fun handleWsMessage(json: JSONObject, wsBase: String, wsToken: String, epoch: Long) {
         val ctx = appContext ?: return
         val p = prefs ?: return
-        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (json.optString("type", "")) {
             "welcome" -> {
-                json.optJSONArray("devices")?.let { mergeAndSaveDevices(ctx, p, it) }
+                json.optJSONArray("devices")?.let { mergeAndSaveDevices(ctx, p, it, epoch) }
                 val pendingArr = json.optJSONArray("pending_items")
                 if (pendingArr != null && pendingArr.length() > 0) {
                     val items = mutableListOf<TransferMeta>()
@@ -504,22 +530,19 @@ object ForegroundReceiverManager {
                                 val cfg = p.loadConfig()
                                 if (!cfg.effectiveVpsEnabled) return@execute
                                 val base = cfg.normalizedServerUrl()
-                                val (toPull, staleClips) = AirClipNet.coalescePendingItems(items.filter { Routes.canPull(cfg, it) })
-                                for (stale in staleClips) {
-                                    AirClipNet.ackRelayItem(base, cfg.token, stale.transferId)
-                                }
+                                if (cfg.connectionEpoch != epoch || base != wsBase || cfg.token != wsToken) return@execute
+                                val toPull = AirClipNet.coalescePendingItems(items.filter {
+                                    AirClipNet.canReceivePending(cfg, it)
+                                }).first
                                 for (item in toPull) {
-                                    val res = AirClipNet.pullRelayItem(
+                                    AirClipNet.pullRelayItem(
                                         context = ctx,
                                         prefs = p,
                                         serverUrl = base,
                                         token = cfg.token,
-                                        meta = item.copy(mode = item.mode.ifBlank { "offline" }),
+                                        meta = item,
                                         postNotification = true
                                     )
-                                    if (item.relayVersion == 1 && res.isSuccess && !res.getOrThrow().skipped) {
-                                        AirClipNet.ackRelayItem(base, cfg.token, item.transferId)
-                                    }
                                 }
                             } finally {
                                 onTransferFinished()
@@ -529,7 +552,7 @@ object ForegroundReceiverManager {
                 }
             }
             "devices_updated" -> {
-                json.optJSONArray("devices")?.let { mergeAndSaveDevices(ctx, p, it) }
+                json.optJSONArray("devices")?.let { mergeAndSaveDevices(ctx, p, it, epoch) }
             }
             "incoming_transfer" -> {
                 val transferObj = json.optJSONObject("transfer") ?: return
@@ -540,9 +563,9 @@ object ForegroundReceiverManager {
                     try {
                         if (!Routes.canPull(p.loadConfig(), meta)) Routes.syncServer(p)
                         val cfg = p.loadConfig()
-                        if (cfg.normalizedServerUrl() != wsBase || cfg.token != wsToken) return@execute
+                        if (cfg.connectionEpoch != epoch || cfg.normalizedServerUrl() != wsBase || cfg.token != wsToken) return@execute
                         val base = cfg.normalizedServerUrl()
-                        val res = AirClipNet.pullRelayItem(
+                        AirClipNet.pullRelayItem(
                             context = ctx,
                             prefs = p,
                             serverUrl = base,
@@ -550,9 +573,6 @@ object ForegroundReceiverManager {
                             meta = meta,
                             postNotification = true
                         )
-                        if (res.isSuccess && !res.getOrThrow().skipped && meta.mode == "offline") {
-                            AirClipNet.ackRelayItem(base, cfg.token, meta.transferId)
-                        }
                     } finally {
                         onTransferFinished()
                     }
@@ -617,7 +637,8 @@ object ForegroundReceiverManager {
                                     prefs = p,
                                     meta = incoming,
                                     inputStream = stream,
-                                    postNotification = true
+                                    postNotification = true,
+                                    explicitPull = meta.explicitTextPull
                                 )
                                 outcome.ok
                             }
@@ -630,13 +651,14 @@ object ForegroundReceiverManager {
         }
     }
 
-    private fun mergeAndSaveDevices(ctx: Context, p: AirClipPrefs, arr: JSONArray) {
+    private fun mergeAndSaveDevices(ctx: Context, p: AirClipPrefs, arr: JSONArray, epoch: Long) {
         val cfg = p.loadConfig()
+        if (cfg.connectionEpoch != epoch) return
         val prevById = p.getCachedDevices().associateBy { it.deviceId }
         val updated = mutableListOf<DeviceInfo>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val d = DeviceInfo.fromJson(obj)
+            val d = DeviceInfo.fromJson(obj, fallbackPlatform = "")
             if (d.deviceId.isBlank() || d.deviceId == cfg.deviceId) continue
             val prev = prevById[d.deviceId]
             updated.add(
@@ -649,8 +671,7 @@ object ForegroundReceiverManager {
                 )
             )
         }
-        p.saveCachedDevices(updated)
-        AirClipReceiverSink.broadcastHistoryUpdated(ctx)
+        if (p.saveCachedDevices(updated, epoch)) AirClipReceiverSink.broadcastHistoryUpdated(ctx)
     }
 
     fun stopInternal() {

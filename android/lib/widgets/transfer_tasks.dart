@@ -29,7 +29,7 @@ class _TransferTasksState extends State<TransferTasks>
   String? opened;
   Timer? timer;
   bool busy = false, fetching = false;
-  DateTime next = DateTime(0);
+  bool outgoingLoaded = false;
   bool get detail => widget.batch != null;
   @override
   void initState() {
@@ -73,9 +73,6 @@ class _TransferTasksState extends State<TransferTasks>
       if (data.isNotEmpty || rows.isNotEmpty) {
         setState(() => rows = data);
       }
-      if (!detail && widget.sending != false && DateTime.now().isAfter(next)) {
-        unawaited(loadOutgoing());
-      }
     } on MissingPluginException {
       timer?.cancel();
     } on PlatformException {
@@ -85,24 +82,51 @@ class _TransferTasksState extends State<TransferTasks>
     }
   }
 
+  Future<void> revoke(_Row item) async {
+    if (fetching || item['in_flight'] != false) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('撤回这项公网暂存？'),
+        content: Text('${item['name']} · ${item['target'] ?? ''}\n撤回后对方将无法领取此项。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认撤回'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true && outgoing.contains(item)) {
+      await loadOutgoing(item['id'] as String);
+    }
+  }
+
   Future<void> loadOutgoing([String? id]) async {
     if (fetching) return;
-    fetching = true;
+    setState(() => fetching = true);
     try {
       if (id != null) {
         await _bridge.invokeMethod('outgoing', {'transfer_id': id});
       }
       final list = await _bridge.invokeListMethod<_Row>('outgoing') ?? [];
-      if (mounted) setState(() => outgoing = list);
+      if (mounted) {
+        setState(() {
+          outgoing = list;
+          outgoingLoaded = true;
+        });
+      }
     } on PlatformException {
-      if (id != null && mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('撤回失败，请刷新后重试')));
+      if (mounted) {
+        outgoing = [];
+        outgoingLoaded = false;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(id == null ? '暂存列表不可用' : '撤回结果未确认，请刷新。领取中的项目无法撤回。'),
+        ));
       }
     } finally {
-      next = DateTime.now().add(const Duration(seconds: 8));
-      fetching = false;
+      if (mounted) setState(() => fetching = false);
     }
   }
 
@@ -184,8 +208,7 @@ class _TransferTasksState extends State<TransferTasks>
         .expand((e) => e.value)
         .toList();
     final scheme = Theme.of(context).colorScheme;
-    final showPending =
-        !detail && widget.sending != false && outgoing.isNotEmpty;
+    final showPending = !detail && widget.sending != false;
     if (!detail && groups.isEmpty && !showPending) {
       return const Padding(
         padding: EdgeInsets.only(top: 72),
@@ -527,10 +550,18 @@ class _TransferTasksState extends State<TransferTasks>
           for (var i = 0; i < groups.length; i++) card(i),
         ],
         if (showPending)
-          ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            title: Text('待对方接收 · ${outgoing.length}'),
+          Column(
             children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(outgoingLoaded ? '发出暂存 · ${outgoing.length}' : '发出暂存'),
+                subtitle: const Text('手动刷新，列表变化不能证明已送达'),
+                trailing: IconButton(
+                  tooltip: '刷新发出暂存',
+                  onPressed: fetching ? null : () => loadOutgoing(),
+                  icon: const Icon(Icons.refresh),
+                ),
+              ),
               for (final item in outgoing)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -542,10 +573,10 @@ class _TransferTasksState extends State<TransferTasks>
                     '${DateTime.fromMillisecondsSinceEpoch((item['expires'] as int) * 1000).toString().substring(0, 16)} 到期',
                   ),
                   trailing: TextButton(
-                    onPressed: fetching
+                    onPressed: fetching || item['in_flight'] != false
                         ? null
-                        : () => loadOutgoing(item['id'] as String),
-                    child: const Text('撤回'),
+                        : () => revoke(item),
+                    child: Text(item['in_flight'] == true ? '领取中' : '撤回'),
                   ),
                 ),
             ],

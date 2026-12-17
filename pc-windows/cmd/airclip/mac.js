@@ -23,7 +23,7 @@ let s, page = 0, tab = 0, lastNotice, toastTimer;
 function post(op, id = '', value = '', requestID) {
   const message = {op, id, value: String(value)};
   if (requestID) Object.assign(message, {requestID, session: s.network.session});
-  if (['receiveRelay','ignoreRelay','refreshRelay','revokeRelay'].includes(op)) message.session = s.network.session;
+  if (['receiveRelay','ignoreRelay','refreshRelay','revokeRelay','pullPhone'].includes(op)) message.session = s.network.session;
   if (s?.network?.groupEpoch) message.groupEpoch = s.network.groupEpoch;
   window.webkit.messageHandlers.airclip.postMessage(message);
 }
@@ -171,6 +171,16 @@ function connection(device) {
     <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${channel}</small></div>
   </div>`;
 }
+function pullablePhones() {
+  return s.devices.filter(d => d.id && d.id !== s.network?.deviceID && !d.hidden && onlinePeer(d) &&
+    d.platform?.toLowerCase() === 'android' && d.canPull === true);
+}
+function phoneChoices() {
+  const rows = pullablePhones().map(d => `<div class="row identity">
+    <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3><p>${esc(d.id)}</p></div>
+    ${command('pullPhone', d.id, '拉取')}</div>`);
+  return list(rows.join('') || empty('devices', '暂无可用手机，请检查手机网络和传输通道'));
+}
 function home() {
   const liveCount = s.tasks.filter(isLive).length;
   const device = currentDevice();
@@ -179,7 +189,8 @@ function home() {
   const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '自动发现不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
   const card = (action, icon, tone, title, hint) => {
     const transfer = action === 'picker' || action === 'push';
-    const attrs = action === 'dropzone' ? 'id="drop" title="从 Finder 拖入，或点击打开投递浮窗"' : '';
+    const attrs = action === 'dropzone' ? 'id="drop" title="从 Finder 拖入，或点击打开投递浮窗"' :
+      action === 'choosePhone' && (!networkReady() || s.phonePullBusy) ? 'disabled' : '';
     return `<button class="quick" ${attrs} data-action="${action}" ${transfer ? `data-id="${esc(s.target)}" ${ready ? '' : 'disabled'}` : ''}>
       <span class="${tone}">${svg(icon)}</span><strong>${title}</strong><small class="cut" title="${esc(hint)}">${esc(hint)}</small></button>`;
   };
@@ -187,8 +198,8 @@ function home() {
     <div class="home"><div>${connection(device)}
       ${heading('发送文件', btn(s.qrReady ? 'pair' : 'import', s.qrReady ? '扫码配对' : '导入配对', s.qrReady ? 'pair' : 'download'))}
       <div class="grid">${card('picker', 'file', 'good', '选择文件', '多选文件或文件夹（ZIP）')}${card('dropzone', 'upload', 'blue', '拖到这里发送', '从 Finder 拖入')}</div>
-      ${heading('剪贴板与收件')}
-      <div class="grid">${card('push', 'clip', 'purple', '发送剪贴板', '发送当前剪贴板内容')}${card('open', 'folder', 'accent', '打开接收目录', s.dir)}</div>
+      ${heading('剪贴板')}
+      <div class="grid">${card('push', 'clip', 'purple', '发送剪贴板', '发送当前剪贴板内容')}${card('choosePhone', 'download', 'accent', s.phonePullBusy ? '正在拉取…' : '拉取剪贴板', '手机 AirClip 需保持前台')}</div>
     </div><div>
       ${heading('正在传输', btn('live', '查看全部' + (liveCount > 1 ? ` (${liveCount})` : '')))}
       <div id="live" class="list">${liveTasks()}</div>
@@ -817,6 +828,17 @@ function action({action: op, id, value}) {
       if (mode === 'hide' || mode === 'remove') post(mode, id);
       return;
     }
+    case 'choosePhone':
+      if (networkReady() && !s.phonePullBusy) {
+        modal('拉取剪贴板', `<p>请选择 Android 手机，并让手机 AirClip 保持前台。拉取的文本或图片将写入这台 Mac 的剪贴板。</p>
+          <div id="phoneChoices">${phoneChoices()}</div>`, 'phone', btn('refresh', '重新探测', 'radar'));
+      }
+      return;
+    case 'pullPhone':
+      if (!dialog.open || dialog.dataset.mode !== 'phone' || !networkReady() || s.phonePullBusy ||
+          !pullablePhones().some(d => d.id === id)) return;
+      dialog.close();
+      return post(op, id);
     case 'target':
       if (!s.devices.some(candidate)) return navigate(2);
       return modal('选择设备', `<div id="targets">${deviceList()}</div>`, 'target', btn('nav2', '管理与配对设备', 'devices'));
@@ -951,7 +973,7 @@ window.airclipUpdate = snapshot => {
     changes.clear();
     if (!s.ready) sessionSave = null;
     else if (dialog.open && ['server','rename'].includes(editor?.pending?.op)) sessionSave = editor.pending;
-    if (dialog.open && (editor || changedGroup && ['device','hide','remove','target'].includes(dialog.dataset.mode))) {
+    if (dialog.open && (editor || dialog.dataset.mode === 'phone' || changedGroup && ['device','hide','remove','target'].includes(dialog.dataset.mode))) {
       window.airclipClearSecrets();
       dialog.close();
     }
@@ -972,6 +994,10 @@ window.airclipUpdate = snapshot => {
     return $('.record[aria-current]')?.scrollIntoView({block: 'center'});
   }
   if (dialog.open && dialog.dataset.mode === 'sendKeys' && previous?.keysError !== s.keysError) showKeyErrors();
+  if (dialog.open && dialog.dataset.mode === 'phone') {
+    if (s.phonePullBusy) dialog.close();
+    else if (!sameData(previous?.devices, s.devices)) $('#phoneChoices').innerHTML = phoneChoices();
+  }
   if (previous && dialog.open && dialog.dataset.mode === 'target' &&
       ['devices', 'target', 'defaultTarget', 'ready'].some(key => !sameData(previous[key], s[key]))) {
     $('#targets').innerHTML = deviceList();

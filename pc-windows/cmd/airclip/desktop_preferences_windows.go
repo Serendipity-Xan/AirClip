@@ -153,7 +153,7 @@ func setDesktopPreference(store *config.Store, q command) error {
 		case v.CacheDays < 1 || v.CacheDays > 365:
 			return errors.New("缓存保留期限为 1–365 天")
 		case v.CacheMB < 64 || v.CacheMB > 102400:
-			return errors.New("缓存容量范围为 64–102400 MB")
+			return errors.New("缓存容量范围为 64–102400 MiB")
 		case v.RelayThreads < config.MinRelayMaxThreads || v.RelayThreads > config.MaxRelayMaxThreads:
 			return fmt.Errorf("中转线程数范围为 %d–%d", config.MinRelayMaxThreads, config.MaxRelayMaxThreads)
 		}
@@ -180,7 +180,8 @@ func setDesktopPreference(store *config.Store, q command) error {
 	return err
 }
 
-func desktopRelayAction(ctx context.Context, c config.Config, client *sender.Sender, q command) (any, error) {
+func desktopRelayAction(ctx context.Context, store *config.Store, outgoing *outbox, client *sender.Sender, q command) (any, error) {
+	c := store.Network()
 	if c.Disconnect || c.ServerURL == "" || c.Token == "" {
 		return nil, errors.New("请先配置并启用服务器")
 	}
@@ -192,13 +193,13 @@ func desktopRelayAction(ctx context.Context, c config.Config, client *sender.Sen
 				return nil, errors.New("缺少有效的暂存文件编号")
 			}
 		}
-		items, err := pendingFiles(ctx, c, revoke)
+		items, err := outgoing.load(ctx, store, revoke)
 		if err != nil {
 			return nil, err
 		}
 		rows := make([]objectMap, 0, len(items))
 		for _, item := range items {
-			rows = append(rows, objectMap{"id": item.ID, "name": item.Name, "expires": item.Expires})
+			rows = append(rows, objectMap{"id": item.ID, "name": item.Name, "expires": item.Expires, "inFlight": item.InFlight})
 		}
 		return rows, nil
 	}

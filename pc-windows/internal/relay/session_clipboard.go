@@ -123,7 +123,7 @@ func (c *Client) requestClipboard(socketCtx context.Context, auth config.Config,
 		default:
 			return
 		}
-		err := c.postClipboard(ctx, auth, id, snapshot, func() bool {
+		err := c.postClipboard(ctx, auth, id, peer, snapshot, func() bool {
 			return c.clipboardRoute(ctx, auth, peer) == route
 		})
 		if len(snapshot.Body) != 0 && c.opts.OnClipboardSent != nil {

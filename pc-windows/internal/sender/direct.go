@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/p2p"
@@ -37,10 +38,19 @@ func NewDirectSender(store *config.Store, snapshot config.Config, target string,
 	return s
 }
 
+// SetDirectSetupDeadline pins the original wait deadline before sending.
+// Established tunnels keep the caller's transfer context.
+func (s *Sender) SetDirectSetupDeadline(deadline time.Time) {
+	if s.direct != nil {
+		s.direct.setupDeadline = deadline
+	}
+}
+
 type directPeer struct {
 	*http.Transport
 	device, token, server, target string
 	generation                    uint64
+	setupDeadline                 time.Time
 	admitted                      bool
 	get                           func() config.Config
 }
@@ -224,6 +234,7 @@ func (s *Sender) sendP2P(ctx context.Context, cfg config.Config, target protocol
 		PunchTimeout: s.p2pPunchTimeout, OfferHTTPTimeout: s.p2pOfferTimeout,
 	}
 	if s.direct != nil {
+		opts.SetupDeadline = s.direct.setupDeadline
 		opts.GroupGeneration = &cfg.GroupGeneration
 		opts.Check = s.direct.check
 	}

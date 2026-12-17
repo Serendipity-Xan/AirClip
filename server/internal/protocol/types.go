@@ -220,6 +220,7 @@ type WSClipboardPullRequestMessage struct {
 	Type         string `json:"type"`
 	RequestID    string `json:"request_id"`
 	FromDeviceID string `json:"from_device_id"`
+	ToDeviceID   string `json:"to_device_id"`
 }
 
 // WSClientMessage covers inbound WebSocket signaling frames (hello, update_lan, p2p_answer).

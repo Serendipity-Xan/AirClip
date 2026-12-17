@@ -34,6 +34,7 @@ import javax.net.ssl.SSLSocket
  *
  * Implements PROTOCOL.md §5.1 + LAN parallel multipart endpoints:
  *  - GET  /api/v1/lan/ping
+ *  - GET  /api/v1/lan/clipboard
  *  - POST /api/v1/lan/push
  *  - POST /api/v1/lan/multipart/init
  *  - PUT  /api/v1/lan/multipart/{transfer_id}/{chunk_index}
@@ -48,6 +49,7 @@ import javax.net.ssl.SSLSocket
 class LanHttpsReceiverServer private constructor(
     private val context: Context?,
     private val configProvider: () -> AirClipConfig,
+    private val clipboard: LanClipboardHandler? = null,
     private val exchangePolicy: ((String, JSONObject?, String) -> AirClipConfig)? = null,
     private val tempDirProvider: () -> File,
     private val streamReceiver: (AirClipReceiverSink.IncomingMeta, InputStream) -> AirClipReceiverSink.ReceiveOutcome,
@@ -67,6 +69,9 @@ class LanHttpsReceiverServer private constructor(
     ) : this(
         context = context.applicationContext,
         configProvider = { prefs.loadConfig() },
+        clipboard = { cfg, pull, remote, out, running ->
+            LanClipboardResponse.serve(context.applicationContext, prefs, cfg, pull, remote, out, running)
+        },
         exchangePolicy = { peer, policy, token -> Routes.exchange(prefs, peer, policy, token) },
         tempDirProvider = { File(context.applicationContext.cacheDir, "airclip_lan_mp") },
         streamReceiver = { meta, stream ->
@@ -163,15 +168,16 @@ class LanHttpsReceiverServer private constructor(
         if (!running.compareAndSet(false, true)) return boundPort
         cleanupStaleTempFiles()
         val factory = identity.sslContext.serverSocketFactory
+        val bindHost = if (context == null) "127.0.0.1" else "0.0.0.0"
         val sock = try {
             (factory.createServerSocket() as SSLServerSocket).apply {
                 reuseAddress = true
-                bind(InetSocketAddress("0.0.0.0", preferredPort), 32)
+                bind(InetSocketAddress(bindHost, preferredPort), 32)
             }
         } catch (_: Exception) {
             (factory.createServerSocket() as SSLServerSocket).apply {
                 reuseAddress = true
-                bind(InetSocketAddress("0.0.0.0", 0), 32)
+                bind(InetSocketAddress(bindHost, 0), 32)
             }
         }
         serverSocket = sock
@@ -298,6 +304,11 @@ class LanHttpsReceiverServer private constructor(
                         if (colon > 0) {
                             val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                             val v = line.substring(colon + 1).trim()
+                            if (path == "/api/v1/lan/clipboard" && k in headers &&
+                                (k == "authorization" || k == "content-length" || k == "x-airclip-from-id" || k == "x-airclip-to-id")) {
+                                sendJson(rawOut, 400, "Bad Request", "{}", keepAlive = false)
+                                return
+                            }
                             headers[k] = v
                         }
                     }
@@ -336,6 +347,15 @@ class LanHttpsReceiverServer private constructor(
                             if(state=="cancelled") sweepExpiredSessions()
                             sendJson(rawOut,200,"OK",JSONObject().put("state",state).put("group",TransferTasks.group(headers["x-airclip-task"].orEmpty())).toString(),keepAlive=clientWantsKeepAlive)
                             clientWantsKeepAlive
+                        }
+                        method == "GET" && path == "/api/v1/lan/clipboard" -> {
+                            val pull = ClipboardPull.lan(headers, config.deviceId)
+                            if (pull == null || clipboard == null) {
+                                sendJson(rawOut, 400, "Bad Request", """{"error":"请刷新设备并选择正确的手机后重试"}""", keepAlive = false)
+                            } else {
+                                clipboard.invoke(config, pull, s.inetAddress.hostAddress.orEmpty(), rawOut) { running.get() }
+                            }
+                            false
                         }
                         method == "GET" && path == "/api/v1/lan/ping" -> {
                             val body = JSONObject().apply {
@@ -1074,11 +1094,13 @@ class LanHttpsReceiverServer private constructor(
             fileCommitter: (AirClipReceiverSink.IncomingMeta, File, Long) -> AirClipReceiverSink.ReceiveOutcome,
             onTransferStateChange: ((Boolean) -> Unit)? = null,
             idleTimeoutMs: Long = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
-            janitorIntervalMs: Long = DEFAULT_JANITOR_INTERVAL_MS
+            janitorIntervalMs: Long = DEFAULT_JANITOR_INTERVAL_MS,
+            clipboard: LanClipboardHandler? = null
         ): LanHttpsReceiverServer {
             return LanHttpsReceiverServer(
                 context = null,
                 configProvider = { config },
+                clipboard = clipboard,
                 tempDirProvider = { tempDir },
                 streamReceiver = streamReceiver,
                 fileCommitter = fileCommitter,

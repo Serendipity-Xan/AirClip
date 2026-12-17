@@ -209,7 +209,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             const SizedBox(height: 16),
             Text(
-              '局域网毫秒级加密直连优先，自动回落公网流式加速与离线暂存；打开即收、退出零常驻耗电。',
+              '优先局域网，再按通道设置尝试 P2P。等待直连最多 15 秒，只有本批确认后才会上传到服务器。',
               style: TextStyle(
                 fontSize: 13,
                 height: 1.5,
@@ -913,7 +913,7 @@ class _TransferChannelSubPageState extends State<_TransferChannelSubPage> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '手机离线时，不超过此大小的文件会先暂存在 VPS，打开 App 首页即自动拉取。',
+                      '此上限仅限制服务器暂存大小。发送端仍需为本批单独确认公网暂存。',
                       style: TextStyle(
                         fontSize: 12,
                         height: 1.4,

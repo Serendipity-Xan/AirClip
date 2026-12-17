@@ -7,16 +7,15 @@ import android.os.Build
 import org.json.JSONArray
 import java.security.SecureRandom
 
-class AirClipPrefs(context: Context) {
-    private val appContext: Context = context.applicationContext
-    private val prefs: SharedPreferences =
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class AirClipPrefs internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    )
 
-    fun loadConfig(): AirClipConfig {
-        val deviceId = synchronized(AirClipPrefs::class.java) {
-            prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty().ifEmpty {
-                generateAndroidDeviceId().also { prefs.edit().putString(KEY_DEVICE_ID, it).apply() }
-            }
+    // Route updates hold this same monitor across loadConfig() and saveRoutes().
+    fun loadConfig(): AirClipConfig = synchronized(Routes) {
+        val deviceId = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty().ifEmpty {
+            generateAndroidDeviceId().also { prefs.edit().putString(KEY_DEVICE_ID, it).apply() }
         }
         val defaultName = buildDefaultDeviceName()
         val deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName)?.ifBlank { defaultName } ?: defaultName
@@ -25,7 +24,7 @@ class AirClipPrefs(context: Context) {
         val rawAllowVps = prefs.getBoolean(KEY_ALLOW_VPS, true)
         val safeAllowLan = if (!rawAllowLan && !rawAllowVps) true else rawAllowLan
 
-        return AirClipConfig(
+        AirClipConfig(
             deviceId = deviceId,
             deviceName = deviceName,
             serverUrl = prefs.getString(KEY_SERVER_URL, "")?.trim()?.trimEnd('/').orEmpty(),
@@ -46,7 +45,8 @@ class AirClipPrefs(context: Context) {
             allowLan = safeAllowLan,
             allowVps = rawAllowVps,
             routes = Routes.decode(prefs.getString("pair_routes", null), deviceId),
-            disconnected = prefs.getBoolean("disconnected",false)
+            disconnected = prefs.getBoolean("disconnected",false),
+            connectionEpoch = prefs.getLong(KEY_EPOCH, 0L)
         )
     }
 
@@ -55,10 +55,25 @@ class AirClipPrefs(context: Context) {
         routes.forEach { (id,row)->data.put(id,row.json()) }
         check(prefs.edit().putString("pair_routes",data.toString()).commit())
     }
-    fun saveConfig(updates: Map<String, Any?>): AirClipConfig {
-        (updates["disconnected"] as? Boolean)?.let {prefs.edit().putBoolean("disconnected",it).apply()}
+
+    private fun clearGroup(editor: SharedPreferences.Editor) {
+        editor.remove(KEY_CACHED_DEVICES).remove("peers_updated").remove("pair_routes")
+            .remove(KEY_MANUAL_LAN_ADDR).remove(KEY_DEFAULT_TARGET_ID)
+        for (key in prefs.all.keys) {
+            if (key.startsWith("alias_") || key.startsWith("keep_")) editor.remove(key)
+        }
+    }
+
+    fun saveConfig(updates: Map<String, Any?>): AirClipConfig = synchronized(Routes) {
         val current = loadConfig()
         val editor = prefs.edit()
+        val disconnected = updates["disconnected"] as? Boolean ?: current.disconnected
+        editor.putBoolean("disconnected", disconnected)
+        val tokenChanged = updates.containsKey("token") && (updates["token"] as? String)?.trim().orEmpty() != current.token
+        if (tokenChanged) clearGroup(editor)
+        val changed = disconnected != current.disconnected || tokenChanged ||
+            (updates.containsKey("server_url") && (updates["server_url"] as? String)?.trim()?.trimEnd('/').orEmpty() != current.serverUrl)
+        if (changed) editor.putLong(KEY_EPOCH, current.connectionEpoch + 1)
         if (updates.containsKey("device_name")) {
             val v = (updates["device_name"] as? String)?.trim().orEmpty()
             editor.putString(KEY_DEVICE_NAME, v.ifEmpty { current.deviceName })
@@ -73,11 +88,12 @@ class AirClipPrefs(context: Context) {
         }
         if (updates.containsKey("manual_lan_addr")) {
             val v = (updates["manual_lan_addr"] as? String)?.trim().orEmpty()
-            editor.putString(KEY_MANUAL_LAN_ADDR, v)
+            // The settings form also submits unchanged fields from the previous group.
+            if (!tokenChanged || v != current.manualLanAddr) editor.putString(KEY_MANUAL_LAN_ADDR, v)
         }
         if (updates.containsKey("default_target_id")) {
             val v = (updates["default_target_id"] as? String)?.trim().orEmpty()
-            editor.putString(KEY_DEFAULT_TARGET_ID, v)
+            if (!tokenChanged || v != current.defaultTargetId) editor.putString(KEY_DEFAULT_TARGET_ID, v)
         }
         if (updates.containsKey("ask_when_multiple")) {
             (updates["ask_when_multiple"] as? Boolean)?.let {
@@ -161,7 +177,7 @@ class AirClipPrefs(context: Context) {
             editor.putBoolean(KEY_ALLOW_VPS, nextAllowVps)
         }
         editor.apply()
-        return loadConfig()
+        loadConfig()
     }
 
     fun setClipboardSyncEnabled(enabled: Boolean) {
@@ -194,10 +210,14 @@ class AirClipPrefs(context: Context) {
 
     fun isExcludeFromRecents(): Boolean = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
 
-    fun applyPairing(payload: PairingPayload): AirClipConfig {
-        val selfId=loadConfig().deviceId
+    fun applyPairing(payload: PairingPayload): AirClipConfig = synchronized(Routes) {
+        val before = loadConfig()
+        val selfId = before.deviceId
         require(payload.targetId.trim()!=selfId) {"不能与本机配对"}
         val editor = prefs.edit()
+        val tokenChanged = payload.token.isNotBlank() && payload.token.trim() != before.token
+        if (tokenChanged) clearGroup(editor)
+        editor.putLong(KEY_EPOCH, before.connectionEpoch + 1)
         // Always write serverUrl (including empty string) so scanning a pure-LAN QR cleanly clears old serverUrl.
         val normalizedUrl = payload.serverUrl.trim().trimEnd('/')
         editor.putString(KEY_SERVER_URL, normalizedUrl)
@@ -213,11 +233,7 @@ class AirClipPrefs(context: Context) {
         }
         if (payload.targetId.isNotBlank()) {
             editor.putString(KEY_DEFAULT_TARGET_ID, payload.targetId.trim())
-        }
-        editor.apply()
-
-        if (payload.targetId.isNotBlank()) {
-            val existing = getCachedDevices().toMutableList()
+            val existing = if (tokenChanged) mutableListOf() else readCachedDevices().toMutableList()
             val targetId = payload.targetId.trim()
             val idx = existing.indexOfFirst { it.deviceId == targetId }
             val trimmedLan = payload.lanAddr.trim()
@@ -228,7 +244,7 @@ class AirClipPrefs(context: Context) {
             val paired = DeviceInfo(
                 deviceId = targetId,
                 name = resolvedName,
-                platform = if (idx >= 0) existing[idx].platform else "windows",
+                platform = DeviceInfo.resolvePlatform(payload.platform, existing.getOrNull(idx)),
                 online = false,
                 lanAddrs = if (idx >= 0) (addrs + existing[idx].lanAddrs).distinct() else addrs,
                 lanCertFp = payload.certFp.trim().lowercase().ifBlank {
@@ -240,12 +256,15 @@ class AirClipPrefs(context: Context) {
                 bestLanAddr = trimmedLan
             )
             if (idx >= 0) existing[idx] = paired else existing.add(0, paired)
-            saveCachedDevices(existing)
+            writeDevices(editor, selfId, existing, emptyList())
         }
-        return loadConfig()
+        editor.apply()
+        loadConfig()
     }
 
-    fun getCachedDevices(): List<DeviceInfo> {
+    fun getCachedDevices(): List<DeviceInfo> = synchronized(Routes) { readCachedDevices() }
+
+    private fun readCachedDevices(): List<DeviceInfo> {
         val raw = prefs.getString(KEY_CACHED_DEVICES, "[]") ?: "[]"
         return try {
             val arr = JSONArray(raw)
@@ -261,39 +280,55 @@ class AirClipPrefs(context: Context) {
         }
     }
 
-    fun getRemoteDevices(): List<DeviceInfo> {
+    fun getRemoteDevices(): List<DeviceInfo> = synchronized(Routes) {
         val cfg = loadConfig()
         val recent = System.currentTimeMillis()-prefs.getLong("peers_updated",0L) in 0..60000L
         val devices = getCachedDevices().map { if(recent) it else it.copy(online=false,lanReachable=false) }
-        return candidates(devices,cfg)
+        candidates(devices,cfg)
     }
 
-    fun candidates(devices:List<DeviceInfo>, cfg: AirClipConfig):List<DeviceInfo> = devices.distinctBy { it.deviceId }.filter {
-        it.deviceId.isNotBlank() && it.deviceId != cfg.deviceId && (it.online || it.lanReachable || cfg.routes[it.deviceId]?.address?.isNotBlank()==true || it.deviceId == cfg.defaultTargetId || prefs.getBoolean("keep_"+it.deviceId,false))
-    }.map { d -> d.copy(name=prefs.getString("alias_"+d.deviceId,null)?.takeIf {it.isNotBlank()} ?: d.name) }
-
-    fun managedDevices():List<Map<String,Any?>> {
-        val cfg=loadConfig()
-        return getCachedDevices().filter {it.deviceId != cfg.deviceId}.distinctBy{it.deviceId}.map {d -> d.toMap()+mapOf("alias" to prefs.getString("alias_"+d.deviceId,""), "keep" to (prefs.getBoolean("keep_"+d.deviceId,false) || cfg.defaultTargetId==d.deviceId))}
+    fun candidates(devices: List<DeviceInfo>, cfg: AirClipConfig): List<DeviceInfo> = synchronized(Routes) {
+        if (cfg.connectionEpoch != prefs.getLong(KEY_EPOCH, 0L)) return emptyList()
+        devices.distinctBy { it.deviceId }.filter {
+            it.deviceId.isNotBlank() && it.deviceId != cfg.deviceId && (it.online || it.lanReachable ||
+                cfg.routes[it.deviceId]?.address?.isNotBlank() == true || it.deviceId == cfg.defaultTargetId ||
+                prefs.getBoolean("keep_" + it.deviceId, false))
+        }.map { d -> d.copy(name = prefs.getString("alias_" + d.deviceId, null)?.takeIf { it.isNotBlank() } ?: d.name) }
     }
 
-    fun editDevice(id:String, alias:String, keep:Boolean) {
+    fun managedDevices():List<Map<String,Any?>> = synchronized(Routes) {
         val cfg=loadConfig()
-        if(id.isBlank() || id==cfg.deviceId) return
+        readCachedDevices().filter {it.deviceId != cfg.deviceId}.distinctBy{it.deviceId}.map {d -> d.toMap()+mapOf("alias" to prefs.getString("alias_"+d.deviceId,""), "keep" to (prefs.getBoolean("keep_"+d.deviceId,false) || cfg.defaultTargetId==d.deviceId))}
+    }
+
+    fun editDevice(id:String, alias:String, keep:Boolean) = synchronized(Routes) {
+        val cfg=loadConfig()
+        if(id.isBlank() || id==cfg.deviceId) return@synchronized
         val edit=prefs.edit().putString("alias_"+id,alias.trim().take(48)).putBoolean("keep_"+id,keep)
         if(!keep && cfg.defaultTargetId==id) edit.remove(KEY_DEFAULT_TARGET_ID)
         edit.apply()
     }
 
-    fun saveCachedDevices(devices: List<DeviceInfo>) {
+    // Bind the refresh to its original configuration, even across worker threads or a switch back.
+    fun saveCachedDevices(devices: List<DeviceInfo>, expectedEpoch: Long): Boolean = synchronized(Routes) {
+        if (expectedEpoch != prefs.getLong(KEY_EPOCH, 0L)) return false
+        val editor = prefs.edit()
+        writeDevices(editor, loadConfig().deviceId, devices, readCachedDevices())
+        editor.apply()
+        true
+    }
+
+    private fun writeDevices(editor: SharedPreferences.Editor, self: String, devices: List<DeviceInfo>, previous: List<DeviceInfo>) {
         val arr = JSONArray()
-        val self = loadConfig().deviceId
         val seen = mutableSetOf(self)
+        val cached = previous.associateBy { it.deviceId }
         for (d in devices) {
-            if (d.deviceId.isNotBlank() && seen.add(d.deviceId)) arr.put(d.toJson())
+            if (d.deviceId.isBlank() || !seen.add(d.deviceId)) continue
+            val platform = DeviceInfo.resolvePlatform(d.platform, cached[d.deviceId])
+            arr.put(if (platform == d.platform) d.toJson() else d.copy(platform = platform).toJson())
         }
-        for(d in getCachedDevices()) if(seen.add(d.deviceId)) arr.put(d.copy(online=false,lanReachable=false).toJson())
-        prefs.edit().putLong("peers_updated",System.currentTimeMillis()).putString(KEY_CACHED_DEVICES, arr.toString()).apply()
+        for(d in cached.values) if(seen.add(d.deviceId)) arr.put(d.copy(online=false,lanReachable=false).toJson())
+        editor.putLong("peers_updated", System.currentTimeMillis()).putString(KEY_CACHED_DEVICES, arr.toString())
     }
 
     fun getHistory(): List<TransferHistoryEntry> {
@@ -330,6 +365,7 @@ class AirClipPrefs(context: Context) {
         private const val PREFS_NAME = "airclip_prefs"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_EPOCH = "connection_epoch"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_TOKEN = "token"
         private const val KEY_MANUAL_LAN_ADDR = "manual_lan_addr"

@@ -83,6 +83,7 @@ extension AppDelegate {
     }
 
     func resetNetworkRequests() {
+        invalidatePhonePull(silently: true)
         networkRequests.removeAll()
         networkReceipts.removeAll()
     }
@@ -91,6 +92,7 @@ extension AppDelegate {
         // A token-changing save emits paired immediately before its receipt.
         networkRequests = networkRequests.filter { pairing && $0.value.op == "server" }
         networkReceipts.removeAll()
+        phonePull = nil
         networkInfo = nil
         relayInvites.removeAll()
         setOutgoing(nil)
@@ -131,6 +133,10 @@ extension AppDelegate {
             guard !inBackground, !NSApp.isHidden else { return }
             networkRequests = networkRequests.filter { !$0.value.secret }
         }
+        if ["server", "disconnect", "reconnect", "lanOnly"].contains(op) ||
+            (phonePull?.target == target && ["route", "resolve", "address"].contains(op)) {
+            invalidatePhonePull()
+        }
         networkRequests[id] = request
         core.send(command)
     }
@@ -144,6 +150,7 @@ extension AppDelegate {
                 setOutgoing(nil)
             }
             if networkInfo?.session != session {
+                invalidatePhonePull()
                 clearSecrets()
                 networkRequests = networkRequests.filter { $0.key == event.id || $0.value.session == session }
                 networkReceipts.removeAll()

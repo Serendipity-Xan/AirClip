@@ -7,8 +7,40 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestWebLaunchHandoff(t *testing.T) {
+	for _, page := range []string{"::airclip-web-pair::", "::airclip-web-config::"} {
+		for _, ready := range []int{1, 3, 0} {
+			t.Run(fmt.Sprintf("%s/ready-%d", page, ready), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					attempts, alerts := 0, 0
+					forwardLaunch(page, func(paths []string) bool {
+						if !slices.Equal(paths, []string{page}) {
+							t.Fatalf("wrong page: %v", paths)
+						}
+						attempts++
+						return attempts == ready
+					}, func(title, body string, isError bool) {
+						if title == "" || body == "" || !isError {
+							t.Fatal("missing connection error")
+						}
+						alerts++
+					})
+					if ready == 0 {
+						if attempts < 2 || attempts > 20 || alerts != 1 {
+							t.Fatalf("unavailable tray: attempts=%d alerts=%d", attempts, alerts)
+						}
+					} else if attempts != ready || alerts != 0 {
+						t.Fatalf("ready at %d: attempts=%d alerts=%d", ready, attempts, alerts)
+					}
+				})
+			})
+		}
+	}
+}
 
 var pipeAttempt atomic.Uint64
 

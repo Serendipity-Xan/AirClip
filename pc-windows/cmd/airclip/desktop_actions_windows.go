@@ -12,7 +12,6 @@ import (
 	"errors"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,8 +19,13 @@ import (
 
 type objectMap = map[string]any
 
-func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, root, cache string, h *journal, peers func() []protocol.DeviceInfo, refresh func(), send func(string, []string), push func(string), pair func() string, shutdown func(), online func() bool, outSender *sender.Sender, dropzone func()) func(command) (any, error) {
+func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, root, cache string, h *journal, peers func() []protocol.DeviceInfo, refresh func(), send func(config.Config, string, []string), push func(config.Config, string), pair func() string, shutdown func(), online func() bool, outSender *sender.Sender, dropzone func()) func(command) (any, error) {
+	store.OnChange(desk.phone.changed)
+	var outgoing outbox
 	return func(q command) (any, error) {
+		if q.Action == "pullPhone" {
+			return desk.phone.start(ctx, store, peers, q)
+		}
 		c := store.Get()
 		dir := receiveDir(root, c)
 		switch q.Action {
@@ -32,7 +36,9 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			h.Unlock()
 			return objectMap{
 				"devices": rows, "target": c.DefaultTargetID, "id": c.DeviceID, "name": c.DeviceName,
+				"sendWait": desk.sends.waiting(), "sendGroup": c.GroupGeneration,
 				"theme": c.Theme, "accent": c.Accent,
+				"phoneGroup": c.GroupGeneration, "phonePull": desk.phone.status(),
 				"server": c.ServerURL, "disconnect": c.Disconnect, "online": !c.Disconnect && c.ServerURL != "" && online(),
 				"dir": dir, "configPath": store.Path(), "tasks": transfer.Snapshot(), "page": desk.takePage(), "version": version,
 				"filesKey": c.FilesKey, "clipboardKey": c.ClipboardKey, "dragKey": c.QuickSendHotkey, "dragEnabled": c.HotkeyEnabled,
@@ -58,22 +64,34 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 		case "clear":
 			return nil, h.clear(q.Version, recycleFile)
 		case "clean":
-			return cleanStaging(cache)
+			return desk.cache.PruneStaging(0, 0, time.Now())
 		case "resolve":
 			return nil, transfer.Resolve(q.ID, q.State)
 		case "control":
 			if q.State == transfer.Running || q.State == transfer.Paused || q.State == transfer.Cancelled {
 				transfer.Apply(q.IDs, q.State, q.Whole)
 			}
+		case "cancelPhone":
+			if q.Version > 0 {
+				desk.phone.stop(q.Version)
+			}
 		case "refresh":
 			go refresh()
-		case "drop":
-			if err := checkClipboardFiles(q.Files); err != nil {
-				return nil, err
+		case "sendChoice":
+			return nil, desk.sends.decide(q.ID, q.Flag)
+		case "drop", "push":
+			auth := store.Network()
+			if q.Version < 0 || uint64(q.Version) != auth.GroupGeneration || q.Value != auth.ServerURL {
+				return nil, errSendChanged
 			}
-			go send(q.ID, q.Files)
-		case "push":
-			go push(q.ID)
+			if q.Action == "push" {
+				go push(auth, q.ID)
+			} else {
+				if err := checkClipboardFiles(q.Files); err != nil {
+					return nil, err
+				}
+				go send(auth, q.ID, q.Files)
+			}
 		case "pair":
 			b, err := qr.EncodePNG(pair(), 320)
 			return base64.StdEncoding.EncodeToString(b), err
@@ -85,19 +103,24 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			return nil, tray.OpenShell(filepath.Dir(store.Path()))
 		case "dropzone":
 			dropzone()
-		case "keys", "toggle", "limits", "hide", "appearance":
+		case "limits":
+			if err := setDesktopPreference(store, q); err != nil {
+				return nil, err
+			}
+			limits := store.Get()
+			if _, err := desk.cache.PruneStaging(limits.CacheRetentionDays, limits.CacheMaxMB, time.Now()); err != nil {
+				return nil, errors.New("设置已保存，临时缓存未能全部清理，请检查目录权限")
+			}
+		case "keys", "toggle", "hide", "appearance":
 			return nil, setDesktopPreference(store, q)
 		case "system":
 			return desktopSystemSettings()
 		case "vps", "pending", "revoke":
-			return desktopRelayAction(ctx, store.Network(), outSender, q)
+			return desktopRelayAction(ctx, store, &outgoing, outSender, q)
 		case "quit":
 			go shutdown()
 		case "open":
-			if e := os.MkdirAll(dir, 0700); e != nil {
-				return nil, e
-			}
-			return nil, tray.OpenShell(dir)
+			return nil, openReceiveDir(cache, dir)
 		case "default":
 			if q.ID == c.DeviceID || c.Hidden(q.ID) {
 				return nil, errors.New("请选择可见的其他设备")
@@ -177,11 +200,7 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 					return nil, errors.New("请选择完整保存路径")
 				}
 				q.Address = filepath.Clean(q.Address)
-				staging := filepath.Dir(cache)
-				if strings.EqualFold(q.Address, staging) || strings.HasPrefix(strings.ToLower(q.Address), strings.ToLower(staging)+string(filepath.Separator)) {
-					return nil, errors.New("收件目录不能设为临时目录")
-				}
-				if err := os.MkdirAll(q.Address, 0700); err != nil {
+				if err := prepareReceiveDir(cache, q.Address, true); err != nil {
 					return nil, err
 				}
 			}

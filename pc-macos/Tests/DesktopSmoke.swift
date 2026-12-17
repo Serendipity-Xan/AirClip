@@ -390,6 +390,57 @@ struct DesktopSmoke {
         print("Verified login source, network settings, private responses, stale replies and field focus")
     }
 
+    static func exercisePhonePull(_ d: AppDelegate, board: NSPasteboard) throws {
+        let saved = d.devices
+        defer { d.devices = saved; d.phonePull = nil; d.render() }
+        let session = d.networkInfo!.session!, epoch = d.core.groupEpoch
+        let request: Command = ["session": String(session), "groupEpoch": String(epoch)]
+        let phone = Device(id: "and-chosen", name: "同名", platform: "android", online: true, canPull: true)
+        let pc = Device(id: "and-pc", name: "同名", platform: "windows", online: true, canPull: true)
+        d.devices.update([phone, pc], preferred: pc.id)
+        precondition(d.phoneCommand("", request: request, board: board) == nil)
+        precondition(d.phoneCommand(pc.id, request: request, board: board) == nil)
+        precondition(d.phoneCommand(phone.id, request: [:], board: board) == nil)
+        func begin() -> String {
+            let command = d.phoneCommand(phone.id, request: request, board: board)!
+            precondition(command["target"] as? String == phone.id && command["op"] as? String == "pullPhone")
+            return command["id"] as! String
+        }
+        let text = "synthetic-phone-private-片段\n "
+        func deliver(_ id: String, kind: String = "text", body: Data? = nil, stale: Bool = false) throws {
+            let message: Command = ["event": "phoneClipboard", "target": phone.id, "id": id, "session": stale ? session + 1 : session,
+                                    "groupEpoch": epoch, "kind": kind, "body": (body ?? Data(text.utf8)).base64EncodedString()]
+            let data = try JSONSerialization.data(withJSONObject: message)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data), board: board)
+        }
+        let before = board.changeCount, first = begin(), next = begin()
+        try deliver(first)
+        precondition(board.changeCount == before)
+        try deliver(next)
+        precondition(board.string(forType: .string) == text && !d.isError)
+        let revision = board.changeCount
+        try deliver(next)
+        try deliver(begin(), stale: true)
+        try deliver(begin(), kind: "image", body: Data([1, 2]))
+        try deliver(begin(), kind: "files")
+        let hidden = begin()
+        d.devices.update([pc], preferred: pc.id)
+        try deliver(hidden)
+        precondition(board.changeCount == revision)
+        d.devices.update([phone], preferred: "")
+        let late = begin()
+        board.clearContents()
+        board.setString("local", forType: .string)
+        try deliver(late)
+        precondition(board.string(forType: .string) == "local")
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        try deliver(begin(), kind: "image", body: png)
+        precondition(board.data(forType: .png) == png && board.data(forType: .fileURL) == nil)
+        let snapshot = try JSONSerialization.data(withJSONObject: d.snapshot())
+        let model = String(decoding: snapshot, as: UTF8.self)
+        precondition(!model.contains("synthetic-phone-private") && !model.contains("iVBORw0KGgo"))
+    }
+
     static func exercise(_ d: AppDelegate) async throws {
         try await wait("Waiting for native state and JS ready") { d.loaded && d.state != nil && !d.rendering }
         try await wait("Pairing available") { d.qrReady }
@@ -408,6 +459,7 @@ struct DesktopSmoke {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         try await exerciseNetwork(d, board: board)
+        try exercisePhonePull(d, board: board)
         let marker = "airclip://pair?dummy=private-smoke-check"
         let beforeCopy = d.journal.records.count
         d.copyPairURI(marker, board: board)

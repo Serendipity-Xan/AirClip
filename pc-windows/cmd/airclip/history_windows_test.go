@@ -2,10 +2,31 @@ package main
 
 import (
 	"airclip/pc-windows/internal/receiver"
+	"airclip/pc-windows/internal/transfer"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestMixedOfflineHistorySurvivesRestart(t *testing.T) {
+	root := t.TempDir()
+	h := openHistory(root)
+	for index, mode := range []string{"offline", "stream"} {
+		task := transfer.Begin("mixed-history", index, 2, "file", "same", 3, true)
+		task.Route("stream")
+		task.SetBytes(3)
+		task.FinishUpload(transfer.Receipt{Mode: mode, TransferID: "internal-only", PeerConfirmed: mode == "stream"})
+		v := task.View()
+		if v.Bytes != 3 || v.Route != mode {
+			t.Errorf("route=%s bytes=%d", v.Route, v.Bytes)
+		}
+		h.sent(v)
+	}
+	rows, _ := openHistory(root).snapshot()
+	if len(rows) != 2 || rows[0].Route != "offline" || rows[1].Route != "stream" {
+		t.Fatal("wrong per-item route after reopen", rows)
+	}
+}
 
 func TestKeepUnrelatedAndReplacedFiles(t *testing.T) {
 	root := t.TempDir()

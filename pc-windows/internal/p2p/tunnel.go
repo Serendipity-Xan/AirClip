@@ -85,6 +85,7 @@ type SendBatchOptions struct {
 	FromDeviceName    string
 	ToDeviceID        string
 	Items             []SendItem
+	SetupDeadline     time.Time // Optional absolute cutoff through authenticated UDP punch only.
 	HTTPClient        *http.Client
 	STUNServers       []string // nil uses DefaultSTUNServers; empty non-nil skips STUN
 	STUNTimeout       time.Duration
@@ -259,7 +260,13 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		generation := opts.Store.Get().GroupGeneration
 		opts.GroupGeneration = &generation
 	}
-	if err := opts.check(ctx); err != nil {
+	setup := ctx
+	if !opts.SetupDeadline.IsZero() {
+		var cancel context.CancelFunc
+		setup, cancel = context.WithDeadline(ctx, opts.SetupDeadline)
+		defer cancel()
+	}
+	if err := opts.check(setup); err != nil {
 		return BatchResult{}, err
 	}
 	peer := peerKey{opts.ServerURL, opts.FromDeviceID, opts.ToDeviceID}
@@ -308,7 +315,10 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		}
 	}
 	note("正在获取 P2P 候选地址")
-	myCandidates := DiscoverCandidates(ctx, conn, opts.STUNServers, stunTimeout, opts.IncludeLoopback)
+	myCandidates := DiscoverCandidates(setup, conn, opts.STUNServers, stunTimeout, opts.IncludeLoopback)
+	if err := setupErr(setup); err != nil {
+		return BatchResult{}, err
+	}
 	myCandidates = mergeCandidates(myCandidates, opts.ExtraCandidates)
 	if len(myCandidates) == 0 {
 		return BatchResult{}, ErrNoCandidates
@@ -316,11 +326,11 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 
 	note("等待对方响应 P2P 连接")
 	sessionID := generateSessionID()
-	peerCandidates, err := postP2POffer(ctx, opts, sessionID, myCandidates, offerTimeout)
+	peerCandidates, err := postP2POffer(setup, opts, sessionID, myCandidates, offerTimeout)
+	if err := setupErr(setup); err != nil {
+		return BatchResult{}, err
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return BatchResult{}, ctx.Err()
-		}
 		err = offerFailure(err)
 		recentFailures.record(peer, time.Now(), err)
 		return BatchResult{}, err
@@ -345,7 +355,7 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 	punchAckPkt := BuildPunchPacket(key[:], sessionID, TypePunchAck, RoleInitiator)
 
 	note("正在建立 P2P 直连")
-	remoteAddr, err := initiatorPunch(ctx, conn, recvCh, key[:], sessionID, peerAddrs, punchPkt, punchAckPkt, punchTimeout)
+	remoteAddr, err := initiatorPunch(setup, conn, recvCh, key[:], sessionID, peerAddrs, punchPkt, punchAckPkt, punchTimeout)
 	recentFailures.record(peer, time.Now(), err)
 	if err != nil {
 		if errors.Is(err, ErrPunchTimeout) && publicFamilies(myCandidates)&publicFamilies(peerCandidates) == 0 {
@@ -461,6 +471,18 @@ func postP2POffer(ctx context.Context, opts SendBatchOptions, sessionID string, 
 	return parsed.Candidates, nil
 }
 
+// A ready packet can win select against Done, or arrive before the deadline
+// timer runs. Check the clock before accepting the authenticated peer.
+func setupErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func initiatorPunch(
 	ctx context.Context,
 	conn *net.UDPConn,
@@ -471,6 +493,9 @@ func initiatorPunch(
 	punchPkt, punchAckPkt []byte,
 	timeout time.Duration,
 ) (*net.UDPAddr, error) {
+	if err := setupErr(ctx); err != nil {
+		return nil, err
+	}
 	sendPunchBurst(conn, targets, punchPkt)
 
 	punchTicker := time.NewTicker(defaultPunchInterval)
@@ -493,6 +518,9 @@ func initiatorPunch(
 			pktType, role, valid := VerifyPunchPacket(key, sessionID, pkt.data)
 			if !valid || role != RoleResponder {
 				continue
+			}
+			if err := setupErr(ctx); err != nil {
+				return nil, err
 			}
 			if pktType == TypePunchAck {
 				return pkt.addr, nil

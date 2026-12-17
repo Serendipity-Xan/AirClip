@@ -21,6 +21,7 @@ import (
 	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/lan"
+	"airclip/pc-windows/internal/p2p"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/receiver"
 	"airclip/pc-windows/internal/sender"
@@ -197,6 +198,10 @@ func run(home string, input io.Reader, b *bridge) error {
 			}
 		case "clipboard":
 			app.reply(req)
+		case "pullPhone":
+			app.pullPhone(req)
+		case "cancelPhone":
+			app.cancelPhone(req.ID)
 		case "send":
 			app.send(req)
 		case "pause", "resume", "cancel":
@@ -263,6 +268,7 @@ type engine struct {
 	stage             string
 	workers           sync.WaitGroup
 	waiting           *pendingSend
+	phonePull         *phoneRequest // protected by peerMu
 	sending           bool
 	taskMu            sync.Mutex
 	active            map[string]*tracking
@@ -495,6 +501,9 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 				defer a.notice("error", "临时 ZIP 未能清除，请稍后在存储设置中清理旧缓存。")
 			}
 		case "text":
+			if req.Op == "pull" {
+				ctx = p2p.WithClipboardPull(ctx)
+			}
 			res, err = s.SendText(ctx, p, req.Text, protocol.SyncSourceClipboard)
 		case "image":
 			res, err = s.SendImageBytes(ctx, p, "", req.PNG, protocol.SyncSourceClipboard)

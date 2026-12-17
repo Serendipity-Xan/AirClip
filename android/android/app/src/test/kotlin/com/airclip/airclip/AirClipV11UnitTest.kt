@@ -49,6 +49,7 @@ class AirClipV11UnitTest {
         assertEquals(LAN,pending.allowed("pc"))
         assertEquals(DIRECT, c.copy(routes=mapOf("pc" to PairRoute(2,LAN,edit=DIRECT))).allowed("pc"))
         assertTrue(Routes.accept(pending,"pc","batch1",2,RELAY))
+        assertFalse(Routes.accept(pending.copy(connectionEpoch = 2), "pc", "batch1", 2, RELAY))
         assertFalse(Routes.accept(pending,"pc","batch2",2,RELAY))
     }
 

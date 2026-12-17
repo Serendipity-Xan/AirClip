@@ -20,6 +20,7 @@ extension AppDelegate {
             guard devices.peer(id) != nil else { return }
         default: return
         }
+        if op == "hide" && phonePull?.target == id { invalidatePhonePull() }
         // Only apply changes from the helper's persisted device snapshot.
         core.send(["op": op, "id": id])
     }

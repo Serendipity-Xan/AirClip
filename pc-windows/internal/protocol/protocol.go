@@ -145,6 +145,7 @@ type WSServerMessage struct {
 	SessionID    string         `json:"session_id,omitempty"`
 	RequestID    string         `json:"request_id,omitempty"`
 	FromDeviceID string         `json:"from_device_id,omitempty"`
+	ToDeviceID   string         `json:"to_device_id,omitempty"`
 	Candidates   []string       `json:"candidates,omitempty"`
 }
 

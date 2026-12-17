@@ -335,6 +335,25 @@ class AirClipP2PUnitTest {
     }
 
     @Test
+    fun latePunchReplyCannotStartATransfer() {
+        val remote = InetSocketAddress("127.0.0.1", 10001)
+        val key = ByteArray(32) { 1 }
+        val session = "p2p_late_reply"
+        val ack = AirClipP2P.buildPunchPacket(AirClipP2P.TYPE_PUNCH_ACK, AirClipP2P.ROLE_RESPONDER, key, session)
+        val transport = object : AirClipP2P.UdpTransport {
+            override fun send(data: ByteArray, length: Int, target: InetSocketAddress) = Unit
+            override fun receive(buf: ByteArray, timeoutMs: Int): AirClipP2P.ReceivedPacket {
+                // Simulate resuming the receiver thread after the remaining budget elapsed.
+                Thread.sleep(60)
+                return AirClipP2P.ReceivedPacket(ack, ack.size, remote)
+            }
+            override fun localPort() = 10002
+            override fun close() = Unit
+        }
+        assertNull(AirClipP2P.punchAsInitiator(transport, listOf(remote), key, session, timeoutMs = 30))
+    }
+
+    @Test
     fun fullLoopbackMultiFileBatchWith5PercentDropAndReorderingMatchesSha256() {
         val token = "unit-test-cluster-token-2026"
         val sessionId = "p2p_loopback_batch_01"

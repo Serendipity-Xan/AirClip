@@ -1,8 +1,6 @@
 package com.airclip.airclip
 
 import android.content.BroadcastReceiver
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
@@ -13,17 +11,19 @@ import android.widget.Toast
 class ClipboardCopyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_COPY_TEXT) return
-        val text = intent.getStringExtra(EXTRA_TEXT) ?: return
-        if (text.isEmpty()) return
-
-        EchoGuard.recordRemoteClipboard(text, prefs = AirClipPrefs(context))
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("AirClip", text))
-        Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+        val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+        val copied = AirClipReceiverSink.copyText(context, AirClipPrefs(context), text)
+        val message = when {
+            !copied -> "写入剪贴板失败"
+            intent.getBooleanExtra(EXTRA_TRUNCATED, false) -> "仅复制了预览，文本已截断"
+            else -> "已复制到剪贴板"
+        }
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
 
     companion object {
         const val ACTION_COPY_TEXT = "com.airclip.ACTION_COPY_TEXT"
         const val EXTRA_TEXT = "extra_text"
+        const val EXTRA_TRUNCATED = "extra_truncated"
     }
 }

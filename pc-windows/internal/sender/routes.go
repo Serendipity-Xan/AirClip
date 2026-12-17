@@ -89,6 +89,18 @@ func (s *Sender) exchangeRoute(ctx context.Context, cfg config.Config, peer prot
 	return err == nil && merged.Mask != 0
 }
 
+// ProbePinnedLAN returns the verified host:port and a client bound to the same
+// certificate, including the user's manual pin. Only the ping races addresses.
+// The caller must close idle connections after its single live request.
+func ProbePinnedLAN(ctx context.Context, cfg config.Config, peer protocol.DeviceInfo) (string, *http.Client) {
+	probe := Sender{lanProbeTimeout: time.Second}
+	addr := probe.probeRoute(ctx, cfg, &peer)
+	if addr == "" {
+		return "", nil
+	}
+	return addr, newPinnedLANClient(peer.LANCertFP, 12*time.Second)
+}
+
 // Keep a successful ping even if an older peer doesn't implement route sync.
 // Limit the optional server round trip so an unavailable server cannot stall LAN.
 func (s *Sender) prepareRoute(ctx context.Context, cfg config.Config, target *protocol.DeviceInfo) string {

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import '../models/airclip_models.dart';
@@ -376,7 +378,11 @@ class _HistoryItemCard extends StatelessWidget {
     final (routeColor, routeIcon) = _routeMeta();
 
     final isText = record.primaryKind == 'text';
-    final copyableText = (record.textPreview ?? record.summary).trim();
+    final copyableText = record.textPreview ?? record.summary;
+    final previewOnly = isText &&
+        copyableText.isNotEmpty &&
+        (record.textPreview == null ||
+            utf8.encode(copyableText).length != record.totalBytes);
     final canOpenUri =
         !isText && record.savedUri != null && record.savedUri!.isNotEmpty;
 
@@ -481,6 +487,15 @@ class _HistoryItemCard extends StatelessWidget {
                 ),
             ],
           ),
+          if (previewOnly) ...[
+            const SizedBox(height: 8),
+            Text(
+              record.textPreview == null
+                  ? '未保存正文，仅可复制摘要'
+                  : '文本已截断，仅可复制预览',
+              style: TextStyle(color: scheme.primary, fontSize: 12),
+            ),
+          ],
           if (isText && copyableText.isNotEmpty) ...[
             const SizedBox(height: 10),
             Container(

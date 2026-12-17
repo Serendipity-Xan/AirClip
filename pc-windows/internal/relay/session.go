@@ -21,14 +21,32 @@ func NewSessionClient(opts Options, allowDirect func(config.Config, string) bool
 	c := NewDirectClient(opts, allowDirect)
 	if opts.Store != nil && opts.GetConfig != nil && opts.Ingestor != nil && allowRelay != nil && onInvite != nil {
 		c.allowRelay, c.onInvite = allowRelay, onInvite
-		if opts.OnClipboardPull != nil {
-			c.clipboardRequests = make(map[string]time.Time)
-			c.clipboardSlots = make(chan struct{}, 4)
-		}
-		// The configured authority is part of the user's selection.
-		c.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		c.bindSession()
 	}
 	return c
+}
+
+// NewWindowsClient preserves Windows automatic receipt of incoming items.
+// Share the session's claim checks without turning a Mac invite into a download.
+func NewWindowsClient(opts Options) *Client {
+	if opts.Store == nil || opts.Ingestor == nil || opts.GetConfig == nil {
+		return NewControlClient(opts)
+	}
+	c := NewClient(opts)
+	c.bindSession()
+	c.allowRelay = func(auth config.Config, m protocol.TransferMeta) bool {
+		return auth.Routes[m.FromDeviceID].Conflict == 0 && opts.Store.Network().Routes[m.FromDeviceID].Conflict == 0
+	}
+	return c
+}
+
+func (c *Client) bindSession() {
+	if c.opts.OnClipboardPull != nil {
+		c.clipboardRequests = make(map[string]time.Time)
+		c.clipboardSlots = make(chan struct{}, 4)
+	}
+	// The configured authority is part of the user's selection.
+	c.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 }
 
 var relayID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
@@ -81,9 +99,10 @@ func (c *Client) invite(cfg config.Config, m protocol.TransferMeta) {
 	if !validInvitation(m, cfg.DeviceID) || !c.relayAllowed(cfg, m) {
 		return
 	}
+	key := newPullKey(cfg.ServerURL, cfg.Token, m)
 	c.mu.RLock()
-	_, busy := c.inFlightPull[m.TransferID]
-	when, done := c.completedPull[m.TransferID]
+	_, busy := c.inFlightPull[key]
+	when, done := c.completedPull[key]
 	c.mu.RUnlock()
 	if !busy && (!done || time.Since(when) >= completedPullTTL) {
 		c.onInvite(m)
@@ -98,13 +117,18 @@ type incomingStarter interface {
 // replay protection use the server ID. The application may supply its own ID
 // and task for every local callback, including publication and duplicates.
 func (c *Client) Receive(ctx context.Context, m protocol.TransferMeta) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if c.allowRelay == nil {
 		return errSession
 	}
-	auth := c.opts.GetConfig()
+	return c.receiveFor(ctx, c.opts.GetConfig(), m)
+}
+
+// Automatic Windows receives must use the socket's original authority, even
+// when only the server address changed and the group generation stayed equal.
+func (c *Client) receiveFor(ctx context.Context, auth config.Config, m protocol.TransferMeta) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !validInvitation(m, auth.DeviceID) || (m.GroupGeneration != nil && *m.GroupGeneration != auth.GroupGeneration) {
 		return errSession
 	}
@@ -113,23 +137,24 @@ func (c *Client) Receive(ctx context.Context, m protocol.TransferMeta) error {
 	if !c.relayAllowed(auth, m) {
 		return context.Canceled
 	}
+	key := newPullKey(auth.ServerURL, auth.Token, m)
 	c.mu.Lock()
-	if _, busy := c.inFlightPull[m.TransferID]; busy {
+	if _, busy := c.inFlightPull[key]; busy {
 		c.mu.Unlock()
 		return errors.New("此项正在领取")
 	}
-	if when, done := c.completedPull[m.TransferID]; done && time.Since(when) < completedPullTTL {
+	if when, done := c.completedPull[key]; done && time.Since(when) < completedPullTTL {
 		c.mu.Unlock()
 		return nil
 	}
 	p := newRelayPull(ctx, c, auth, m)
-	c.inFlightPull[m.TransferID] = p
+	c.inFlightPull[key] = p
 	c.mu.Unlock()
 	defer func() {
 		p.cancel()
 		p.cleanup()
 		c.mu.Lock()
-		delete(c.inFlightPull, m.TransferID)
+		delete(c.inFlightPull, key)
 		c.mu.Unlock()
 	}()
 	if starter, ok := c.opts.Ingestor.(incomingStarter); ok {

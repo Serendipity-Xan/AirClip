@@ -389,7 +389,8 @@ struct Devices {
                     "alias": device.alias ?? "", "keep": device.keep == true, "hidden": device.hidden == true,
                     "mask": device.mask ?? 1, "blockedReason": device.blockedReason ?? "",
                     "canStore": device.canStore == true, "canDirect": device.canDirect == true && server,
-                    "online": live, "available": device.available, "presence": device.presence]
+                    "online": live, "available": device.available, "presence": device.presence,
+                    "canPull": device.phoneAvailable]
         }
     }
 }

@@ -184,7 +184,11 @@ func (a *engine) publishDevices(c config.Config) {
 		if mask == 0 && !hidden && !storage && !direct {
 			reason = blockedRoute
 		}
-		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform,
+		phone, canPull := a.phoneLocked(c, id)
+		if canPull {
+			p.Platform = phone.Platform
+		}
+		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform, "canPull": canPull,
 			"mask": mask, "canDirect": direct, "canStore": storage, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
 			"lanOnline": online, "serverOnline": serverOnline, "pending": r.Pending(), "conflict": r.Conflict, "address": r.Address,
 			"alias": c.Aliases[id], "online": online || serverOnline, "hidden": hidden, "keep": c.Pinned[id]})

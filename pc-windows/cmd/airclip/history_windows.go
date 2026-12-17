@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -21,39 +20,6 @@ func receiveDir(appDir string, c config.Config) string {
 		return c.ReceiveDir
 	}
 	return filepath.Join(appDir, "Received")
-}
-func cleanStaging(current string) (receiver.CleanupStats, error) {
-	var stats receiver.CleanupStats
-	root := filepath.Dir(current)
-	runs, err := os.ReadDir(root)
-	if err != nil {
-		return stats, err
-	}
-	for _, run := range runs {
-		if !run.IsDir() || !strings.HasPrefix(run.Name(), "run-") || run.Name() == filepath.Base(current) {
-			continue
-		}
-		path := filepath.Join(root, run.Name())
-		info, err := run.Info()
-		if err != nil || time.Since(info.ModTime()) < time.Hour {
-			continue
-		}
-		var size int64
-		_ = filepath.WalkDir(path, func(_ string, d os.DirEntry, e error) error {
-			if e == nil && d.Type().IsRegular() {
-				if i, e := d.Info(); e == nil {
-					size += i.Size()
-				}
-			}
-			return nil
-		})
-		if err := os.RemoveAll(path); err != nil {
-			return stats, err
-		}
-		stats.FreedBytes += size
-		stats.RemovedDirs++
-	}
-	return stats, nil
 }
 
 type entry struct {

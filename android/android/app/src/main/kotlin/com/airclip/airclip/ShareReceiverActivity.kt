@@ -59,7 +59,8 @@ class ShareReceiverActivity : Activity() {
             return
         }
 
-        if (remoteDevices.size == 1) {
+        if (remoteDevices.size == 1 && (config.defaultTargetId.isBlank() ||
+                config.defaultTargetId == remoteDevices[0].deviceId)) {
             val target = remoteDevices[0]
             dispatchPayload(payload, target.deviceId)
             Toast.makeText(this, "AirClip 正在发送到 ${target.name}", Toast.LENGTH_SHORT).show()
@@ -256,7 +257,7 @@ class ShareReceiverActivity : Activity() {
                 when {
                     device.lanReachable -> append("局域网直连 ${device.lanLatencyMs}ms")
                     device.online -> append("公网在线")
-                    else -> append("离线（≤50MB 暂存）")
+                    else -> append("离线 · 等待 15 秒，点通知查看选项")
                 }
             }
             val metaTv = TextView(this).apply {

@@ -69,6 +69,7 @@ func (a *engine) startDirectLocked(req command, c config.Config, deadline time.T
 		peer.Name = alias
 	}
 	s := sender.NewDirectSender(a.store, c, req.Target, a.stunServers, a.includeLoopback)
+	s.SetDirectSetupDeadline(deadline)
 	session := a.netState.ctx
 	if req.Op == "send" && canStore(c, req.Target) {
 		s.OnDirectUnavailable = func(ctx context.Context) *sender.Sender {

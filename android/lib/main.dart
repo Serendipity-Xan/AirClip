@@ -150,6 +150,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
             (e) =>
                 e.value.deviceId != _devices[e.key].deviceId ||
                 e.value.name != _devices[e.key].name ||
+                e.value.platform != _devices[e.key].platform ||
                 e.value.online != _devices[e.key].online ||
                 e.value.lanReachable != _devices[e.key].lanReachable ||
                 e.value.bestLanAddr != _devices[e.key].bestLanAddr ||
@@ -325,7 +326,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _handlePullClipboardFromPc() async {
+  Future<void> _handlePullClipboardFromPc(String? targetId) async {
     if (_pullingClipboard) return;
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
@@ -335,7 +336,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     setState(() => _pullingClipboard = true);
     try {
       final res = await NativeBridge.pullClipboardFromPc(
-        targetDeviceId: _effectiveTargetId(),
+        targetDeviceId: targetId,
       );
       if (!mounted) return;
       await _reloadHistoryAndDevices();
@@ -357,7 +358,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _handlePushClipboardToPc() async {
+  Future<void> _handlePushClipboardToPc(String? targetId) async {
     if (_pushingClipboard) return;
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
@@ -374,7 +375,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
 
       final res = await NativeBridge.pushClipboardToPc(
         text: clipText,
-        targetDeviceId: _effectiveTargetId(),
+        targetDeviceId: targetId,
       );
       if (!mounted) return;
       await _reloadHistoryAndDevices();
@@ -462,8 +463,13 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   }
 
   Future<void> _copyHistoryText(String text) async {
-    await NativeBridge.copyToClipboard(text);
-    _showSnack('已复制到剪贴板');
+    bool copied;
+    try {
+      copied = await NativeBridge.copyToClipboard(text);
+    } on Exception {
+      copied = false;
+    }
+    if (mounted) _showSnack(copied ? '已复制到剪贴板' : '写入剪贴板失败');
   }
 
   Future<void> _openHistoryUri(String uri, String kind, String filename) async {
@@ -696,7 +702,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _handlePickMedia() async {
+  Future<void> _handlePickMedia(String? targetId, String? targetName) async {
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
       setState(() => _tabIndex = 2);
@@ -705,11 +711,10 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     final nav = _navKey.currentState;
     if (nav == null) return;
 
-    final targetId = _effectiveTargetId();
     final selectedUris = await nav.push<List<String>>(
       AirClipPageRoute<List<String>>(
         builder: (_) => MediaPickerPage(
-          targetName: _effectiveTargetName(),
+          targetName: targetName,
           onFallbackSystemPicker: () {
             unawaited(_fallbackSystemMediaPicker(targetId));
           },
@@ -738,44 +743,19 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  String? _effectiveTargetName() {
-    final id = _effectiveTargetId();
-    if (id == null) return null;
-    for (final d in _devices) {
-      if (d.deviceId == id) return d.name;
-    }
-    return null;
-  }
-
-  Future<void> _handlePickFiles() async {
+  Future<void> _handlePickFiles(String? targetId) async {
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
       setState(() => _tabIndex = 2);
       return;
     }
     final res = await NativeBridge.pickFilesAndSend(
-      targetDeviceId: _effectiveTargetId(),
+      targetDeviceId: targetId,
     );
     if ((res['ok'] as bool?) == true) {
       final count = (res['count'] as num?)?.toInt() ?? 1;
       _showSnack('已提交 $count 个文件发送');
     }
-  }
-
-  String? _effectiveTargetId() {
-    if (_config.defaultTargetId.isNotEmpty &&
-        _config.defaultTargetId != _config.deviceId) {
-      return _config.defaultTargetId;
-    }
-    final peers = _devices.where((d) => d.deviceId != _config.deviceId);
-    for (final d in peers) {
-      if (d.lanReachable) return d.deviceId;
-    }
-    for (final d in peers) {
-      if (d.online) return d.deviceId;
-    }
-    if (peers.length == 1) return peers.single.deviceId;
-    return null;
   }
 
   Future<void> _selectDefaultTarget(DeviceInfo device) async {
@@ -996,7 +976,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                             devices: _devices
                                 .where(
                                   (d) =>
-                                      d.deviceId.isNotEmpty &&
+                                      d.deviceId.trim().isNotEmpty &&
                                       d.deviceId != _config.deviceId,
                                 )
                                 .toList(),

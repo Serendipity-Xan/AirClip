@@ -10,20 +10,30 @@ import com.airclip.airclip.AirClipReceiverSink.ReceiveOutcome
 internal object RelayReceiverV2 {
     private const val RECEIPT_MS = 600_000L
     private const val IDLE_MS = 90_000L
-    private val reservations = mutableMapOf<String, Long>()
+    private val reservations = Reservations { SystemClock.elapsedRealtime() }
     private var cleanedCache = false
     private val validId = Regex("[A-Za-z0-9_-]{1,128}")
 
-    @Synchronized private fun reserve(id: String): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        reservations.entries.removeAll { it.value <= now }
-        if (id in reservations) return false
-        reservations[id] = Long.MAX_VALUE
-        return true
-    }
+    internal class Reservations(private val clock: () -> Long) {
+        private data class Key(val server: String, val groupHash: String, val from: String, val to: String, val id: String)
+        private val expiresAt = mutableMapOf<Key, Long>()
 
-    @Synchronized private fun release(id: String) {
-        reservations[id] = SystemClock.elapsedRealtime() + RECEIPT_MS
+        // Match V1's relay, group and device scope without retaining the bearer token.
+        private fun key(base: String, token: String, meta: TransferMeta) = Key(base,
+            AirClipNet.sha256Hex(token.toByteArray()), meta.fromDeviceId, meta.toDeviceId, meta.transferId)
+
+        @Synchronized fun reserve(base: String, token: String, meta: TransferMeta): Boolean {
+            val id = key(base, token, meta)
+            val now = clock()
+            expiresAt.entries.removeAll { it.value <= now }
+            if (id in expiresAt) return false
+            expiresAt[id] = Long.MAX_VALUE
+            return true
+        }
+
+        @Synchronized fun release(base: String, token: String, meta: TransferMeta) {
+            expiresAt[key(base, token, meta)] = clock() + RECEIPT_MS
+        }
     }
 
     @Synchronized private fun tempFile(context: Context): File {
@@ -40,7 +50,7 @@ internal object RelayReceiverV2 {
     internal fun allowed(c: AirClipConfig, base: String, token: String, meta: TransferMeta) =
         c.effectiveVpsEnabled && c.normalizedServerUrl() == base && c.token == token && c.isConfigured &&
             c.deviceId == meta.toDeviceId && meta.fromDeviceId.isNotBlank() && meta.fromDeviceId != c.deviceId &&
-            Routes.canPull(c, meta)
+            c.allowed(meta.fromDeviceId) and RELAY != 0 && Routes.canPull(c, meta)
 
     internal fun supported(meta: TransferMeta) = meta.relayVersion == 2 && meta.mode == "stream" &&
         meta.size > 0L && meta.chunkSize == RelayDownload.CHUNK && meta.kind in setOf("file", "image", "video") &&
@@ -49,15 +59,15 @@ internal object RelayReceiverV2 {
     private fun skipped(kind: String) = ReceiveOutcome(true, 0, kind, skipped = true)
 
     fun receive(context: Context, prefs: AirClipPrefs, base: String, token: String, meta: TransferMeta,
-                postNotification: Boolean): Result<ReceiveOutcome> = runCatching {
+                postNotification: Boolean, epoch: Long): Result<ReceiveOutcome> = runCatching {
         require(supported(meta)) { "中转文件元数据无效" }
         check(allowed(prefs.loadConfig(), base, token, meta)) { "中转已关闭或接收设备不匹配" }
-        if (!reserve(meta.transferId)) return@runCatching skipped(meta.kind)
-        Session(context.applicationContext, prefs, base, token, meta, postNotification).begin()
+        if (!reservations.reserve(base, token, meta)) return@runCatching skipped(meta.kind)
+        Session(context.applicationContext, prefs, base, token, meta, postNotification, epoch).begin()
     }
 
     private class Session(val context: Context, val prefs: AirClipPrefs, val base: String, val token: String,
-                          val meta: TransferMeta, val postNotification: Boolean) {
+                          val meta: TransferMeta, val postNotification: Boolean, val epoch: Long) {
         private val incoming = IncomingMeta(meta.transferId, meta.batchId, meta.batchIndex, meta.batchTotal,
             meta.fromDeviceId, meta.fromDeviceName, meta.kind, meta.filename, meta.mimeType, meta.size,
             meta.mode, meta.syncSource)
@@ -66,14 +76,18 @@ internal object RelayReceiverV2 {
         private var download: RelayDownload<ReceiveOutcome>? = null
 
         private fun checkAllowed() {
-            if (!allowed(prefs.loadConfig(), base, token, meta)) throw IOException("服务器已断开或中转配置已更改")
+            val current = prefs.loadConfig()
+            if (current.connectionEpoch != epoch || !allowed(current, base, token, meta)) throw IOException("服务器已断开或中转配置已更改")
         }
 
         private fun cleanup(cancel: Boolean) {
-            release(meta.transferId)
+            reservations.release(base, token, meta)
             temp?.delete()
-            if (cancel) runCatching {
-                RelayReadHttp(AirClipNet.relayHttpClient, base, token, meta.transferId, ::checkAllowed).delete()
+            val state = download ?: return
+            download = null
+            // DELETE does not authenticate a pull ID. Never cancel another instance's claim.
+            if (cancel && state.position > 0 && !state.hasPublished) runCatching {
+                RelayReadHttp(AirClipNet.relayHttpClient, base, token, meta.transferId, state.pullId, ::checkAllowed).delete()
             }
         }
 
@@ -118,7 +132,7 @@ internal object RelayReceiverV2 {
             }
             while (true) {
                 checkpoint()
-                val http = RelayReadHttp(AirClipNet.relayHttpClient, base, token, meta.transferId) {
+                val http = RelayReadHttp(AirClipNet.relayHttpClient, base, token, meta.transferId, state.pullId) {
                     task.await()
                     checkAllowed()
                 }
@@ -135,7 +149,9 @@ internal object RelayReceiverV2 {
                             task.await()
                             checkAllowed()
                         }
-                        if (!outcome.ok) throw IOException(outcome.error ?: "保存文件失败")
+                        if (!outcome.ok || outcome.skipped || outcome.bytesReceived != meta.size) {
+                            throw IOException(outcome.error ?: "保存文件失败或长度不符")
+                        }
                         deadline = SystemClock.elapsedRealtime() + IDLE_MS
                         task.note("等待中转确认")
                         outcome

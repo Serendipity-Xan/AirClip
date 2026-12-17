@@ -441,10 +441,16 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	from, to := r.Header.Values(protocol.HeaderFromID), r.Header.Values(protocol.HeaderToID)
+	bound := len(from)+len(to) != 0
+	if bound && (len(from) != 1 || len(to) != 1 || from[0] != req.FromDeviceID || to[0] != req.ToDeviceID || !protocol.IsSafeID(req.FromDeviceID) || req.FromDeviceID == req.ToDeviceID) {
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid clipboard peers")
+		return
+	}
 	requestID := protocol.NewID("cp_")
 	ctx, cancel := context.WithTimeout(r.Context(), s.clipboardPullTimeout)
 	defer cancel()
-	respCh, err := s.hub.RegisterClipboardPull(ctx, requestID, req.FromDeviceID, req.ToDeviceID)
+	respCh, err := s.hub.RegisterClipboardRequest(ctx, requestID, req.FromDeviceID, req.ToDeviceID, bound)
 	if err != nil {
 		writeError(w, http.StatusConflict, protocol.ErrCodeBadRequest, "duplicate clipboard pull request")
 		return
@@ -454,6 +460,7 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		Type:         "clipboard_pull_request",
 		RequestID:    requestID,
 		FromDeviceID: req.FromDeviceID,
+		ToDeviceID:   req.ToDeviceID,
 	})
 	if !pushed {
 		s.hub.CancelClipboardPull(requestID)
@@ -484,6 +491,9 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(protocol.HeaderMessage, protocol.EncodeHeaderValue(payload.Message))
 		}
 		w.Header().Set(protocol.HeaderFromID, req.ToDeviceID)
+		if bound {
+			w.Header().Set(protocol.HeaderToID, req.FromDeviceID)
+		}
 		w.Header().Set(protocol.HeaderFromName, protocol.EncodeHeaderValue(targetName))
 		w.Header().Set(protocol.HeaderMode, protocol.ModeStream)
 		w.Header().Set("Content-Length", strconv.Itoa(len(payload.Body)))
@@ -513,6 +523,11 @@ func (s *Server) handleClipboardPullRespond(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	from, to := r.Header.Values(protocol.HeaderFromID), r.Header.Values(protocol.HeaderToID)
+	if len(from)+len(to) != 0 && (len(from) != 1 || len(to) != 1 || !s.hub.PendingClipboardPull(requestID, to[0], from[0])) {
+		writeError(w, http.StatusNotFound, protocol.ErrCodeTransferNotFound, "clipboard request expired or peers changed")
+		return
+	}
 	kind := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderKind)))
 	if kind == "" {
 		kind = "empty"
@@ -531,7 +546,7 @@ func (s *Server) handleClipboardPullRespond(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	delivered := s.hub.DeliverClipboardPull(requestID, relay.ClipboardPullPayload{
+	delivered := s.hub.DeliverClipboardReply(requestID, r.Header.Get(protocol.HeaderFromID), r.Header.Get(protocol.HeaderToID), relay.ClipboardPullPayload{
 		Kind:     kind,
 		MimeType: mimeType,
 		Filename: filename,
