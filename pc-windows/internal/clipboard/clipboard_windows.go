@@ -42,37 +42,6 @@ var (
 	procRtlMoveMemory              = kernel32.NewProc("RtlMoveMemory")
 )
 
-// ContentKind identifies the type of content currently stored in the Windows clipboard.
-type ContentKind string
-
-const (
-	ContentEmpty ContentKind = ""
-	ContentText  ContentKind = "text"
-	ContentImage ContentKind = "image"
-	ContentFiles ContentKind = "files"
-)
-
-// Content holds a typed snapshot read from the Windows clipboard.
-type Content struct {
-	Kind     ContentKind
-	Text     string
-	PNGBytes []byte
-	Files    []string
-	Hash     string
-}
-
-// Writer abstracts clipboard writes so receiver/aggregator can be unit-tested cleanly.
-type Writer interface {
-	WriteText(text string) error
-	WriteImageDIB(imgBytes []byte) error
-	WriteFiles(paths []string) error
-}
-
-// Reader abstracts clipboard reads.
-type Reader interface {
-	Read() (Content, error)
-}
-
 // WinClipboard writes to the native Windows clipboard using pure Win32 syscalls (zero CGO).
 type WinClipboard struct {
 	mu sync.Mutex

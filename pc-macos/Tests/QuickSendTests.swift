@@ -1,0 +1,98 @@
+import AppKit
+
+@MainActor
+private final class MockKeys: KeyRegistry {
+    var registered: [String: UInt32] = [:]
+    var taken = ""
+    var press: ((UInt32, Bool) -> Void)?
+    func start(_ press: @escaping (UInt32, Bool) -> Void) -> Bool { self.press = press; return true }
+    func register(_ key: SendKey, id: UInt32) -> Bool {
+        guard key.name != taken, registered[key.name] == nil else { return false }
+        registered[key.name] = id
+        return true
+    }
+    func unregister(_ id: UInt32) { registered = registered.filter { $0.value != id } }
+    func stop() { registered = [:]; press = nil }
+    func hit(_ name: String) {
+        let id = registered[name]!
+        press?(id, true); press?(id, true); press?(id, false)
+    }
+}
+
+@main
+struct QuickSendTests {
+    @MainActor static func main() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = MockKeys()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = ["1 a.txt", "第二份 #%.txt"].map { dir.appendingPathComponent($0) }
+        for file in files { try Data().write(to: file) }
+        let paths = files.map(\.path)
+        var pushes = 0, deliveries = 0, target = "A", errors: [String] = []
+        var selection: Result<[String], FinderSelectionError> = .success(paths)
+        let service = QuickSend(defaults: defaults, destination: { target }, send: { items, id in
+            precondition(items == paths && id == "A"); deliveries += 1
+        }, clipboard: { pushes += 1 }, failure: { errors.append($0) }, registry: keys, selection: { selection })
+        service.start()
+        precondition(keys.registered.isEmpty)
+        for invalid in ["A", "Shift+S", "Ctrl++S", "Ctrl+F13", "Cmd+Cmd+F", "Ctrl+V+S", "Cmd+V"] {
+            precondition(!service.save(.filesKey, invalid).isEmpty)
+        }
+        precondition(service.save(.filesKey, "Ctrl+Alt+S").isEmpty)
+        precondition(!service.save(.clipboardKey, "Option+Ctrl+S").isEmpty)
+        precondition(service.save(.clipboardKey, "Cmd+Shift+F9").isEmpty)
+        let first = keys.registered
+        keys.taken = "Ctrl+P"
+        precondition(!service.save(.clipboardKey, keys.taken).isEmpty)
+        precondition(service.clipboardKey == "Shift+Cmd+F9" && service.filesKey == "Ctrl+Option+S")
+        precondition(keys.registered == first && !service.keysError.isEmpty)
+        keys.hit("Shift+Cmd+F9"); keys.hit("Ctrl+Option+S")
+        precondition(pushes == 1 && deliveries == 1)
+        target = ""; selection = .failure(.denied)
+        keys.hit("Ctrl+Option+S")
+        precondition(errors.last?.contains("接收设备") == true && deliveries == 1)
+        target = "A"
+        for reason in [FinderSelectionError.inactive, .denied, .unavailable] {
+            selection = .failure(reason)
+            keys.hit("Ctrl+Option+S"); precondition(errors.last == reason.message)
+        }
+        selection = .success([]); keys.hit("Ctrl+Option+S")
+        precondition(pushes == 1 && deliveries == 1)
+        precondition(service.save(.filesKey, "").isEmpty)
+        precondition(keys.registered.count == 1 && keys.registered[service.clipboardKey] == first[service.clipboardKey])
+        precondition(service.save(.clipboardKey, "Ctrl+Option+S").isEmpty)
+        precondition(service.save(.filesKey, "Shift+Cmd+F9").isEmpty)
+        keys.hit("Ctrl+Option+S"); precondition(pushes == 2)
+        service.stop(); precondition(keys.registered.isEmpty)
+        service.start(); precondition(service.filesKey == "Shift+Cmd+F9" && keys.registered.count == 2)
+        service.stop(); keys.taken = service.filesKey; service.start()
+        precondition(keys.registered.count == 1 && !service.keysError.isEmpty)
+        precondition(service.save(.clipboardKey, "Ctrl+5").isEmpty)
+        precondition(service.filesKey == keys.taken && keys.registered["Ctrl+5"] != nil)
+        precondition(service.save(.filesKey, "").isEmpty)
+        precondition(service.save(.clipboardKey, "").isEmpty)
+        service.stop(); service.start(); precondition(keys.registered.isEmpty)
+        defer { service.stop() }
+
+        precondition(service.save(.filesKey, "Ctrl+S").isEmpty)
+        selection = .success(paths + [dir.path]); keys.hit("Ctrl+S")
+        precondition(deliveries == 1 && pushes == 2)
+
+        for keyFirst in [true, false] {
+            var trigger = DragTrigger()
+            trigger.begin(count: 9)
+            precondition(!trigger.match(count: 9, file: true, modifiers: keyFirst))
+            precondition(!trigger.match(count: 10, file: false, modifiers: true))
+            if !keyFirst { precondition(!trigger.match(count: 10, file: true, modifiers: false)) }
+            precondition(trigger.match(count: 10, file: true, modifiers: true))
+            precondition(!trigger.match(count: 10, file: true, modifiers: true))
+            trigger.end(); precondition(!trigger.match(count: 11, file: true, modifiers: true))
+        }
+        print("Verified independent shortcuts, Finder selection, permission errors and drag ordering")
+    }
+}

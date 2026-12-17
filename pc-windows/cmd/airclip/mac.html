@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>AirClip</title>
+  <link rel="stylesheet" href="desktop_shared.css">
+  <link rel="stylesheet" href="mac.css">
+  <script defer src="desktop_shared.js"></script>
+  <script defer src="mac.js"></script>
+</head>
+<body>
+  <aside>
+    <img class="logo" src="airclip-256.png" width="39" height="39" alt="AirClip">
+    <nav aria-label="主导航"></nav>
+  </aside>
+  <main>
+    <section aria-busy="true"><h1>AirClip</h1><p role="status">正在启动…</p></section>
+  </main>
+  <div id="drag" hidden>松开以发送文件</div>
+  <div id="toast" role="status"></div>
+  <dialog aria-labelledby="title"></dialog>
+</body>
+</html>

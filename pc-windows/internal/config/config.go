@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -34,10 +35,13 @@ const (
 	SingleImageFile   = "file"
 )
 
-// Config represents the persistent Windows client configuration.
+// Config represents the persistent desktop client configuration.
 type Config struct {
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
+	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`
+	AllowFilePull          bool              `json:"allow_file_pull,omitempty"`
+	JoinedGroup            bool              `json:"joined_group,omitempty"`
 	ReceiveDir             string            `json:"receive_dir,omitempty"`
 	Theme                  string            `json:"theme,omitempty"`
 	Accent                 string            `json:"accent,omitempty"`
@@ -64,10 +68,12 @@ type Config struct {
 	RelayMaxThreads        int               `json:"relay_max_threads"`
 }
 
-// AppDataDir returns %LOCALAPPDATA%\AirClip (falling back to os.UserConfigDir()/AirClip).
+// AppDataDir uses LocalAppData on Windows and Application Support on macOS.
 func AppDataDir() (string, error) {
-	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
-		return filepath.Join(local, "AirClip"), nil
+	if runtime.GOOS == "windows" {
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			return filepath.Join(local, "AirClip"), nil
+		}
 	}
 	base, err := os.UserConfigDir()
 	if err != nil {
@@ -76,7 +82,7 @@ func AppDataDir() (string, error) {
 	return filepath.Join(base, "AirClip"), nil
 }
 
-// DefaultConfigPath returns %LOCALAPPDATA%\AirClip\config.json.
+// DefaultConfigPath returns the config.json path in the app data directory.
 func DefaultConfigPath() (string, error) {
 	dir, err := AppDataDir()
 	if err != nil {
@@ -85,8 +91,15 @@ func DefaultConfigPath() (string, error) {
 	return filepath.Join(dir, "config.json"), nil
 }
 
-// DefaultCacheDir returns %LOCALAPPDATA%\AirClip\cache.
+// DefaultCacheDir uses the user's Library/Caches on macOS.
 func DefaultCacheDir() (string, error) {
+	if runtime.GOOS == "darwin" {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve user cache dir: %w", err)
+		}
+		return filepath.Join(base, "AirClip"), nil
+	}
 	dir, err := AppDataDir()
 	if err != nil {
 		return "", err
@@ -103,13 +116,17 @@ func PortableConfigPath() string {
 	return filepath.Join(filepath.Dir(exe), "config.json")
 }
 
-// GenerateDeviceID generates a random win-<8hex> identifier.
+// GenerateDeviceID generates a desktop identifier with eight random hex digits.
 func GenerateDeviceID() string {
+	prefix := "win-"
+	if runtime.GOOS == "darwin" {
+		prefix = "mac-"
+	}
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "win-00000000"
+		return prefix + "00000000"
 	}
-	return "win-" + hex.EncodeToString(b[:])
+	return prefix + hex.EncodeToString(b[:])
 }
 
 // GenerateToken generates a 32-character URL-safe random token
@@ -122,16 +139,22 @@ func GenerateToken() string {
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
+func defaultDeviceName() string {
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		return strings.TrimSpace(host)
+	}
+	if runtime.GOOS == "darwin" {
+		return "Mac"
+	}
+	return "Windows-PC"
+}
+
 // DefaultConfig creates a fresh config with sensible defaults.
 func DefaultConfig() Config {
-	host, err := os.Hostname()
-	if err != nil || strings.TrimSpace(host) == "" {
-		host = "Windows-PC"
-	}
 	return Config{
 		Accent:             DefaultAccent,
 		DeviceID:           GenerateDeviceID(),
-		DeviceName:         strings.TrimSpace(host),
+		DeviceName:         defaultDeviceName(),
 		ServerURL:          "",
 		Token:              GenerateToken(),
 		LANPort:            DefaultLANPort,
@@ -170,11 +193,7 @@ func (c *Config) Normalize() {
 	}
 	c.DeviceName = strings.TrimSpace(c.DeviceName)
 	if c.DeviceName == "" {
-		host, err := os.Hostname()
-		if err != nil || strings.TrimSpace(host) == "" {
-			host = "Windows-PC"
-		}
-		c.DeviceName = strings.TrimSpace(host)
+		c.DeviceName = defaultDeviceName()
 	}
 	c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
 	c.Token = strings.TrimSpace(c.Token)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"testing"
 )
 
@@ -17,7 +18,11 @@ func TestLoadDefaultsAndPersist(t *testing.T) {
 		t.Fatalf("LoadFromPath failed: %v", err)
 	}
 
-	if ok, _ := regexp.MatchString(`^win-[0-9a-f]{8}$`, cfg.DeviceID); !ok {
+	prefix := "win-"
+	if runtime.GOOS == "darwin" {
+		prefix = "mac-"
+	}
+	if ok, _ := regexp.MatchString(`^`+prefix+`[0-9a-f]{8}$`, cfg.DeviceID); !ok {
 		t.Fatalf("unexpected device_id format: %q", cfg.DeviceID)
 	}
 	if cfg.LANPort != DefaultLANPort {
@@ -43,6 +48,32 @@ func TestLoadDefaultsAndPersist(t *testing.T) {
 	}
 	if reloaded.DeviceID != cfg.DeviceID {
 		t.Fatalf("device_id changed on reload: %q vs %q", cfg.DeviceID, reloaded.DeviceID)
+	}
+}
+
+func TestOptionalDesktopFlags(t *testing.T) {
+	cfg := DefaultConfig()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"disable_clipboard_write", "joined_group"} {
+		if _, ok := fields[key]; ok {
+			t.Errorf("unexpected default field %s", key)
+		}
+	}
+	cfg.DisableClipboardWrite, cfg.JoinedGroup = true, true
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := SaveToPath(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadFromPath(path, "")
+	if err != nil || !loaded.DisableClipboardWrite || !loaded.JoinedGroup {
+		t.Fatalf("desktop flags not preserved on reload, err=%v", err)
 	}
 }
 

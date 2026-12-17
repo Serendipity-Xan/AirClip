@@ -31,6 +31,12 @@ var desktopHTML string
 //go:embed desktop.js
 var desktopJS string
 
+//go:embed desktop_shared.css
+var desktopSharedCSS string
+
+//go:embed desktop_shared.js
+var desktopSharedJS string
+
 //go:embed desktop_settings.js
 var desktopSettings string
 
@@ -150,7 +156,8 @@ func focusDesktop(hwnd uintptr) {
 
 func desktopDocument(key string) string {
 	page := strings.Replace(desktopHTML, "__ICON__", base64.StdEncoding.EncodeToString(assets.IconPNG256), 1)
-	script := desktopSettings + "\n" + strings.Replace(desktopJS, "__KEY__", key, 1)
+	page = strings.Replace(page, "/*SHARED*/", desktopSharedCSS, 1)
+	script := desktopSharedJS + "\n" + desktopSettings + "\n" + strings.Replace(desktopJS, "__KEY__", key, 1)
 	script = strings.Replace(script, "__VERSION__", version.String(), 1)
 	return strings.Replace(page, "/*APP*/", script, 1)
 }

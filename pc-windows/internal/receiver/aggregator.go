@@ -53,7 +53,7 @@ type pendingBatch struct {
 }
 
 // Aggregator buffers incoming transfers, manages atomic vs immediate batch delivery,
-// writes to the Windows clipboard, and triggers asynchronous cache cleanup.
+// writes to the clipboard, and triggers asynchronous cache cleanup.
 type Aggregator struct {
 	cache             *CacheManager
 	clip              clipboard.Writer
@@ -61,6 +61,8 @@ type Aggregator struct {
 	getConfig         func() config.Config
 	inactivityTimeout time.Duration
 	onDelivered       func(DeliveryEvent)
+	onPublished       func(protocol.TransferMeta, string, string)
+	batchActive       func(string) bool
 
 	mu        sync.Mutex
 	closed    bool
@@ -78,6 +80,9 @@ type AggregatorOptions struct {
 	GetConfig         func() config.Config
 	InactivityTimeout time.Duration
 	OnDelivered       func(DeliveryEvent)
+	// OnPublished reports the actual, collision-free path before batch clipboard delivery.
+	OnPublished func(protocol.TransferMeta, string, string)
+	BatchActive func(string) bool
 }
 
 // NewAggregator creates and starts a new Aggregator.
@@ -93,6 +98,8 @@ func NewAggregator(opts AggregatorOptions) *Aggregator {
 		getConfig:         opts.GetConfig,
 		inactivityTimeout: timeout,
 		onDelivered:       opts.OnDelivered,
+		onPublished:       opts.OnPublished,
+		batchActive:       opts.BatchActive,
 		batches:           make(map[string]*pendingBatch),
 		cleanupCh:         make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
@@ -123,16 +130,18 @@ func (a *Aggregator) cleanupLoop() {
 		case <-a.stopCh:
 			return
 		case <-a.cleanupCh:
-			cfg := a.getConfig()
-			if cfg.ReceiveDir != "" {
-				continue
-			}
-			_, _ = a.cache.Cleanup(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 		case <-ticker.C:
-			cfg := a.getConfig()
-			if cfg.ReceiveDir != "" {
-				continue
+		}
+		cfg := a.getConfig()
+		if a.cache == nil {
+			continue
+		}
+		if a.cache.sessions != nil {
+			// Zero limits mean a manual sweep, never an automatic one.
+			if cfg.CacheRetentionDays > 0 && cfg.CacheMaxMB > 0 {
+				_, _ = a.cache.PruneStaging(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 			}
+		} else if cfg.ReceiveDir == "" {
 			_, _ = a.cache.Cleanup(cfg.CacheRetentionDays, cfg.CacheMaxMB, time.Now())
 		}
 	}
@@ -182,11 +191,15 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 		}
 		item.text = string(raw)
 		item.bytes = int64(len(raw))
-		// If part of a multi-item batch, persist text as a file too so CF_HDROP can include it.
-		if meta.BatchTotal > 1 {
+		// Preserve text as a file for multi-item batches and when automatic copy is off.
+		if meta.BatchTotal > 1 || a.getConfig().DisableClipboardWrite {
 			fname := meta.Filename
 			if fname == "" {
 				fname = "clipboard.txt"
+			}
+			if meta.BatchTotal == 1 {
+				fname = time.Now().Format("AirClip-20060102-150405.txt")
+				item.meta.Filename = fname
 			}
 			p, err := a.cache.SaveBytes(meta.BatchID, fname, raw)
 			if err != nil {
@@ -204,6 +217,7 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 	}
 
 	if err := a.publish(&item); err != nil {
+		_ = os.Remove(item.path)
 		return item.bytes, err
 	}
 	return a.enqueueItem(meta, item), nil
@@ -263,6 +277,9 @@ func (a *Aggregator) IngestCachedFile(meta protocol.TransferMeta, absPath string
 }
 
 func (a *Aggregator) enqueueItem(meta protocol.TransferMeta, item receivedItem) int64 {
+	if a.onPublished != nil {
+		a.onPublished(meta, item.path, item.text)
+	}
 	cfg := a.getConfig()
 	if cfg.BatchMode == config.BatchModeImmediate || meta.BatchTotal <= 1 {
 		a.deliverItems(meta.BatchID, []receivedItem{item}, false)
@@ -322,6 +339,11 @@ func (a *Aggregator) flushBatchOnTimeout(batchID string) {
 		a.mu.Unlock()
 		return
 	}
+	if a.batchActive != nil && a.batchActive(batchID) {
+		b.timer = time.AfterFunc(a.inactivityTimeout, func() { a.flushBatchOnTimeout(batchID) })
+		a.mu.Unlock()
+		return
+	}
 	items := b.items
 	delete(a.batches, batchID)
 	a.mu.Unlock()
@@ -359,25 +381,22 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 	if len(items) == 1 && first.meta.Kind == protocol.KindText {
 		event.WrittenAs = "text"
 		event.TextPreview = previewText(first.text, 60)
-		a.echoGuard.Suppress(clipboard.HashText(first.text))
-		event.Err = a.clip.WriteText(first.text)
+		if first.path != "" && cfg.DisableClipboardWrite {
+			event.WrittenAs = "files"
+			event.Paths = []string{first.path}
+		} else {
+			a.echoGuard.Suppress(clipboard.HashText(first.text))
+			event.Err = a.clip.WriteText(first.text)
+		}
 	} else if len(items) == 1 && first.meta.Kind == protocol.KindImage && cfg.SingleImageMode == config.SingleImageBitmap {
 		event.Paths = []string{first.path}
-		imgBytes, readErr := os.ReadFile(first.path)
-		if readErr == nil {
-			a.echoGuard.Suppress(clipboard.HashImageBytes(imgBytes))
-			if dibErr := a.clip.WriteImageDIB(imgBytes); dibErr == nil {
-				event.WrittenAs = "bitmap"
-			} else {
-				// Graceful fallback to CF_HDROP if image format cannot be decoded (e.g. HEIC/AVIF/SVG).
-				event.WrittenAs = "files"
-				a.echoGuard.Suppress(clipboard.HashFiles([]string{first.path}))
-				event.Err = a.clip.WriteFiles([]string{first.path})
-			}
+		if err := a.writeImage(first.path); err == nil {
+			event.WrittenAs = "bitmap"
 		} else {
+			// Keep the original file available even if the native decoder rejects it.
 			event.WrittenAs = "files"
-			a.echoGuard.Suppress(clipboard.HashFiles([]string{first.path}))
-			event.Err = a.clip.WriteFiles([]string{first.path})
+			a.echoGuard.Suppress(clipboard.HashFiles(event.Paths))
+			event.Err = a.clip.WriteFiles(event.Paths)
 		}
 	} else {
 		paths := make([]string, 0, len(items))
@@ -402,7 +421,23 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 	if a.onDelivered != nil {
 		a.onDelivered(event)
 	}
-	a.TriggerCleanup()
+	// Deliveries never add bytes to old staging sessions. The startup and
+	// hourly sweeps cover them without rescanning on every clipboard write.
+	if a.cache != nil && a.cache.sessions == nil {
+		a.TriggerCleanup()
+	}
+}
+
+func (a *Aggregator) writeImage(path string) error {
+	if native, ok := a.clip.(clipboard.ImageFileWriter); ok {
+		return native.WriteImageFile(path)
+	}
+	imgBytes, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	a.echoGuard.Suppress(clipboard.HashImageBytes(imgBytes))
+	return a.clip.WriteImageDIB(imgBytes)
 }
 
 func summarizeKinds(items []receivedItem) string {

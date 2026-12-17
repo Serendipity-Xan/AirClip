@@ -255,6 +255,8 @@ func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string
 // Tier 2: P2P UDP domestic direct tunnel (STUN + UDP hole punch + AES-256-GCM SACK)
 // Tier 3: VPS multi-stream parallel relay (4 concurrent files; 6 parallel TCP multipart workers for >512 KiB).
 type Sender struct {
+	// OnTask runs before routing. sourcePath is empty for in-memory clipboard data.
+	OnTask             func(task *transfer.Task, kind, sourcePath string)
 	getConfig          func() config.Config
 	store              *config.Store
 	relayClient        *http.Client
@@ -464,14 +466,69 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 		return PushResult{}, err
 	}
 
+	return s.SendRegularFiles(ctx, target, resolved, syncSource)
+}
+
+// SendRegularFiles accepts an explicit file selection. Preserve path whitespace
+// and case on case-sensitive volumes and never expand a folder on retry.
+func (s *Sender) SendRegularFiles(ctx context.Context, target protocol.DeviceInfo, resolved []string, syncSource string) (PushResult, error) {
+	return s.sendFilesWithIdentity(ctx, target, resolved, syncSource, nil)
+}
+
+// SendSelectedFiles pins the exact regular files approved by a native picker
+// or clipboard request. A later retry or range read must see the same file.
+func (s *Sender) SendSelectedFiles(ctx context.Context, target protocol.DeviceInfo, resolved []string, syncSource string, expected []os.FileInfo) (PushResult, error) {
+	if len(expected) != len(resolved) {
+		return PushResult{}, errors.New("文件选择已改变")
+	}
+	return s.sendFilesWithIdentity(ctx, target, resolved, syncSource, expected)
+}
+
+func openSelectedFile(path string, expected os.FileInfo) (*os.File, error) {
+	if expected == nil {
+		return os.Open(path)
+	}
+	entry, err := os.Lstat(path)
+	if err != nil || !entry.Mode().IsRegular() {
+		return nil, errors.New("源文件不可用")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(info, expected) || !os.SameFile(info, entry) || info.Size() != expected.Size() || !info.ModTime().Equal(expected.ModTime()) {
+		file.Close()
+		return nil, errors.New("源文件已改变，请重新选择")
+	}
+	return file, nil
+}
+
+func (s *Sender) sendFilesWithIdentity(ctx context.Context, target protocol.DeviceInfo, resolved []string, syncSource string, expected []os.FileInfo) (PushResult, error) {
+	if len(resolved) == 0 {
+		return PushResult{}, errors.New("未选择文件")
+	}
 	batchID := generateBatchID()
 	normSource := protocol.NormalizeSyncSource(syncSource)
 
 	items := make([]uploadItem, 0, len(resolved))
 	for i, filePath := range resolved {
+		var approved os.FileInfo
+		if expected != nil {
+			approved = expected[i]
+			if approved == nil || !approved.Mode().IsRegular() {
+				return PushResult{}, errors.New("无效的文件选择")
+			}
+		}
 		info, err := relaySourceInfo(filePath)
 		if err != nil {
 			return PushResult{}, fmt.Errorf("无法读取文件 %s: %w", filepath.Base(filePath), err)
+		}
+		if approved != nil && !os.SameFile(info, approved) {
+			return PushResult{}, errors.New("源文件已改变，请重新选择")
+		}
+		if !info.Mode().IsRegular() {
+			return PushResult{}, errors.New("请选择普通文件")
 		}
 		filename := filepath.Base(filePath)
 		kind, mimeType := DetectKindAndMime(filename)
@@ -486,9 +543,10 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 			mimeType:   mimeType,
 			size:       info.Size(),
 			source:     info,
+			sourcePath: filePath,
 			syncSource: normSource,
 			openBody: func() (io.ReadCloser, error) {
-				f, err := os.Open(p)
+				f, err := openSelectedFile(p, approved)
 				if err != nil {
 					return nil, err
 				}
@@ -498,7 +556,7 @@ func (s *Sender) SendFiles(ctx context.Context, target protocol.DeviceInfo, path
 				}, nil
 			},
 			openRange: func(offset, length int64) (io.ReadCloser, error) {
-				f, err := os.Open(p)
+				f, err := openSelectedFile(p, approved)
 				if err != nil {
 					return nil, err
 				}
@@ -534,6 +592,7 @@ func (s *sectionFileCloser) Close() error {
 type uploadItem struct {
 	task       *transfer.Task
 	source     os.FileInfo
+	sourcePath string
 	batchID    string
 	batchIndex int
 	batchTotal int
@@ -555,6 +614,9 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 	for i := range items {
 		it := &items[i]
 		it.task = transfer.Begin(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true)
+		if s.OnTask != nil {
+			s.OnTask(it.task, it.kind, it.sourcePath)
+		}
 	}
 	res, err := s.routeBatch(ctx, target, batchID, items)
 	if s.store != nil && ctx.Err() == nil && routeRejected(err) {
@@ -1440,7 +1502,11 @@ func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.
 	}, nil
 }
 
-// Race pinned pings in a single timeout window and use the first valid reply.
+// LANReachable checks the authenticated, certificate-pinned endpoint without uploading data.
+func (s *Sender) LANReachable(ctx context.Context, target protocol.DeviceInfo) bool {
+	return s.probeLAN(ctx, target) != ""
+}
+
 func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
 	if len(target.LANAddrs) == 0 || !isValidCertFP(target.LANCertFP) {
 		return ""

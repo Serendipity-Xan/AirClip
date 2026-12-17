@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +41,16 @@ const (
 	ModeOffline = "offline"
 
 	PlatformWindows = "windows"
+	PlatformMacOS   = "macos"
 )
+
+// LocalPlatform returns the platform label used in AirClip messages.
+func LocalPlatform() string {
+	if runtime.GOOS == "darwin" {
+		return PlatformMacOS
+	}
+	return PlatformWindows
+}
 
 // DeviceInfo matches PROTOCOL.md section 3.1.
 type DeviceInfo struct {

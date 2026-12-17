@@ -1,0 +1,279 @@
+import AppKit
+import ServiceManagement
+
+extension AppDelegate {
+    func handle(_ event: CoreEvent) {
+        switch event.event {
+        case "state":
+            guard event.dir != nil, event.auto != nil else { return }
+            let started = state == nil
+            state = event
+            qr = event.lanReady == true ? event.qr.flatMap { Data(base64Encoded: $0) }.flatMap { NSImage(data: $0) } : nil
+            if started {
+                report("局域网接收服务已启动")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak core] in
+                    if let self = self, self.core === core, self.state != nil { self.restarts = 0 }
+                }
+            }
+        case "devices":
+            let list = event.devices ?? []
+            let first = !receivedDevices
+            receivedDevices = true
+            let changed = first || devices.known != list || devices.preferred != event.target
+            devices.update(list, preferred: event.target)
+            if message == "正在探测局域网设备…" { report("探测完成 · \(devices.online.count) 台在线") }
+            if let paths = launchFiles {
+                launchFiles = nil
+                send(paths, to: devices.selected)
+            }
+            if !changed { return }
+        case "waiting":
+            waitID = event.id ?? ""
+            waitTarget = event.target ?? ""
+            if waitID.isEmpty {
+                waitPanel.hide()
+            } else if let deadline = event.deadlineMs {
+                let name = devices.peer(waitTarget)?.name ?? "设备"
+                waitPanel.show(target: "\(name) · \(waitTarget.suffix(6))", count: event.total ?? 0, deadlineMs: deadline)
+            }
+        case "retried", "retryRejected":
+            if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
+        case "pairURI": copyPairURI(event.uri); return
+        case "paired":
+            launchFiles = nil
+            zone.stop()
+            let changed = event.groupChanged != false
+            devices.reset(groupChanged: changed)
+            if changed { journal.forgetText() }
+            configureZone()
+        case "status", "error":
+            if let text = event.message, text.contains("忙碌") { waitPanel.showBusy() }
+            if event.event == "status", clipboardFailure, event.message?.hasPrefix("已收到") == true {
+                clipboardFailure = false
+                report("已收到内容，但写入剪贴板失败，请在传输记录中重试复制。", error: true)
+            } else { report(event.message ?? "", error: event.event == "error") }
+            return
+        case "transfer":
+            journal.update(event, group: devices.group)
+            if event.id != nil {
+                notifications.transfer(phase: event.phase, direction: event.direction, message: event.message,
+                    recordID: journal.records.first?.id, background: inBackground)
+            }
+        case "read":
+            guard let id = event.id else { return }
+            let value = Clipboard.read(allowFiles: event.allowFiles == true)
+            core.enqueue {
+                var reply = value.payload
+                reply["op"] = "clipboard"
+                reply["id"] = id
+                return reply
+            }
+            return
+        case "publish":
+            clipboardFailure = !Clipboard.publish(event)
+            if clipboardFailure { report("无法写入剪贴板，请检查接收文件夹或系统权限。", error: true) }
+            return
+        default: return
+        }
+        render()
+    }
+
+    @objc func displayQR() {
+        guard let qr = qr else { report("暂未获取到局域网地址，请连接网络后刷新。", error: true); return }
+        showWindow()
+        guard let window = window, window.attachedSheet == nil else { return }
+        let panel = NSAlert()
+        panel.messageText = "仅限新手机 · 局域网配对"
+        panel.informativeText = "手机与 Mac 连到同一局域网，在手机 AirClip 中选择扫码配对。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入 Windows 配对链接。\n\n二维码含密钥，请勿分享。可信同组设备可按需读取本机剪贴板的文本和截图。"
+        let image = NSImageView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        image.image = qr
+        image.imageScaling = .scaleProportionallyUpOrDown
+        panel.accessoryView = image
+        panel.addButton(withTitle: "关闭")
+        panel.beginSheetModal(for: window, completionHandler: nil)
+    }
+
+    func importPair() {
+        guard let window = window, window.attachedSheet == nil else { return }
+        let panel = NSAlert()
+        panel.messageText = "加入已有设备组"
+        panel.informativeText = "在自己的 Windows 端选择「扫码配对 → 复制配对链接」，经私密渠道粘贴到下方。仅替换本机设备组并重置目标，手机无需重扫。可信同组设备可按需获取本机文本和截图。导入后请用普通文字替换剪贴板。"
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 26))
+        field.placeholderString = "粘贴 Windows 配对链接"
+        panel.accessoryView = field
+        panel.window.initialFirstResponder = field
+        panel.addButton(withTitle: "导入")
+        panel.addButton(withTitle: "取消")
+        panel.beginSheetModal(for: window) { [weak self] result in
+            defer { field.stringValue = "" }
+            guard result == .alertFirstButtonReturn, let self = self else { return }
+            let uri = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard uri.hasPrefix("airclip://pair?"), uri.utf8.count < 16384 else {
+                self.report("请在 Windows 端复制完整的配对链接。", error: true); return
+            }
+            self.core.send(["op": "pair", "uri": uri])
+        }
+    }
+
+    @objc func refreshDevices() { core.send(["op": "refresh"]) }
+
+    @objc func sendClipboard() {
+        guard let target = devices.destination?.id else { offline(); return }
+        let value = Clipboard.read(allowFiles: true, allowFolders: true)
+        if case .files(let paths) = value { send(paths, to: target); return }
+        report("正在准备剪贴板内容…")
+        core.enqueue { [weak self] in
+            var command = value.payload
+            if command["kind"] as? String == "empty" {
+                DispatchQueue.main.async { self?.report("剪贴板不可用或内容受保护。支持文本、文件或不超过 60 MiB 的 PNG 截图。", error: true) }
+                return nil
+            }
+            command["op"] = "send"
+            command["target"] = target
+            return command
+        }
+    }
+
+    @objc func sendFiles() {
+        guard let target = devices.destination?.id else { offline(); return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "发送"
+        panel.message = "发送至 " + (devices.destination?.name ?? "") + " · 文件夹会打包为 ZIP"
+        let group = devices.group
+        showWindow()
+        guard let window = window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self = self else { return }
+            guard self.devices.group == group else { self.offline(); return }
+            self.send(panel.urls.map(\.path), to: target)
+        }
+    }
+
+    func offline() { report("请先在设备管理中选择目标设备。", error: true) }
+
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, dropped: Bool = false) {
+        guard state != nil, devices.peer(id) != nil else { offline(); return }
+        // File inspection and folder streaming run in the helper, off AppKit's main thread.
+        guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
+        if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
+        var command: Command = ["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths]
+        if dropped { command["startedAtMs"] = Int64(Date().timeIntervalSince1970 * 1000) }
+        core.send(command)
+    }
+
+    func saveSettings(dir: String? = nil, auto: Bool? = nil) {
+        guard state != nil, dir != nil || auto != nil else { return }
+        var command: Command = ["op": "settings"]
+        if let dir = dir { command["dir"] = dir }
+        if let auto = auto { command["auto"] = auto }
+        core.send(command)
+    }
+
+    func chooseFolder() {
+        guard let window = window, let dir = state?.dir else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: dir, isDirectory: true)
+        panel.prompt = "设为接收文件夹"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let path = panel.url?.path else { return }
+            self?.saveSettings(dir: path)
+        }
+    }
+
+    @objc func openFolder() {
+        guard let dir = state?.dir else { return }
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if NSWorkspace.shared.open(folder) { return }
+        } catch { /* Avoid disclosing private paths in messages. */ }
+        report("无法打开接收文件夹，请重新选择。", error: true)
+    }
+
+    func controlTransfers(_ op: String, _ id: String, _ value: String) {
+        guard state != nil, let command = journal.control(op, id: id, value: value) else { return }
+        core.send(command)
+    }
+
+    func finishRetry(_ id: String, accepted: Bool) {
+        guard retrying.remove(id) != nil else { return }
+        if accepted { journal.removeFailure(id, retried: true) }
+    }
+
+    func recordAction(_ op: String, _ id: String) {
+        guard let row = journal.records.first(where: { $0.id == id }) else { return }
+        if op == "dismiss" {
+            guard !retrying.contains(id), row.state == "failed" else { return }
+            journal.removeFailure(id)
+            render()
+            return
+        }
+        if op == "retry" && (state == nil || retrying.contains(id) || !row.canRetry(group: devices.group)) { return }
+        if op == "copy", let text = journal.text(id) {
+            let ok = Clipboard.publish(kind: "text", paths: [], text: text)
+            report(ok ? "已复制文本" : "无法写入剪贴板", error: !ok)
+            return
+        }
+        guard !row.path.isEmpty, FileManager.default.isReadableFile(atPath: row.path) else {
+            report("文件已移动、删除或不可读取。", error: true); return
+        }
+        let url = URL(fileURLWithPath: row.path)
+        switch op {
+        case "retry":
+            guard let window = window, window.attachedSheet == nil, let peer = devices.peer(row.target) else { offline(); return }
+            let attributes = try? FileManager.default.attributesOfItem(atPath: row.path)
+            guard let type = attributes?[.type] as? FileAttributeType, type == .typeDirectory || type == .typeRegular else {
+                report("只允许重新发送普通文件或文件夹。", error: true); return
+            }
+            let panel = NSAlert()
+            panel.messageText = "重新发送至 \(peer.name) · \(peer.id.suffix(6))？"
+            panel.informativeText = type == .typeDirectory
+                ? "将重新打包文件夹「\(url.lastPathComponent)」中的全部当前内容，包括上次发送后新增或修改的文件。请确认这些内容均可发送，且对方未收到完整文件。"
+                : "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
+            panel.addButton(withTitle: "取消")
+            panel.addButton(withTitle: "重新发送")
+            panel.beginSheetModal(for: window) { [weak self] result in
+                guard result == .alertSecondButtonReturn, let self = self, self.state != nil,
+                      self.journal.records.contains(where: { $0.id == id && $0.canRetry(group: self.devices.group) }) else { return }
+                let current = try? FileManager.default.attributesOfItem(atPath: row.path)
+                guard current?[.type] as? FileAttributeType == type else {
+                    self.report("源文件类型已变化，请重新选择。", error: true); return
+                }
+                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory)
+            }
+        case "openFile":
+            if !NSWorkspace.shared.open(url) { report("无法打开文件。", error: true) }
+        case "reveal": NSWorkspace.shared.activateFileViewerSelecting([url])
+        case "copy":
+            let ok = Clipboard.publish(kind: row.kind == "image" ? "image" : "files", paths: [row.path])
+            report(ok ? "已复制到剪贴板" : "无法写入剪贴板", error: !ok)
+        default: break
+        }
+    }
+
+    func clearHistory() {
+        guard let window = window else { return }
+        let panel = NSAlert()
+        panel.messageText = "清空传输记录？"
+        panel.informativeText = "仅清除已结束任务的本机记录。所有原文件、已接收文件和正在传输的任务都会保留。"
+        panel.addButton(withTitle: "取消")
+        panel.addButton(withTitle: "清空记录")
+        panel.beginSheetModal(for: window) { [weak self] result in
+            if result == .alertSecondButtonReturn { self?.journal.clear(); self?.report("已清空记录，文件已保留。") }
+        }
+    }
+
+    func login(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            render()
+        } catch { report("无法更新登录项。请将应用移到「应用程序」，再检查系统设置中的登录项。", error: true) }
+    }
+}

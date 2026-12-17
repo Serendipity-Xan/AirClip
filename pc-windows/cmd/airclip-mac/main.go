@@ -1,0 +1,492 @@
+// Command airclip-mac is the private LAN engine launched by the AppKit app.
+// Its only UI transport is a pair of inherited pipes. stdout is JSON lines.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"airclip/pc-windows/internal/clipboard"
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
+	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/qr"
+	"airclip/pc-windows/internal/receiver"
+	"airclip/pc-windows/internal/sender"
+	"airclip/pc-windows/internal/transfer"
+)
+
+const version = "1.6.0-preview.4"
+
+type command struct {
+	approved                             []os.FileInfo // Local only. Never decoded from a pipe message.
+	Op, ID, Kind, Target, Text, Dir, URI string
+	Paths, IDs                           []string
+	StartedAtMs                          int64 `json:"startedAtMs,omitempty"`
+	Whole, RetryFolder                   bool
+	GroupEpoch                           uint64
+	LegacyTarget                         string
+	LegacyDevices                        []legacyDevice
+	LANPort, CacheDays, CacheMB          int
+	AllowFilePull                        *bool
+	SingleImageMode, BatchMode           string
+	PNG                                  []byte
+	Auto                                 *bool
+}
+
+type event map[string]any
+
+type bridge struct {
+	mu  sync.Mutex
+	out *json.Encoder
+}
+
+func (b *bridge) emit(e event) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.out.Encode(e)
+}
+func (b *bridge) notice(kind, msg string) { _ = b.emit(event{"event": kind, "message": msg}) }
+
+func main() {
+	log.SetOutput(io.Discard)
+	b := &bridge{out: json.NewEncoder(os.Stdout)}
+	if len(os.Args) != 2 || !filepath.IsAbs(os.Args[1]) {
+		b.notice("error", "缺少本机配置目录")
+		os.Exit(1)
+	}
+	if err := run(os.Args[1], os.Stdin, b); err != nil {
+		b.notice("error", err.Error())
+		os.Exit(1)
+	}
+}
+
+// Keep the idle pipe buffer small even after a very large screenshot. Scanner
+// would retain the largest base64 line and its entire allocation until exit.
+func readCommand(r *bufio.Reader, limit int) (command, error) {
+	var req command
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(line)+len(part) > limit {
+			return command{}, bufio.ErrTooLong
+		}
+		if err == bufio.ErrBufferFull {
+			line = append(line, part...)
+			continue
+		}
+		if err != nil {
+			if err == io.EOF && len(line)+len(part) != 0 {
+				return command{}, io.ErrUnexpectedEOF
+			}
+			return command{}, err
+		}
+		if line == nil {
+			line = part
+		} else {
+			line = append(line, part...)
+		}
+		if json.Unmarshal(line, &req) != nil {
+			return command{}, nil // A malformed line must not execute a partial command.
+		}
+		return req, nil
+	}
+}
+
+func run(home string, input io.Reader, b *bridge) error {
+	reader := bufio.NewReaderSize(input, 65536)
+	init, err := readCommand(reader, 128<<20)
+	if err != nil || init.Op != "init" || !filepath.IsAbs(init.Dir) {
+		return errors.New("启动参数无效")
+	}
+	store, err := config.NewStore(filepath.Join(home, "config.json"), "")
+	if err != nil {
+		return errors.New("无法打开 AirClip 本机配置")
+	}
+	if _, err = store.Update(func(c *config.Config) {
+		if !filepath.IsAbs(c.ReceiveDir) {
+			c.ReceiveDir = init.Dir
+		}
+		migrateLegacyDevices(c, init)
+		c.ServerURL = ""
+		c.SendLANOnly = true
+	}); err != nil {
+		return errors.New("无法保存本机配置")
+	}
+	cert, err := lan.LoadOrCreateCert(home)
+	if err != nil {
+		return errors.New("无法初始化本机局域网证书")
+	}
+	cache, err := newStaging(home, store.Get().ReceiveDir)
+	if err != nil {
+		return errors.New("无法创建接收临时目录")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app := &engine{bridge: b, store: store, ctx: ctx, refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}
+	app.stage = cache.Root()
+	defer cache.Close()
+	agg := app.newReceiver(cache.CacheManager)
+	defer agg.Close()
+	srv, err := lan.StartServer(store.Get().LANPort, cert, store.Get, agg, store)
+	if err != nil {
+		return errors.New("局域网接收服务启动失败")
+	}
+	app.server = srv
+	srv.SetClipboardProvider(app.snapshot)
+	responder, err := lan.StartDiscoveryResponder(fmt.Sprintf(":%d", lan.DefaultDiscoveryPort), store.Get, srv.Port, cert.Fingerprint)
+	app.state()
+	if err != nil {
+		b.notice("error", "局域网发现端口被占用，请退出其他 AirClip 实例后重试")
+	}
+	go app.discover()
+	defer func() {
+		cancel() // unblock pending clipboard reads before closing HTTP
+		app.peerMu.Lock()
+		app.cancelWaitLocked("")
+		app.peerMu.Unlock()
+		if responder != nil {
+			_ = responder.Close()
+		}
+		app.stopTransfers()
+		closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		_ = srv.Close(closeCtx)
+		done := make(chan struct{})
+		go func() { app.workers.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-closeCtx.Done():
+		}
+	}()
+	for {
+		req, err := readCommand(reader, 128<<20)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return errors.New("操作数据过大或连接中断，请重新打开 AirClip")
+		}
+		switch req.Op {
+		case "clipboard":
+			app.reply(req)
+		case "send":
+			app.send(req)
+		case "pause", "resume", "cancel":
+			app.control(req)
+		case "cancelWait":
+			app.cancelWait(req.ID)
+		case "limits", "clean":
+			app.storage(req, cache)
+			app.state()
+		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI":
+			if err := app.deviceCommand(req); err != nil {
+				b.notice("error", err.Error())
+			} else if req.Op == "rename" {
+				app.state()
+			}
+		case "pair", "settings", "clipboardSettings":
+			if err := app.configure(req); err != nil {
+				b.notice("error", err.Error())
+			}
+			app.state()
+		case "networkChanged":
+			app.networkChanged()
+			app.state()
+		case "refresh":
+			app.state()
+			app.report(true)
+			app.wake()
+		default:
+			b.notice("error", "未知操作")
+		}
+	}
+}
+
+type engine struct {
+	*bridge
+	ctx               context.Context
+	store             *config.Store
+	server            *lan.Server
+	refresh           chan struct{}
+	peerMu            sync.Mutex
+	peers, discovered map[string]protocol.DeviceInfo
+	recent            map[string]seenPeer
+	discoveryEpoch    uint64
+	groupEpoch        uint64 // local pipe session, changes only after successful imports
+	stage             string
+	workers           sync.WaitGroup
+	waiting           *pendingSend
+	sending           bool
+	taskMu            sync.Mutex
+	active            map[string]*tracking
+	monitor           *time.Timer
+	readMu            sync.Mutex
+	seq               uint64
+	pending           map[string]chan command
+}
+
+// The same receiver wrapper is used by the app and the loopback integration tests.
+type macReceiver struct {
+	*receiver.Aggregator
+	*engine
+}
+
+func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
+	return &macReceiver{receiver.NewAggregator(receiver.AggregatorOptions{
+		Cache: cache, Clipboard: a, EchoGuard: clipboard.NewEchoGuard(clipboard.DefaultEchoTTL),
+		GetConfig: a.store.Get, OnDelivered: a.delivered, OnPublished: a.published, BatchActive: a.batchActive,
+	}), a}
+}
+
+func (a *engine) state() {
+	c := a.store.Get()
+	uri, ready := a.pairURI(c)
+	png, err := qr.EncodePNG(uri, 512)
+	if err != nil {
+		a.notice("error", "无法生成配对码")
+		return
+	}
+	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version, "lanReady": ready,
+		"lanPort": c.LANPort, "activePort": a.server.Port(), "cacheDays": c.CacheRetentionDays, "cacheMB": c.CacheMaxMB,
+		"allowFilePull": c.AllowFilePull, "batchMode": c.BatchMode, "singleImageMode": c.SingleImageMode})
+}
+
+// Import only the group secret. The Windows identity, relay and default peer
+// belong to the other computer and must never replace this Mac's settings.
+func pairingToken(raw string) (string, error) {
+	invalid := errors.New("请粘贴 Windows 版 AirClip 复制的完整配对链接")
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "airclip" || u.Host != "pair" || u.User != nil || u.Path != "" || u.Fragment != "" {
+		return "", invalid
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["token"]) != 1 || q.Get("target_id") == "" {
+		return "", invalid
+	}
+	t := q.Get("token")
+	if t == "" || len(t) > 1024 || strings.IndexFunc(t, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", invalid
+	}
+	return t, nil
+}
+
+func (a *engine) configure(req command) error {
+	if req.Op == "clipboardSettings" {
+		if req.BatchMode != "" && req.BatchMode != config.BatchModeAtomic && req.BatchMode != config.BatchModeImmediate || req.SingleImageMode != "" && req.SingleImageMode != config.SingleImageBitmap && req.SingleImageMode != config.SingleImageFile {
+			return errors.New("剪贴板写入方式无效")
+		}
+		if _, err := a.store.Update(func(c *config.Config) {
+			if req.AllowFilePull != nil {
+				c.AllowFilePull = *req.AllowFilePull
+			}
+			if req.BatchMode != "" {
+				c.BatchMode = req.BatchMode
+			}
+			if req.SingleImageMode != "" {
+				c.SingleImageMode = req.SingleImageMode
+			}
+		}); err != nil {
+			return errors.New("无法保存剪贴板设置")
+		}
+		return nil
+	}
+	if req.Op == "settings" {
+		if req.Dir == "" && req.Auto == nil {
+			return errors.New("未指定接收设置")
+		}
+		if req.Dir != "" {
+			if !filepath.IsAbs(req.Dir) || os.MkdirAll(req.Dir, 0700) != nil {
+				return errors.New("接收目录不可用，请重新选择")
+			}
+			if err := checkReceiveDir(a.store.Path(), req.Dir); err != nil {
+				return err
+			}
+		}
+		if _, err := a.store.Update(func(c *config.Config) {
+			if req.Dir != "" {
+				c.ReceiveDir = req.Dir
+			}
+			if req.Auto != nil {
+				c.DisableClipboardWrite = !*req.Auto
+			}
+		}); err != nil {
+			return errors.New("无法保存接收设置")
+		}
+		a.notice("status", "接收设置已保存")
+		return nil
+	}
+	token, err := pairingToken(req.URI)
+	if err != nil {
+		return err
+	}
+	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	a.report(false)
+	a.taskMu.Lock()
+	busy := len(a.active) > 0
+	a.taskMu.Unlock()
+	if a.sending || busy {
+		return errors.New("请先完成或取消当前传输，再更换设备组")
+	}
+	changed := a.store.Get().Token != token
+	if _, err = a.store.Update(func(c *config.Config) {
+		if changed {
+			clearGroupDevices(c)
+			c.AllowFilePull = false
+		}
+		c.DefaultTargetID = ""
+		c.Token = token
+		c.JoinedGroup = true
+	}); err != nil {
+		return errors.New("未能保存设备组")
+	}
+	a.cancelWaitLocked("")
+	a.discoveryEpoch++
+	a.recent = nil
+	a.groupEpoch++
+	_ = a.emit(event{"event": "paired", "groupEpoch": a.groupEpoch, "groupChanged": changed})
+	a.updatePeers(nil)
+	a.wake()
+	a.notice("status", "已导入设备组，请打开手机 AirClip 首页并选择这台 Mac")
+	return nil
+}
+func (a *engine) wake() {
+	select {
+	case a.refresh <- struct{}{}:
+	default:
+	}
+}
+func (a *engine) discover() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		a.peerMu.Lock()
+		c, epoch := a.store.Get(), a.discoveryEpoch
+		hints := make([]protocol.DeviceInfo, 0, len(a.peers))
+		for id := range a.peers {
+			if p, ok := a.livePeerLocked(id); ok {
+				hints = append(hints, p)
+			}
+		}
+		a.peerMu.Unlock()
+		peers := lan.DiscoverPeersWithHints(a.ctx, c.Token, lan.DefaultDiscoveryPort, 650*time.Millisecond, hints)
+		a.peerMu.Lock()
+		a.acceptDiscoveryLocked(epoch, c.Token, peers)
+		// Faster scans are confined to the single, time-limited pending send.
+		var retry <-chan time.Time
+		if a.waiting != nil {
+			retry = time.After(500 * time.Millisecond)
+		}
+		a.peerMu.Unlock()
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.refresh:
+		case <-retry:
+		case <-ticker.C:
+		}
+	}
+}
+func retryTypeMatches(req command) bool {
+	if len(req.Paths) != 1 {
+		return false
+	}
+	fi, err := os.Lstat(req.Paths[0])
+	return err == nil && (fi.Mode().IsRegular() && !req.RetryFolder || fi.IsDir() && req.RetryFolder)
+}
+
+func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
+	a.sending = true
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		a.notice("status", "正在发送至 "+p.DisplayName()+"…")
+		s := sender.New(a.store.Network, a.store)
+		var count int
+		original := make(map[string]string)
+		s.OnTask = func(t *transfer.Task, kind, path string) {
+			count++
+			if src, ok := original[path]; ok {
+				path = src
+			}
+			a.track(transferID(), t, p.DeviceID, kind, path)
+			if count == 1 && req.ID != "" {
+				_ = a.emit(event{"event": "retried", "id": req.ID})
+			}
+		}
+		var err error
+		var res sender.PushResult
+		switch req.Kind {
+		case "files":
+			paths := req.Paths
+			if req.ID != "" && !retryTypeMatches(req) {
+				err = errors.New("源文件类型已改变")
+				break
+			}
+			var cleanup func() error
+			if req.Op == "pull" {
+				if !publicSelection(a.stage, paths) || !readableSelection(paths) {
+					err = errors.New("无法读取文件")
+				}
+			} else {
+				paths, cleanup, err = prepareSelection(a.ctx, req.Paths, a.stage, req.approved)
+				for i, path := range paths {
+					if path != req.Paths[i] {
+						original[path] = req.Paths[i]
+					}
+				}
+			}
+			if err == nil && a.ctx.Err() != nil {
+				err = a.ctx.Err()
+			}
+			if err == nil {
+				res, err = s.SendSelectedFiles(a.ctx, p, paths, protocol.SyncSourceShare, req.approved)
+			}
+			if cleanup != nil && cleanup() != nil {
+				defer a.notice("error", "临时 ZIP 未能清除，请稍后在存储设置中清理旧缓存。")
+			}
+		case "text":
+			res, err = s.SendText(a.ctx, p, req.Text, protocol.SyncSourceClipboard)
+		case "image":
+			res, err = s.SendImageBytes(a.ctx, p, "", req.PNG, protocol.SyncSourceClipboard)
+		default:
+			err = errors.New("没有可发送的内容")
+		}
+		a.report(false)
+		a.peerMu.Lock()
+		a.sending = false
+		a.peerMu.Unlock()
+		switch {
+		case errors.Is(err, transfer.ErrCancelled), errors.Is(err, context.Canceled):
+			a.notice("status", "已取消发送")
+		case count == 0:
+			msg := "无法读取发送内容，请检查源文件或剪贴板"
+			if req.Kind == "files" {
+				msg = "文件或文件夹准备失败，请检查读取权限、链接和临时磁盘空间"
+			}
+			if errors.Is(err, errSelectionChanged) {
+				msg = errSelectionChanged.Error()
+			}
+			a.rejected(req, p.DisplayName(), msg)
+		case err != nil:
+			a.notice("error", sendFailure)
+		case res.Count < count:
+			a.notice("status", fmt.Sprintf("已发送 %d 项，取消 %d 项", res.Count, count-res.Count))
+		default:
+			a.notice("status", "已发送至 "+p.DisplayName())
+		}
+	}()
+}

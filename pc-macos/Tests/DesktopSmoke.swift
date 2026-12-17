@@ -1,0 +1,179 @@
+import AppKit
+import WebKit
+
+// Compiled into a disposable second app on the runner. No test commands or
+// simulated peers are included in the signed download.
+@main @MainActor
+struct DesktopSmoke {
+    static func main() {
+        if CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]) {
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+            guard windows?.contains(where: {
+                ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
+            }) == true else { exit(1) }
+            print("Found visible product window")
+            exit(0)
+        }
+        setbuf(stdout, nil)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 180) {
+            fputs("Desktop smoke exceeded 180 seconds\n", stderr)
+            _exit(2)
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        Task { @MainActor in
+            do {
+                try await wait("Initial window and bridge") { delegate.loaded && delegate.state != nil && !delegate.rendering }
+                let cold = ProcessInfo.processInfo.systemUptime
+                print("Instrumented launch to first native and web state (ms):", Int((cold - started) * 1000))
+                try await exercise(delegate)
+                print("Verified WKWebView, navigation, bridge, menu, release and reopen")
+                app.terminate(nil)
+            } catch {
+                let diagnostics = try? await delegate.web?.evaluateJavaScript("[document.readyState, typeof window.airclipUpdate, document.querySelectorAll('nav button').length, document.styleSheets.length, !!document.querySelector('#drop')].join(',')")
+                print("Native state", delegate.state != nil, "bridge", delegate.loaded, "pending", delegate.rendering, "document", diagnostics as? String ?? "unavailable")
+                fputs("Desktop smoke failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    static func wait(_ label: String, until condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw NSError(domain: "Desktop", code: 1, userInfo: [NSLocalizedDescriptionKey: label])
+    }
+
+    static func check(_ d: AppDelegate, _ script: String) async throws {
+        let result = try await d.web?.evaluateJavaScript(script)
+        guard result as? Bool == true else {
+            throw NSError(domain: "Desktop", code: 2, userInfo: [NSLocalizedDescriptionKey: script])
+        }
+    }
+
+    static func exerciseWaiting(_ d: AppDelegate) async throws {
+        func update(_ count: Int) throws {
+            let event: Command = ["event": "waiting", "id": count == 0 ? "" : "pending",
+                                  "target": "test-456789", "total": count,
+                                  "deadlineMs": Int64(Date().timeIntervalSince1970 * 1000) + 15000]
+            let data = try JSONSerialization.data(withJSONObject: event)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data))
+        }
+        let visible = { NSApp.windows.filter { $0.isVisible && $0.title == "AirClip · 等待设备响应" } }
+        try update(1)
+        try update(0)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        precondition(visible().isEmpty)
+        try update(1)
+        try await wait("Native wait panel") { visible().count == 1 }
+        try update(2)
+        let labels = visible().first?.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+        precondition(labels.contains { $0.contains("456789") } && labels.contains { $0.contains("共 2 项") })
+        try update(0)
+        precondition(visible().isEmpty && d.waitID.isEmpty)
+    }
+
+    static func exercise(_ d: AppDelegate) async throws {
+        try await wait("Waiting for native state and JS ready") { d.loaded && d.state != nil && !d.rendering }
+        precondition(d.window?.isVisible == true && d.qr != nil)
+        try await exerciseWaiting(d)
+        let menu = NSMenu()
+        d.menuNeedsUpdate(menu)
+        precondition(menu.items.count >= 10)
+        let snapshot = d.snapshot()
+        precondition(snapshot["qr"] == nil && snapshot["text"] == nil && snapshot["paths"] == nil && snapshot["uri"] == nil)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let marker = "airclip://pair?dummy=private-smoke-check"
+        let beforeCopy = d.journal.records.count
+        d.copyPairURI(marker, board: board)
+        precondition(board.string(forType: .string) == marker)
+        precondition(board.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
+        for allowFiles in [false, true] {
+            precondition(Clipboard.read(allowFiles: allowFiles, board: board).payload["kind"] as? String == "empty")
+        }
+        d.copyPairURI("invalid", board: board)
+        precondition(board.string(forType: .string) == marker && d.journal.records.count == beforeCopy)
+        let afterCopy = try JSONSerialization.data(withJSONObject: d.snapshot())
+        precondition(!String(decoding: afterCopy, as: UTF8.self).contains("private-smoke-check"))
+        try await wait("Clipboard notice rendered") { !d.rendering }
+        try await check(d, "document.querySelectorAll('nav button').length === 4 && document.querySelector('#drop') !== null && document.images[0].naturalWidth > 0")
+        try await check(d, "document.querySelectorAll('.home > div')[1].offsetLeft > document.querySelectorAll('.home > div')[0].offsetLeft")
+        let previous = d.notice
+        try await check(d, "document.querySelector('[data-action=refresh]').click(); true")
+        try await wait("Refresh message") { d.notice > previous && !d.rendering }
+        for width in [680, 1040, 1250] {
+            d.window?.setContentSize(NSSize(width: CGFloat(width), height: width == 680 ? 510 : 700))
+            try await Task.sleep(nanoseconds: 300_000_000)
+            for index in [1, 2, 3, 0] {
+                try await check(d, "document.querySelector('[data-action=nav\(index)]').click(); true")
+                try await Task.sleep(nanoseconds: 180_000_000)
+                try await check(d, "document.querySelector('section').innerText.trim().length > 5 && document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth + 1")
+            }
+        }
+        try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'theme',value:'dark'}); true")
+        try await wait("Theme bridge") { d.theme == "dark" && !d.rendering }
+        try await check(d, "document.documentElement.classList.contains('dark')")
+        try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'auto',value:'false'}); true")
+        try await wait("Swift -> Go settings round trip") { d.state?.auto == false && !d.rendering }
+        try await check(d, "post('singleImageMode','','file'); post('batchMode','','immediate'); document.querySelector('[data-action=nav3]').click(); const swatch = document.querySelector('[data-action=accent][data-value=teal]'); swatch.click(); swatch.getAttribute('aria-pressed') === 'true'")
+        try await wait("Clipboard delivery preferences") {
+            d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate" && d.defaults.string(forKey: "accent") == "teal" && !d.rendering
+        }
+        try await check(d, "document.querySelector('[data-action=nav3]').click(); !!document.querySelector('.reception [data-action=directory]') && !!document.querySelector('.reception [data-action=open]') && !!document.querySelector('[data-action=accent][data-value=teal][aria-pressed=true]')")
+        try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
+        let oldCore = d.core
+        weak var previousView = d.web
+        d.window?.close()
+        try await wait("Web view should be deallocated") { previousView == nil && d.window == nil }
+        d.saveSettings(auto: true)
+        try await wait("Background Go response") { d.state?.auto == true && d.core === oldCore }
+        print("Instrumented application after window release, parent + helper RSS (KiB) and CPU sample:")
+        fflush(stdout)
+        let sample = Process()
+        sample.executableURL = URL(fileURLWithPath: "/bin/ps")
+        sample.arguments = ["-axo", "ppid=,pid=,rss=,pcpu=,comm="]
+        let pipe = Pipe()
+        sample.standardOutput = pipe
+        try sample.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        sample.waitUntilExit()
+        let own = String(getpid())
+        var child: pid_t?
+        for row in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let fields = row.split(separator: " ", maxSplits: 4)
+            if fields.count == 5 && (fields[1] == own || (fields[0] == own && fields[4].hasSuffix("airclip-core"))) {
+                if fields[0] == own { child = Int32(fields[1]) }
+                print(fields[1] == own ? "AppKit" : "Go", fields[2], fields[3])
+            }
+        }
+        // Exit only this test app's own Go child while the main window is closed.
+        guard let pid = child, pid > 1, Darwin.kill(pid, SIGTERM) == 0 else {
+            throw NSError(domain: "Desktop", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing test helper"])
+        }
+        print("Stopped test helper, waiting for automatic recovery")
+        try await wait("Recover from helper exit without reopening the window") {
+            d.core !== oldCore && d.state?.auto == true && d.window == nil
+        }
+        precondition(!oldCore.running && d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate")
+        print("Verified background recovery after helper exit")
+        d.showWindow()
+        try await wait("Reopen") { d.loaded && !d.rendering }
+        try await check(d, "!!document.querySelector('#drop')")
+        let recovered = d.core
+        for cycle in 1...30 {
+            weak var view = d.web
+            d.window?.close()
+            try await wait("Release prior page") { view == nil && d.window == nil }
+            d.showWindow()
+            try await wait("Reopen page without restarting service") { d.loaded && !d.rendering }
+            precondition(d.core === recovered && recovered.running)
+            if cycle % 5 == 0 { print("Verified window cycles", cycle) }
+        }
+    }
+}

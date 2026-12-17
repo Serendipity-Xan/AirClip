@@ -34,7 +34,7 @@ type View struct {
 	Size, Bytes, Speed                  int64
 	IdleSeconds                         int64
 	Sending, RemotePaused               bool
-	Started                             time.Time
+	Started, Finished                   time.Time
 	Note, Fallback                      string
 	Retryable                           bool
 }
@@ -165,6 +165,7 @@ func (t *Task) Finish(ok bool) {
 	}
 	t.cleanup = nil
 	t.local = Done
+	t.v.Finished = time.Now()
 	t.v.Bytes = max(t.v.Bytes, t.v.Size)
 	if t.v.Sending && registry.sent != nil {
 		v := t.v
@@ -191,6 +192,9 @@ func (t *Task) Wait(ctx context.Context) error {
 		registry.Lock()
 		state, remote, changed := t.local, t.remote, t.changed
 		registry.Unlock()
+		if state == Failed {
+			return errors.New("传输已中断")
+		}
 		if state == Cancelled || remote == Cancelled {
 			return ErrCancelled
 		}
@@ -266,6 +270,48 @@ func LastSuccessful() bool {
 	}
 	return len(registry.tasks) > 0
 }
+
+// View includes completed and cancelled tasks, even when a subsequent batch
+// has already replaced the same wire key in the desktop registry.
+func (t *Task) View() View {
+	registry.Lock()
+	defer registry.Unlock()
+	return t.view()
+}
+
+func (t *Task) view() View {
+	v := t.v
+	v.State = t.local
+	v.RemotePaused = t.remote == Paused && t.live()
+	v.Retryable = t.retry != nil && !t.retrying
+	last := t.lastChange
+	if last.IsZero() {
+		last = v.Started
+	}
+	v.IdleSeconds = int64(time.Since(last) / time.Second)
+	if v.RemotePaused || v.State != Running || v.IdleSeconds >= 2 {
+		v.Speed = 0
+	}
+	return v
+}
+
+// Control applies only to this instance. A retry can reuse the wire key.
+func (t *Task) Control(state string) {
+	registry.Lock()
+	defer registry.Unlock()
+	t.change(state, false)
+}
+
+// Release drops retry closures (which can own clipboard bytes) when a native
+// client handles its own history. Leave cancellation visible for LAN polling.
+func (t *Task) Release() {
+	registry.Lock()
+	defer registry.Unlock()
+	if !t.live() && t.local != Cancelled && registry.tasks[t.v.ID] == t {
+		delete(registry.tasks, t.v.ID)
+	}
+}
+
 func Snapshot() []View {
 	registry.Lock()
 	defer registry.Unlock()
@@ -275,22 +321,10 @@ func Snapshot() []View {
 		if t.local == Cancelled {
 			continue
 		}
-		v := t.v
-		v.State = t.local
-		v.RemotePaused = t.remote == Paused && t.live()
-		v.Retryable = t.retry != nil && !t.retrying
 		if t.live() || t.local == Failed {
 			active = true
 		}
-		last := t.lastChange
-		if last.IsZero() {
-			last = v.Started
-		}
-		v.IdleSeconds = int64(time.Since(last) / time.Second)
-		if v.RemotePaused || v.State != Running || v.IdleSeconds >= 2 {
-			v.Speed = 0
-		}
-		views = append(views, v)
+		views = append(views, t.view())
 	}
 	if !active {
 		return nil
