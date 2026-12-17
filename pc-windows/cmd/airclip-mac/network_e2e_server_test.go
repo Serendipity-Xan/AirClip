@@ -164,6 +164,32 @@ func (s *macRelayServer) api(path string, dst any, fromTo ...string) {
 	if len(fromTo) > 0 {
 		req.Header.Set(protocol.HeaderFromID, fromTo[0])
 		req.Header.Set(protocol.HeaderToID, fromTo[1])
+		// This offline fixture belongs to the test peer. The helper's own
+		// recorder still rejects all content and grant endpoints.
+		req.Header.Set(protocol.HeaderBatchID, transferID())
+		req.Header.Set(protocol.HeaderBatchIndex, "0")
+		req.Header.Set(protocol.HeaderBatchTotal, "1")
+		req.Header.Set(protocol.HeaderKind, protocol.KindFile)
+		req.Header.Set(protocol.HeaderSize, "7")
+		pre, err := http.NewRequestWithContext(s.t.Context(), "POST", s.base+"/api/v1/relay/authorize", nil)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		pre.Header = req.Header.Clone()
+		pre.Header.Set("X-AirClip-Storage", "allow")
+		grant, err := s.client.Do(pre)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		defer grant.Body.Close()
+		var auth struct {
+			OK     bool
+			Permit string
+		}
+		if grant.StatusCode != 200 || json.NewDecoder(grant.Body).Decode(&auth) != nil || !auth.OK || auth.Permit == "" {
+			s.t.Fatal("offline fixture permit rejected", grant.StatusCode)
+		}
+		req.Header.Set("X-AirClip-Permit", auth.Permit)
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {

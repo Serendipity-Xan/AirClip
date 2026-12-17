@@ -105,6 +105,16 @@ struct NotificationTests {
         precondition(copy.content.body == "打开 AirClip 查看详情。" && copy.content.userInfo.isEmpty)
         service.open(identifier: copy.identifier, action: UNNotificationDefaultActionIdentifier)
         precondition(clicks == [a, b, nil, b, b, nil, a])
+        service.invitation(background: false)
+        precondition(center.result == nil)
+        service.invitation(background: true)
+        service.invitation(background: true)
+        center.respond(true)
+        let invitation = center.posts.last!
+        precondition(center.posts.count == 8 && invitation.content.title == "有在线收件邀请，请尽快查看")
+        precondition(invitation.content.userInfo.isEmpty && invitation.identifier.hasPrefix("airclip.status."))
+        service.open(identifier: invitation.identifier, action: UNNotificationDefaultActionIdentifier)
+        precondition(clicks == [a, b, nil, b, b, nil, a, nil])
         print("Verified background notifications, private payloads, throttle, permission changes and click routing")
     }
 }

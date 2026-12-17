@@ -126,10 +126,24 @@ struct PasteboardTests {
         precondition(peers.rows[1]["online"] as? Bool == true && peers.rows[1]["lan"] as? Bool == false)
         precondition(peers.rows[1]["policyMask"] as? Int == 7 && peers.rows[1]["conflict"] as? Int == 6)
         precondition(peers.rows[1]["pending"] as? Bool == true && peers.rows[1]["address"] as? String == server.address)
+        precondition(peers.rows[1]["canStore"] as? Bool == false && peers.rows[1]["canDirect"] as? Bool == false)
+        server.mask = 0
+        server.conflict = 0
+        server.canStore = true
+        peers.update([a, server], preferred: a.id)
+        precondition(peers.rows[1]["canStore"] as? Bool == true && peers.rows[1]["available"] as? Bool == false)
+        server.canDirect = true
+        peers.update([a, server], preferred: a.id)
+        precondition(server.prefersP2P && server.presence == "仅服务器在线" && !server.available)
+        precondition(peers.rows[1]["canDirect"] as? Bool == true && peers.rows[1]["lanOnline"] as? Bool == false)
+        server.serverOnline = false
+        precondition(!server.prefersP2P)
+        server.serverOnline = true
         server.lanOnline = true
         for mask in 0...7 {
             server.mask = mask
             precondition(server.available == (mask & 1 == 1))
+            precondition(server.prefersP2P == (mask & 1 == 0))
         }
         a.mask = nil; a.blockedReason = nil
         peers.update([a, b], preferred: a.id)
@@ -242,8 +256,47 @@ struct PasteboardTests {
         precondition(history.clear(ifUnchanged: history.revision))
         history.flush()
         precondition(Journal(folder: folder).records.isEmpty && FileManager.default.fileExists(atPath: icon))
+        try verifyTaskEvents(folder: folder, message: message)
         try verifyJournal(folder: folder, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
+    }
+
+    @MainActor private static func verifyTaskEvents(folder: URL, message: (Command) throws -> CoreEvent) throws {
+        var history = Journal(folder: folder)
+        func event(_ phase: String, _ id: String = "upload") throws -> CoreEvent {
+            try message(["event":"transfer", "id":id, "phase":phase, "direction":"send", "target":"phone-A",
+                         "path":"/synthetic", "kind":"file", "done":9, "size":9, "route":"offline",
+                         "cancellable":true, "pausable":true, "unconfirmed":id == "ambiguous"])
+        }
+        for phase in ["queued", "running", "paused", "running", "stored", "running", "future"] {
+            let task = try event(phase)
+            precondition(history.update(task, group: "A") == nil && history.records.isEmpty)
+            if phase == "queued" {
+                precondition(history.control("pause", id: "upload", value: "") == nil)
+                precondition(history.control("cancel", id: "upload", value: "") != nil)
+            }
+        }
+        precondition(history.active["upload"]?.phase == "stored")
+        precondition(history.control("cancel", id: "upload", value: "") == nil)
+        let done = try event("success")
+        let result = history.update(done, group: "A")!
+        precondition(result.route == "offline" && result.bytes == 9 && result.target == "phone-A")
+        let revision = history.revision
+        for phase in ["success", "running", "failed", "stored"] { history.update(try event(phase), group: "A") }
+        precondition(history.active.isEmpty && history.records.count == 1 && history.revision == revision)
+        for id in ["ambiguous", "ordinary"] {
+            let failure = history.update(try event("failed", id), group: "A")!
+            precondition(failure.canRetry(group: "A") == (id == "ordinary") && !failure.canRetry(group: "B"))
+        }
+        history.flush()
+        let restored = Journal(folder: folder)
+        precondition(!restored.records[1].canRetry(group: "A"))
+        history.update(try event("stored", "interrupted"), group: "A")
+        history.interrupt(group: "A")
+        precondition(!history.records[0].canRetry(group: "A"))
+        precondition(history.clear(ifUnchanged: history.revision))
+        precondition(history.update(done, group: "B") == nil && history.records.isEmpty)
+        history.flush()
     }
 
     @MainActor private static func verifyJournal(folder: URL, message: (Command) throws -> CoreEvent) throws {
@@ -281,6 +334,8 @@ struct PasteboardTests {
         precondition(history.tasks.allSatisfy { $0["Route"] as? String == "" })
         let publish = try message(["event": "publish", "ids": ["short"], "kind": "text"])
         precondition(history.published(ids: publish.ids!, success: false).isEmpty)
+        precondition(!history.canPublish(ids: publish.ids!))
+        precondition(history.published(ids: publish.ids!, success: true).isEmpty)
         precondition(history.published(ids: ["other"], success: true).isEmpty)
         let good = history.update(try receive("other", "success", ["route": "lan"]), group: "test")!
         precondition(row(history, good.id)["Route"] as? String == "lan" && good.clipboardFailed != true)
@@ -292,6 +347,9 @@ struct PasteboardTests {
         let small = history.published(ids: ["delayed"], success: false)
         precondition(small.count == 1 && history.text(small[0].id) == "small")
         checkFailure(history, small[0].id, canCopy: true)
+        let settled = history.revision
+        precondition(history.update(delayed, group: "test") == nil && history.revision == settled)
+        precondition(!history.canPublish(ids: ["delayed"]))
         let disabled = try receive("disabled", "success", ["auto": false, "path": file.path])
         precondition(history.update(disabled, group: "test") != nil)
         precondition(history.published(ids: ["delayed", "disabled"], success: false).isEmpty)
@@ -315,7 +373,8 @@ struct PasteboardTests {
         precondition(finished.map(\.id) == [fileID] && !history.clear(ifUnchanged: beforePublish))
         checkFailure(history, fileID, canCopy: true)
         let second = try receive("second", "success", ["kind": "file", "path": file.path])
-        let secondID = history.update(second, group: "test")!.id
+        precondition(history.update(second, group: "test") == nil) // atomic delivery already announced
+        let secondID = history.records[0].id
         checkFailure(history, secondID, canCopy: true)
         let originalCount = history.records.count
         history.update(try receive("retry", "running"), group: "test")
@@ -343,5 +402,28 @@ struct PasteboardTests {
         history.flush()
         let contents = try Data(contentsOf: file)
         precondition(Journal(folder: folder).records.isEmpty && contents == payload)
+
+        // Go can flush just the first file on inactivity, with no active task left.
+        let partial = try receive("partial", "success", ["kind": "file", "path": file.path,
+            "batch": "gap", "index": 0, "total": 2, "awaitDelivery": true])
+        let ids = ["partial"]
+        var pending = Journal(folder: nil)
+        precondition(pending.update(partial, group: "test") == nil && pending.active.isEmpty)
+        let removed = pending.records[0].id
+        for i in 0..<200 {
+            pending.update(try receive("later-\(i)", "failed"), group: "test")
+        }
+        precondition(pending.records.count == 200 && !pending.records.contains { $0.id == removed })
+        precondition(pending.canPublish(ids: ids))
+        let revision = pending.revision
+        precondition(pending.published(ids: ids, success: false).isEmpty)
+        precondition(!pending.canPublish(ids: ids) && pending.revision == revision)
+        for changeGroup in [true, false] {
+            var cleared = Journal(folder: nil)
+            cleared.update(partial, group: "test")
+            precondition(cleared.clear(ifUnchanged: cleared.revision) && cleared.canPublish(ids: ids))
+            if changeGroup { cleared.forgetText() } else { cleared.interrupt(group: "test") }
+            precondition(!cleared.canPublish(ids: ids) && cleared.records.isEmpty)
+        }
     }
 }

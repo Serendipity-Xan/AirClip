@@ -12,6 +12,7 @@ import (
 
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/relay"
 	"airclip/pc-windows/internal/sender"
 )
 
@@ -41,7 +42,7 @@ func validServerURL(raw string) bool {
 	return true
 }
 
-// Never give the file/clipboard sender a fallback endpoint in this release.
+// Ordinary sends and clipboard responses have no automatic server fallback.
 // A per-device override can otherwise re-enable WAN even on a LAN-only peer.
 func (a *engine) lanConfig() config.Config {
 	c := a.store.Get()
@@ -50,6 +51,10 @@ func (a *engine) lanConfig() config.Config {
 }
 
 type networkState struct {
+	lists                         relayLists
+	client                        *relay.Client
+	invitations                   map[string]*relayInvitation
+	inviteTimer                   *time.Timer
 	closed                        <-chan struct{} // most recent control client, including across disconnects
 	ctx                           context.Context
 	cancel                        context.CancelFunc
@@ -194,6 +199,9 @@ func (a *engine) saveConnectionLocked(req command, token string) error {
 	})
 	if err != nil {
 		return errors.New("无法保存设备组或服务器设置")
+	}
+	if reset || before.ServerURL != c.ServerURL {
+		a.endStoredWaits()
 	}
 	if reset {
 		a.cancelWaitLocked("")

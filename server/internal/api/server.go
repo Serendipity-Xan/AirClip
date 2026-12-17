@@ -40,6 +40,8 @@ var errReceiverTimeout = errors.New("receiver did not claim stream in time")
 type Server struct {
 	configMu             sync.Mutex
 	controls             controlStore
+	storagePermits       storagePermits
+	receipts             receiptStore
 	relayV2              *relayStore
 	cfg                  *config.Config
 	devices              *store.DeviceStore
@@ -119,8 +121,10 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/ws", s.requireWSAuth(s.handleWS))
 	mux.HandleFunc("POST /api/v1/p2p/offer", s.requireAuth(s.handleP2POffer))
 	mux.HandleFunc("POST /api/v1/clipboard/pull", s.requireAuth(s.handleClipboardPull))
+	mux.HandleFunc("HEAD /api/v1/clipboard/pull/{request_id}", s.requireAuth(s.handleClipboardPending))
 	mux.HandleFunc("POST /api/v1/clipboard/pull/{request_id}", s.requireAuth(s.handleClipboardPullRespond))
 	mux.HandleFunc("POST /api/v1/relay/control", s.requireAuth(s.handleControl))
+	mux.HandleFunc("POST /api/v1/relay/authorize", s.requireAuth(s.handleRelayAuthorize))
 	mux.HandleFunc("POST /api/v1/relay/push", s.requireAuth(s.handleRelayPush))
 	mux.HandleFunc("POST /api/v1/relay/multipart/init", s.requireAuth(s.handleMultipartInit))
 	mux.HandleFunc("PUT /api/v1/relay/multipart/{transfer_id}/{chunk_index}", s.requireAuth(s.handleMultipartChunk))
@@ -130,6 +134,7 @@ func NewServer(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/relay/pending", s.requireAuth(s.handleRelayPending))
 	mux.HandleFunc("GET /api/v1/relay/pull/{transfer_id}", s.requireAuth(s.handleRelayPull))
 	mux.HandleFunc("DELETE /api/v1/relay/ack/{transfer_id}", s.requireAuth(s.handleRelayAck))
+	mux.HandleFunc("POST /api/v1/relay/commit/{transfer_id}", s.requireAuth(s.handleRelayCommit))
 
 	mux.HandleFunc("POST /api/v2/relay/init", s.requireAuth(s.initRelay))
 	mux.HandleFunc("PUT /api/v2/relay/{id}/chunk/{index}", s.requireAuth(s.putRelayChunk))
@@ -214,6 +219,7 @@ func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.shutdownCh)
 		s.relayV2.shutdown()
+		s.receipts.shutdown()
 		s.abortAllMultipart()
 		s.hub.CloseAll()
 	})
@@ -436,12 +442,13 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requestID := protocol.NewID("cp_")
-	respCh, err := s.hub.RegisterClipboardPull(requestID, req.ToDeviceID)
+	ctx, cancel := context.WithTimeout(r.Context(), s.clipboardPullTimeout)
+	defer cancel()
+	respCh, err := s.hub.RegisterClipboardPull(ctx, requestID, req.FromDeviceID, req.ToDeviceID)
 	if err != nil {
 		writeError(w, http.StatusConflict, protocol.ErrCodeBadRequest, "duplicate clipboard pull request")
 		return
 	}
-	defer s.hub.CancelClipboardPull(requestID)
 
 	pushed := s.hub.SendJSON(req.ToDeviceID, protocol.WSClipboardPullRequestMessage{
 		Type:         "clipboard_pull_request",
@@ -449,12 +456,10 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		FromDeviceID: req.FromDeviceID,
 	})
 	if !pushed {
+		s.hub.CancelClipboardPull(requestID)
 		writeError(w, http.StatusConflict, protocol.ErrCodeTargetOffline, "target device offline")
 		return
 	}
-
-	timer := time.NewTimer(s.clipboardPullTimeout)
-	defer timer.Stop()
 
 	select {
 	case payload := <-respCh:
@@ -484,11 +489,21 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(payload.Body)))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload.Body)
-	case <-timer.C:
-		writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeClipboardTimeout, "目标设备读取剪贴板超时")
-	case <-r.Context().Done():
+	case <-ctx.Done():
+		s.hub.CancelClipboardPull(requestID)
+		if r.Context().Err() == nil {
+			writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeClipboardTimeout, "目标设备读取剪贴板超时")
+		}
+	}
+}
+
+func (s *Server) handleClipboardPending(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.hub.PendingClipboardPull(r.PathValue("request_id"), r.Header.Get(protocol.HeaderFromID), r.Header.Get(protocol.HeaderToID)) {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleClipboardPullRespond(w http.ResponseWriter, r *http.Request) {
@@ -763,8 +778,8 @@ func (s *Server) handleRelayPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, exists := s.devices.Get(meta.ToDeviceID); !exists {
-		writeError(w, http.StatusNotFound, protocol.ErrCodeTargetNotFound, "target device not found")
+	permission, ok := s.admitRelay(w, r, meta)
+	if !ok {
 		return
 	}
 
@@ -786,7 +801,9 @@ func (s *Server) handleRelayPush(w http.ResponseWriter, r *http.Request) {
 		s.hub.CancelStream(meta.TransferID, errors.New("target disconnected before signal"))
 	}
 
-	// Offline path: disk spool with <=50MiB single-file and <=200MiB pool limits.
+	if !permission.canStore(w) {
+		return
+	}
 	s.serveOfflinePush(w, r, meta)
 }
 
@@ -831,14 +848,14 @@ func (s *Server) serveLiveStreamPush(w http.ResponseWriter, r *http.Request, ses
 	}
 
 	// Wait until receiver finishes reading & flushing all bytes.
-	var recvErr error
+	var result relay.StreamResult
 	select {
-	case recvErr = <-sess.Done():
+	case result = <-sess.Done():
 	case <-r.Context().Done():
-		recvErr = r.Context().Err()
+		return
 	}
 
-	if copyErr != nil || recvErr != nil {
+	if copyErr != nil || result.Err != nil {
 		if r.Context().Err() != nil {
 			return
 		}
@@ -846,39 +863,20 @@ func (s *Server) serveLiveStreamPush(w http.ResponseWriter, r *http.Request, ses
 		return
 	}
 
-	writeJSON(w, http.StatusOK, protocol.RelayPushResponse{
-		OK:         true,
-		TransferID: sess.Meta.TransferID,
-		Mode:       protocol.ModeStream,
-		Bytes:      written,
-	})
+	s.finishLiveRelay(w, r, sess.Meta.TransferID, written, result.Committed)
 }
 
 func (s *Server) serveOfflinePush(w http.ResponseWriter, r *http.Request, meta protocol.TransferMeta) {
 	meta.Mode = protocol.ModeOffline
+	// Preserve the existing quota error for oversized declarations. For
+	// chunked bodies the store enforces the exact byte count during copying.
+	if meta.Size >= 0 && meta.Size <= s.offline.MaxFileBytes() && r.ContentLength >= 0 && r.ContentLength != meta.Size {
+		s.writeOfflineStoreError(w, store.ErrOfflineSizeMismatch)
+		return
+	}
 	saved, err := s.offline.Save(r.Context(), meta, r.Body)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrOfflineTooLarge):
-			writeError(
-				w,
-				http.StatusConflict,
-				protocol.ErrCodeTargetOfflineTooLarge,
-				fmt.Sprintf("目标设备离线，超过 %s 的文件不暂存服务器", s.offlineLimitLabel()),
-			)
-		case errors.Is(err, store.ErrOfflineQuotaFull):
-			writeError(
-				w,
-				http.StatusInsufficientStorage,
-				protocol.ErrCodeOfflineQuotaFull,
-				"离线缓存池已满，请稍后再试或等待目标设备上线拉取",
-			)
-		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
-			return
-		default:
-			s.logger.Error("failed to save offline transfer", "transfer_id", meta.TransferID, "err", err)
-			writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to store offline transfer")
-		}
+		s.writeOfflineStoreError(w, err)
 		return
 	}
 
@@ -917,11 +915,7 @@ func (s *Server) handleRelayPull(w http.ResponseWriter, r *http.Request) {
 	if sess, ok := s.hub.ClaimStream(transferID); ok {
 		defer sess.CloseReader(nil)
 
-		protocol.WriteTransferHeaders(w.Header(), sess.Meta)
-		w.WriteHeader(http.StatusOK)
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
-		}
+		receipt := beginPull(w, r, sess.Meta)
 
 		pullDone := make(chan struct{})
 		go func() {
@@ -933,22 +927,38 @@ func (s *Server) handleRelayPull(w http.ResponseWriter, r *http.Request) {
 		}()
 
 		buf := make([]byte, streamCopyBufSize)
-		_, copyErr := io.CopyBuffer(w, sess.Reader(), buf)
+		n, copyErr := io.CopyBuffer(w, sess.Reader(), buf)
 		close(pullDone)
 
 		if copyErr == nil && r.Context().Err() != nil {
 			copyErr = r.Context().Err()
 		}
+		var committed <-chan bool
+		if receipt && copyErr == nil {
+			m := sess.Meta
+			if m.Size >= 0 && n != m.Size {
+				copyErr = io.ErrUnexpectedEOF
+			} else {
+				m.Size = n
+				committed = s.receipts.register(m, nil, s.receiverTimeout, "")
+				if committed == nil {
+					copyErr = io.ErrClosedPipe
+				}
+			}
+		}
 		if copyErr != nil {
 			sess.CloseReader(copyErr)
 		}
-		sess.Finish(copyErr)
+		sess.FinishWithReceipt(copyErr, committed)
+		if receipt && copyErr != nil {
+			panic(http.ErrAbortHandler) // Do not send clean EOF on a truncated GET.
+		}
 		return
 	}
 
 	// 2. Fallback to offline spool files with exclusive pull lease so concurrent
 	// pull/pending requests never deliver duplicate copies of the same transfer.
-	meta, f, release, err := s.offline.ClaimOpen(transferID)
+	meta, f, release, err := s.offline.ClaimOpen(transferID, wantsCommit(r))
 	if err != nil {
 		if errors.Is(err, store.ErrOfflineNotFound) {
 			writeError(w, http.StatusNotFound, protocol.ErrCodeTransferNotFound, "transfer not found")
@@ -962,13 +972,22 @@ func (s *Server) handleRelayPull(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, protocol.ErrCodeInternal, "failed to read offline transfer")
 		return
 	}
-	defer release()
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	defer f.Close()
 
-	protocol.WriteTransferHeaders(w.Header(), meta)
-	w.WriteHeader(http.StatusOK)
+	receipt := beginPull(w, r, meta)
 	buf := make([]byte, streamCopyBufSize)
-	_, _ = io.CopyBuffer(w, f, buf)
+	n, err := io.CopyBuffer(w, f, buf)
+	if receipt {
+		if err != nil || r.Context().Err() != nil || n != meta.Size || s.receipts.register(meta, release, s.receiverTimeout, w.Header().Get(receiptIDHeader)) == nil {
+			panic(http.ErrAbortHandler)
+		}
+		release = nil // The pending receipt now owns this lease.
+	}
 }
 
 func (s *Server) handleRelayAck(w http.ResponseWriter, r *http.Request) {
@@ -977,7 +996,10 @@ func (s *Server) handleRelayAck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "invalid transfer_id")
 		return
 	}
-	s.offline.Delete(transferID)
+	if err := s.offline.AckLegacy(transferID); err != nil {
+		writeError(w, http.StatusConflict, protocol.ErrCodeTransferInProgress, "transfer requires application commit")
+		return
+	}
 	writeJSON(w, http.StatusOK, protocol.AckResponse{OK: true})
 }
 

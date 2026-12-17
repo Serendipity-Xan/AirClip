@@ -6,8 +6,10 @@ import (
 	"slices"
 	"time"
 
+	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/sender"
+	"airclip/pc-windows/internal/transfer"
 )
 
 const presenceTTL = 15 * time.Second
@@ -85,11 +87,13 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 // One slot shares the existing discovery loop. No idle timer or queue of
 // clipboard contents. Resolution and cancellation linearize under peerMu.
 type pendingSend struct {
-	id          string
-	req         command
-	deadline    time.Time
-	timer       *time.Timer
-	cancelProbe context.CancelFunc
+	continuation chan *sender.Sender // non-nil after direct negotiation, immutable batch
+	offer        storageOffer
+	id           string
+	req          command
+	deadline     time.Time
+	timer        *time.Timer
+	cancelProbe  context.CancelFunc
 }
 
 func (a *engine) expiredLocked(id string) bool {
@@ -164,7 +168,7 @@ func (a *engine) send(req command) {
 		return
 	}
 	if req.isDrop() {
-		if w := a.waiting; w != nil && w.req.isDrop() && w.req.Target == req.Target {
+		if w := a.waiting; w != nil && w.continuation == nil && w.req.isDrop() && w.req.Target == req.Target {
 			before := len(w.req.Paths)
 			w.req.mergeDrop(req)
 			if len(w.req.Paths) > before {
@@ -184,7 +188,9 @@ func (a *engine) send(req command) {
 		a.notice("error", "发送忙碌，请等待当前发送完成或先取消等待")
 		return
 	}
-	if p, ok := a.livePeerLocked(req.Target); ok && !req.isDrop() {
+	// A cached LAN endpoint can outlive the phone's connection. Probe it
+	// before giving up the wait for P2P or an explicit storage choice.
+	if p, ok := a.livePeerLocked(req.Target); ok && !req.isDrop() && !canStore(c, req.Target) && !canWaitForDirect(c, req.Target) {
 		a.startSendLocked(req, p)
 		return
 	}
@@ -198,11 +204,7 @@ func (a *engine) send(req command) {
 const waitTimeout = "等待目标设备上线超时（15 秒），未发送"
 
 func (a *engine) armWaitLocked(w *pendingSend) {
-	e := event{"event": "waiting", "id": w.id, "target": w.req.Target}
-	if w.req.isDrop() {
-		e["deadlineMs"], e["total"] = w.deadline.UnixMilli(), len(w.req.Paths)
-	}
-	_ = a.emit(e)
+	a.refreshOfferLocked(w, a.store.Get(), true)
 	w.timer = time.AfterFunc(time.Until(w.deadline), func() {
 		a.peerMu.Lock()
 		defer a.peerMu.Unlock()
@@ -215,6 +217,9 @@ func (a *engine) endWaitLocked() command {
 	w := a.waiting
 	a.waiting = nil
 	w.timer.Stop()
+	if w.continuation != nil {
+		close(w.continuation)
+	}
 	if w.cancelProbe != nil {
 		w.cancelProbe()
 	}
@@ -235,6 +240,17 @@ func (a *engine) cancelWaitLocked(id string) {
 	if a.waiting == nil || (id != "" && a.waiting.id != id) {
 		return
 	}
+	if a.waiting.continuation != nil {
+		a.taskMu.Lock()
+		for _, row := range a.active {
+			if row.last.Sending && row.target == a.waiting.req.Target {
+				row.task.Control(transfer.Cancelled)
+			}
+		}
+		a.taskMu.Unlock()
+		a.endWaitLocked()
+		return
+	}
 	req := a.endWaitLocked()
 	if a.ctx.Err() == nil {
 		if req.ID != "" {
@@ -246,7 +262,7 @@ func (a *engine) cancelWaitLocked(id string) {
 
 // Discovery can keep a silent phone visible for the whole wait. Only retry
 // read-only pings on discovery ticks. Once handed to the sender, never replay.
-func (a *engine) probeDropLocked(w *pendingSend, p protocol.DeviceInfo) {
+func (a *engine) probeWaitingPeerLocked(w *pendingSend, p protocol.DeviceInfo) {
 	ctx, cancel := context.WithCancel(a.ctx)
 	w.cancelProbe = cancel
 	epoch := a.discoveryEpoch
@@ -266,10 +282,20 @@ func (a *engine) probeDropLocked(w *pendingSend, p protocol.DeviceInfo) {
 			return
 		}
 		current, live := a.livePeerLocked(p.DeviceID)
-		if ready && live && epoch == a.discoveryEpoch && current.LANCertFP == p.LANCertFP && slices.Equal(current.LANAddrs, p.LANAddrs) {
+		if ready && live && a.store.Get().Allowed(w.req.Target)&config.Local != 0 && epoch == a.discoveryEpoch && current.LANCertFP == p.LANCertFP && slices.Equal(current.LANAddrs, p.LANAddrs) {
 			a.startSendLocked(a.endWaitLocked(), current)
+		} else if epoch == a.discoveryEpoch {
+			c := a.store.Get()
+			if a.directAvailableLocked(c, w.req.Target) {
+				a.startDirectLocked(a.endWaitLocked(), c, w.deadline)
+			}
 		}
 	}()
+}
+
+// Signaling and peer presence can recover before the original deadline.
+func canWaitForDirect(c config.Config, id string) bool {
+	return otherDevice(&c, id) && !c.Hidden(id) && c.Token != "" && c.Allowed(id)&config.Direct != 0 && c.Routes[id].Conflict == 0
 }
 
 func (a *engine) resolveWaitLocked() {
@@ -281,15 +307,24 @@ func (a *engine) resolveWaitLocked() {
 		a.cancelWaitLocked("")
 		return
 	}
+	if w.continuation != nil {
+		if !time.Now().Before(w.deadline) || w.offer.key == "" {
+			a.endWaitLocked()
+		}
+		return
+	}
 	if !time.Now().Before(w.deadline) {
 		a.rejected(a.endWaitLocked(), w.req.Target, waitTimeout)
 		return
 	}
-	if p, ok := a.livePeerLocked(w.req.Target); ok {
-		if !w.req.isDrop() {
+	c := a.store.Get()
+	if p, ok := a.livePeerLocked(w.req.Target); ok && c.Allowed(w.req.Target)&config.Local != 0 {
+		if !w.req.isDrop() && w.offer.key == "" && !canWaitForDirect(c, w.req.Target) {
 			a.startSendLocked(a.endWaitLocked(), p)
 		} else if w.cancelProbe == nil {
-			a.probeDropLocked(w, p)
+			a.probeWaitingPeerLocked(w, p)
 		}
+	} else if a.directAvailableLocked(c, w.req.Target) {
+		a.startDirectLocked(a.endWaitLocked(), c, w.deadline)
 	}
 }

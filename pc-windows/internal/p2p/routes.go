@@ -1,10 +1,14 @@
 package p2p
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"unicode"
 
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/protocol"
 )
 
 var ErrRouteDisabled = errors.New("对方当前未开启公网直连")
@@ -14,12 +18,50 @@ type routeReply struct {
 	Code   string         `json:"code,omitempty"`
 }
 
+func sessionPeer(c config.Config, token, peer string, generation *uint64) bool {
+	return c.Token == token && c.DeviceID != "" && !c.Disconnect && !c.Hidden(peer) &&
+		(generation == nil || c.GroupGeneration == *generation) && peer != "" && peer != c.DeviceID &&
+		len(peer) <= 160 && strings.TrimSpace(peer) == peer && strings.IndexFunc(peer, unicode.IsControl) < 0
+}
+
+func (o SendBatchOptions) auth(ctx context.Context) (config.Config, error) {
+	if err := ctx.Err(); err != nil {
+		return config.Config{}, err
+	}
+	if o.Check != nil {
+		if err := o.Check(); err != nil {
+			return config.Config{}, err
+		}
+	}
+	if o.Store == nil {
+		return config.Config{}, nil
+	}
+	c := o.Store.Get()
+	if !sessionPeer(c, o.Token, o.ToDeviceID, o.GroupGeneration) || c.DeviceID != o.FromDeviceID || c.ServerURL != o.ServerURL {
+		return config.Config{}, context.Canceled
+	}
+	return c, nil
+}
+
+func (o SendBatchOptions) check(ctx context.Context) error {
+	_, err := o.auth(ctx)
+	return err
+}
+
 // These fields are carried inside existing authenticated frames. Older peers
 // ignore the extra FILE_START property and send an empty FILE_START_ACK.
-func (o SendBatchOptions) fileStart(meta FileStartMeta) ([]byte, error) {
+func (o SendBatchOptions) fileStart(ctx context.Context, meta FileStartMeta) ([]byte, error) {
 	var policy *config.Policy
 	if o.Store != nil {
-		if p := o.Store.PeerPolicy(o.ToDeviceID); p.Mask != 0 {
+		cfg, err := o.auth(ctx)
+		if err != nil {
+			return nil, err
+		}
+		p, err := o.Store.ExchangePolicy(ctx, cfg, o.ToDeviceID, config.Policy{})
+		if err != nil {
+			return nil, err
+		}
+		if p.Mask != 0 {
 			policy = &p
 		}
 	}
@@ -29,48 +71,79 @@ func (o SendBatchOptions) fileStart(meta FileStartMeta) ([]byte, error) {
 	}{meta, policy})
 }
 
-func (o SendBatchOptions) handleRouteReply(frame Frame) bool {
+func (o SendBatchOptions) handleRouteReply(ctx context.Context, frame Frame) error {
 	var reply routeReply
-	if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &reply) != nil {
-		return false
-	}
-	if o.Store != nil && reply.Policy != nil {
-		if c := o.Store.Get(); c.Token == o.Token && c.DeviceID == o.FromDeviceID {
-			_ = o.Store.MergePolicy(o.ToDeviceID, *reply.Policy)
+	if len(frame.Payload) != 0 && json.Unmarshal(frame.Payload, &reply) == nil && o.Store != nil && reply.Policy != nil {
+		cfg, err := o.auth(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := o.Store.ExchangePolicy(ctx, cfg, o.ToDeviceID, *reply.Policy); err != nil {
+			return err
 		}
 	}
-	return reply.Code == "ROUTE_DISABLED"
+	if reply.Code == "ROUTE_DISABLED" {
+		return ErrRouteDisabled
+	}
+	return o.check(ctx)
+}
+
+func (o OfferOptions) matches(cfg config.Config, m protocol.TransferMeta) bool {
+	return sessionPeer(cfg, o.Token, o.FromDeviceID, o.GroupGeneration) &&
+		m.FromDeviceID == o.FromDeviceID && m.ToDeviceID == cfg.DeviceID
+}
+
+// Preserve the legacy batch admission rule. The local task adapter additionally
+// requires an enabled, unambiguous direct route, including during publication.
+func (o OfferOptions) allowed(cfg config.Config, m protocol.TransferMeta) bool {
+	if !o.matches(cfg, m) {
+		return false
+	}
+	if _, strict := o.Ingestor.(incomingStarter); strict {
+		return cfg.Allowed(m.FromDeviceID)&config.Direct != 0 && cfg.Routes[m.FromDeviceID].Conflict == 0
+	}
+	return cfg.Accept(m.FromDeviceID, m.BatchID, m.BatchTotal, config.Direct)
 }
 
 // Bind the encrypted metadata to the authenticated offer before merging.
 // The receiver must decide admission before allocating a file or sending ACK.
-func (o OfferOptions) admit(meta FileStartMeta, payload []byte) ([]byte, bool) {
-	get := o.GetConfig
-	if get == nil && o.Store != nil {
-		get = o.Store.Get
-	}
-	if get == nil {
+func (o OfferOptions) admit(ctx context.Context, m protocol.TransferMeta, payload []byte) ([]byte, bool) {
+	if o.GetConfig == nil {
 		return nil, true
 	}
-	cfg := get()
-	peer := o.FromDeviceID
-	if peer == "" || peer == cfg.DeviceID || peer != meta.FromDeviceID || cfg.DeviceID != meta.ToDeviceID || cfg.Token != o.Token {
+	cfg := o.GetConfig()
+	if !o.matches(cfg, m) {
 		return nil, false
 	}
+	// A newer policy can update a legacy pair. For an explicitly selected
+	// direct session, it must not reopen a route revoked since signalling.
+	if _, strict := o.Ingestor.(incomingStarter); strict && !o.allowed(cfg, m) {
+		return nil, false
+	}
+	peer := m.FromDeviceID
 	var incoming, reply routeReply
 	if o.Store != nil {
-		if json.Unmarshal(payload, &incoming) == nil && incoming.Policy != nil {
-			_ = o.Store.MergePolicy(peer, *incoming.Policy)
+		if err := json.Unmarshal(payload, &incoming); err != nil {
+			return nil, false
 		}
-		cfg = get()
-		// An unconfigured phone may ask for our policy without sending one.
-		// Avoid creating a new restriction for an old, unconfigured pair.
-		if cfg.Routes[peer].Effective() != 0 {
-			p := o.Store.PeerPolicy(peer)
+		// An old, unconfigured pair must not create a new restriction.
+		if incoming.Policy != nil || cfg.Routes[peer].Effective() != 0 {
+			var policy config.Policy
+			if incoming.Policy != nil {
+				policy = *incoming.Policy
+			}
+			p, err := o.Store.ExchangePolicy(ctx, cfg, peer, policy)
+			if err != nil || p.Mask == 0 {
+				return nil, false
+			}
 			reply.Policy = &p
 		}
+		cfg = o.GetConfig()
+		if !o.matches(cfg, m) {
+			return nil, false
+		}
 	}
-	allowed := cfg.Token == o.Token && cfg.DeviceID == meta.ToDeviceID && cfg.Accept(peer, meta.BatchID, meta.BatchTotal, config.Direct)
+	allowed := o.allowed(cfg, m)
 	if !allowed {
 		reply.Code = "ROUTE_DISABLED"
 	}

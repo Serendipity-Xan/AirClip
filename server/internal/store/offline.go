@@ -17,13 +17,19 @@ import (
 )
 
 var (
-	ErrOfflineTooLarge   = errors.New("offline payload exceeds per-file limit")
-	ErrOfflineQuotaFull  = errors.New("offline storage pool quota full")
-	ErrOfflineNotFound   = errors.New("offline transfer not found")
-	ErrOfflineInProgress = errors.New("offline transfer is already being pulled")
+	ErrOfflineSizeMismatch = errors.New("offline payload does not match declared size")
+	ErrOfflineTooLarge     = errors.New("offline payload exceeds per-file limit")
+	ErrOfflineQuotaFull    = errors.New("offline storage pool quota full")
+	ErrOfflineNotFound     = errors.New("offline transfer not found")
+	ErrOfflineInProgress   = errors.New("offline transfer is already being pulled")
 )
 
 const spoolCopyBufSize = 64 * 1024
+
+type pullLease struct {
+	commitRequired bool
+	superseded     bool // a newer clipboard text replaced this one during the pull
+}
 
 // OfflineStore manages disk-backed offline spool files with per-file, total-pool, and TTL limits.
 type OfflineStore struct {
@@ -34,7 +40,7 @@ type OfflineStore struct {
 	ttl           time.Duration
 	now           func() time.Time
 	items         map[string]protocol.TransferMeta
-	inFlight      map[string]struct{}
+	inFlight      map[string]pullLease
 	totalBytes    int64
 }
 
@@ -52,7 +58,7 @@ func NewOfflineStore(dataDir string, maxFileBytes, maxTotalBytes int64, ttl time
 		ttl:           ttl,
 		now:           time.Now,
 		items:         make(map[string]protocol.TransferMeta),
-		inFlight:      make(map[string]struct{}),
+		inFlight:      make(map[string]pullLease),
 	}
 
 	if err := s.loadAndRecover(); err != nil {
@@ -217,6 +223,10 @@ func (s *OfflineStore) Save(ctx context.Context, meta protocol.TransferMeta, bod
 				cleanupTmp()
 				return protocol.TransferMeta{}, ErrOfflineTooLarge
 			}
+			if meta.Size >= 0 && written+int64(nr) > meta.Size {
+				cleanupTmp()
+				return protocol.TransferMeta{}, ErrOfflineSizeMismatch
+			}
 			nw, writeErr := f.Write(buf[:nr])
 			written += int64(nw)
 			if writeErr != nil {
@@ -284,6 +294,10 @@ func (s *OfflineStore) CommitTempFile(meta protocol.TransferMeta, tmpBinPath str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if meta.Size >= 0 && written != meta.Size {
+		_ = os.Remove(tmpBinPath)
+		return protocol.TransferMeta{}, ErrOfflineSizeMismatch
+	}
 	if written > s.maxFileBytes {
 		_ = os.Remove(tmpBinPath)
 		return protocol.TransferMeta{}, ErrOfflineTooLarge
@@ -292,7 +306,7 @@ func (s *OfflineStore) CommitTempFile(meta protocol.TransferMeta, tmpBinPath str
 	s.evictExpiredLocked()
 
 	// Idempotent deduplication for non-clipboard offline uploads: if an identical
-	// (to_device_id, batch_id, batch_index) item already exists in the offline spool,
+	// (from_device_id, to_device_id, batch_id, batch_index) already exists in the spool,
 	// return the existing item instead of duplicating files or consuming extra quota.
 	if existing, dup := s.findDuplicateLocked(meta); dup {
 		_ = os.Remove(tmpBinPath)
@@ -343,6 +357,14 @@ func (s *OfflineStore) CommitTempFile(meta protocol.TransferMeta, tmpBinPath str
 			if existing.ToDeviceID == meta.ToDeviceID &&
 				existing.Kind == protocol.KindText &&
 				existing.SyncSource == protocol.SyncSourceClipboard {
+				if lease, active := s.inFlight[id]; active {
+					// Keep the open download and its commit valid. As before,
+					// the replaced text must not reappear after a restart.
+					lease.superseded = true
+					s.inFlight[id] = lease
+					_ = os.Remove(s.metaPath(id))
+					continue
+				}
 				s.deleteLocked(id)
 			}
 		}
@@ -387,7 +409,7 @@ func (s *OfflineStore) Open(transferID string) (protocol.TransferMeta, *os.File,
 // ClaimOpen exclusively claims an active pull lease for an offline spool item and opens
 // its file for streaming. Concurrent pulls for the same transferID receive ErrOfflineInProgress
 // until the returned release callback is invoked.
-func (s *OfflineStore) ClaimOpen(transferID string) (protocol.TransferMeta, *os.File, func(), error) {
+func (s *OfflineStore) ClaimOpen(transferID string, commitRequested bool) (protocol.TransferMeta, *os.File, func(), error) {
 	if !protocol.IsSafeID(transferID) {
 		return protocol.TransferMeta{}, nil, nil, ErrOfflineNotFound
 	}
@@ -418,19 +440,36 @@ func (s *OfflineStore) ClaimOpen(transferID string) (protocol.TransferMeta, *os.
 		return protocol.TransferMeta{}, nil, nil, err
 	}
 
-	s.inFlight[transferID] = struct{}{}
+	s.inFlight[transferID] = pullLease{commitRequired: commitRequested && meta.FromDeviceID != ""}
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
 			s.mu.Lock()
+			lease := s.inFlight[transferID]
 			delete(s.inFlight, transferID)
-			if m, ok := s.items[transferID]; ok && s.isExpiredLocked(m) {
+			if m, ok := s.items[transferID]; ok && (lease.superseded || s.isExpiredLocked(m)) {
 				s.deleteLocked(transferID)
 			}
 			s.mu.Unlock()
 		})
 	}
 	return meta, f, release, nil
+}
+
+// AckLegacy keeps old clients' idempotent ACK, including when their GET
+// has sent the last byte but has not returned yet. A newer negotiated pull
+// owns the item from ClaimOpen through commit or lease expiry.
+func (s *OfflineStore) AckLegacy(transferID string) error {
+	if !protocol.IsSafeID(transferID) {
+		return ErrOfflineNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight[transferID].commitRequired {
+		return ErrOfflineInProgress
+	}
+	s.deleteLocked(transferID)
+	return nil
 }
 
 // Delete removes an offline spool item and its disk files immediately.
@@ -502,7 +541,8 @@ func (s *OfflineStore) findDuplicateLocked(meta protocol.TransferMeta) (protocol
 		if id == meta.TransferID {
 			continue
 		}
-		if existing.ToDeviceID == meta.ToDeviceID &&
+		if existing.FromDeviceID == meta.FromDeviceID &&
+			existing.ToDeviceID == meta.ToDeviceID &&
 			existing.BatchID == meta.BatchID &&
 			existing.BatchIndex == meta.BatchIndex {
 			return existing, true
@@ -558,6 +598,7 @@ func (s *OfflineStore) SetTTL(d time.Duration) {
 type Outgoing struct {
 	protocol.TransferMeta
 	ExpiresAt int64 `json:"expires_at"`
+	InFlight  bool  `json:"in_flight"`
 }
 
 func (s *OfflineStore) OutgoingFor(id string) []Outgoing {
@@ -566,22 +607,36 @@ func (s *OfflineStore) OutgoingFor(id string) []Outgoing {
 	s.evictExpiredLocked()
 	out := []Outgoing{}
 	for _, m := range s.items {
-		if m.FromDeviceID == id {
-			out = append(out, Outgoing{m, m.CreatedAt + int64(s.ttl/time.Second)})
+		if m.FromDeviceID == id && !s.isExpiredLocked(m) {
+			_, active := s.inFlight[m.TransferID]
+			out = append(out, Outgoing{TransferMeta: m, ExpiresAt: m.CreatedAt + int64(s.ttl/time.Second), InFlight: active})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresAt < out[j].ExpiresAt })
 	return out
 }
-func (s *OfflineStore) Revoke(id, owner string) (protocol.TransferMeta, bool) {
+
+// Revoke and ClaimOpen share one lock. Only an unclaimed, unexpired item
+// owned by the declared sender may be removed. An active lease also covers
+// the gap between streaming a negotiated GET and its application commit.
+func (s *OfflineStore) Revoke(id, owner string) (protocol.TransferMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.items[id]
 	if !ok || m.FromDeviceID != owner {
-		return protocol.TransferMeta{}, false
+		return protocol.TransferMeta{}, ErrOfflineNotFound
 	}
-	return m, s.deleteLocked(id)
+	if _, active := s.inFlight[id]; active {
+		return protocol.TransferMeta{}, ErrOfflineInProgress
+	}
+	if s.isExpiredLocked(m) {
+		s.deleteLocked(id)
+		return protocol.TransferMeta{}, ErrOfflineNotFound
+	}
+	s.deleteLocked(id)
+	return m, nil
 }
+
 func (s *OfflineStore) ExpiredPull(batch string, index int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

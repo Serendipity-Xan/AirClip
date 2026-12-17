@@ -24,44 +24,96 @@ func transferID() string { return rand.Text() }
 // exposing a peer-supplied wire key to the web view. Never control by batch.
 var batchSalt = rand.Text()
 
-func localBatch(id, peer string, v transfer.View) string {
+func localBatch(id, peer string, generation uint64, v transfer.View) string {
 	if v.Batch == "" || v.Total <= 1 {
 		return id
 	}
-	key := sha256.Sum256(fmt.Appendf(nil, "%s:%t:%q:%q", batchSalt, v.Sending, peer, v.Batch))
+	key := sha256.Sum256(fmt.Appendf(nil, "%s:%d:%t:%q:%q", batchSalt, generation, v.Sending, peer, v.Batch))
 	return fmt.Sprintf("%x", key[:16])
 }
 
 type tracking struct {
-	task                     *transfer.Task
-	target, kind, path, text string
-	batch, failure           string
-	last                     transfer.View
-	autoCopy, duplicate      bool
+	task                                   *transfer.Task
+	target, kind, path, text               string
+	batch, failure, endpoint               string
+	earlyCommit                            *protocol.TransferMeta
+	endpointChanged                        bool
+	last                                   transfer.View
+	autoCopy, duplicate, committed, queued bool
+	generation                             uint64
 }
 
-func (a *engine) OnIncoming(meta protocol.TransferMeta, task *transfer.Task, group string) bool {
+// For transports whose IDs come from a peer/server, keep the wire metadata
+// for the network ACK and give only this local copy to the aggregator. The
+// caller must authenticate and authorize its route before creating a task.
+func (a *engine) beginIncoming(meta protocol.TransferMeta, group string) (protocol.TransferMeta, *transfer.Task) {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
-	c := a.store.Get()
-	if a.ctx.Err() != nil || group != c.Token || (meta.GroupGeneration != nil && *meta.GroupGeneration != c.GroupGeneration) || (meta.ToDeviceID != "" && meta.ToDeviceID != c.DeviceID) || c.Hidden(meta.FromDeviceID) {
-		return false
+	return a.beginIncomingLocked(meta, group)
+}
+
+func (a *engine) beginIncomingLocked(meta protocol.TransferMeta, group string) (protocol.TransferMeta, *transfer.Task) {
+	meta.TransferID = transferID()
+	task := a.admitIncomingLocked(meta, group)
+	if task == nil {
+		return protocol.TransferMeta{}, nil
 	}
-	a.track(meta.TransferID, task, meta.FromDeviceID, meta.Kind, "")
-	return true
+	return meta, task
+}
+
+// LAN already assigns a local random ID before invoking this observer.
+func (a *engine) OnIncoming(meta protocol.TransferMeta, group string) *transfer.Task {
+	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	return a.admitIncomingLocked(meta, group)
+}
+
+func (a *engine) admitIncomingLocked(meta protocol.TransferMeta, group string) *transfer.Task {
+	c := a.store.Get()
+	if group == "" || group != c.Token || meta.GroupGeneration == nil || *meta.GroupGeneration != c.GroupGeneration ||
+		(meta.ToDeviceID != "" && meta.ToDeviceID != c.DeviceID) || c.Hidden(meta.FromDeviceID) ||
+		(meta.Mode != protocol.ModeLAN && (!otherDevice(&c, meta.FromDeviceID) || meta.ToDeviceID != c.DeviceID)) {
+		return nil
+	}
+	a.taskMu.Lock()
+	defer a.taskMu.Unlock()
+	if a.ctx.Err() != nil || !a.availableID(meta.TransferID) {
+		return nil
+	}
+	task := transfer.Incoming(meta)
+	a.registerLocked(meta.TransferID, &tracking{task: task, target: meta.FromDeviceID, kind: meta.Kind, generation: c.GroupGeneration})
+	return task
 }
 
 func (a *engine) track(id string, task *transfer.Task, target, kind, path string) {
+	a.register(id, &tracking{task: task, target: target, kind: kind, path: path})
+}
+
+func (a *engine) register(id string, row *tracking) bool {
 	a.taskMu.Lock()
 	defer a.taskMu.Unlock()
 	if a.ctx.Err() != nil {
-		task.Control(transfer.Cancelled)
-		return
+		row.task.Control(transfer.Cancelled)
+		return false
 	}
+	if !a.availableID(id) {
+		return false
+	}
+	row.generation = a.store.Get().GroupGeneration
+	a.registerLocked(id, row)
+	return true
+}
+
+func (a *engine) availableID(id string) bool {
+	_, stored := a.stored[id]
+	return id != "" && a.active[id] == nil && !stored
+}
+
+func (a *engine) registerLocked(id string, row *tracking) {
 	if a.active == nil {
 		a.active = make(map[string]*tracking)
 	}
-	row := &tracking{task: task, target: target, kind: kind, path: path, batch: localBatch(id, target, task.View())}
+	row.batch = localBatch(id, row.target, row.generation, row.task.View())
 	a.active[id] = row
 	a.update(id, row, true)
 	// One coalesced timer for all active tasks, no idle polling or per-read IPC.
@@ -98,6 +150,27 @@ func (a *engine) update(id string, row *tracking, force bool) {
 		return
 	}
 	row.last = v
+	if v.State == transfer.Done && v.Sending && !v.Receipt.PeerConfirmed {
+		switch {
+		case v.Receipt.Mode == protocol.ModeOffline || v.Route == protocol.ModeOffline:
+			v.Route = protocol.ModeOffline
+			if v.Receipt.TransferID != "" && !row.endpointChanged && (row.endpoint == "" || row.endpoint == a.store.Get().ServerURL) {
+				if m := row.earlyCommit; m == nil || m.TransferID != v.Receipt.TransferID || m.Size != v.Bytes {
+					a.holdStored(id, row, v)
+					v.State = "stored"
+				}
+			} else {
+				v.State, v.Note = transfer.Failed, sender.ErrDeliveryUnconfirmed.Error()
+			}
+		case v.Route == protocol.ModeStream:
+			// V1 only confirms a pipe flush, not a receiver commit.
+			v.State, v.Note = transfer.Failed, sender.ErrDeliveryUnconfirmed.Error()
+		}
+	}
+	// Publication is irreversible even if a final transport ACK is lost.
+	if !v.Sending && (row.committed || row.duplicate) && (v.State == transfer.Failed || v.State == transfer.Cancelled) {
+		v.State = transfer.Done
+	}
 	a.emitTransfer(id, row, v)
 	if v.State != transfer.Running && v.State != transfer.Paused {
 		row.task.Release()
@@ -108,12 +181,18 @@ func (a *engine) update(id string, row *tracking, force bool) {
 // Never forward a raw network, filesystem or peer error to the journal.
 func failureMessage(note string, sending bool) string {
 	switch {
+	case note == sender.ErrStorageDenied.Error(), note == sender.ErrStorageUnavailable.Error(), note == sender.ErrDirectDenied.Error():
+		return note
 	case note == sender.ErrNoAllowedRoute.Error():
 		return blockedRoute
 	case note == sender.ErrDeliveryUnconfirmed.Error():
 		return sender.ErrDeliveryUnconfirmed.Error()
 	case strings.Contains(note, "超时"), strings.Contains(note, "timeout"), strings.Contains(note, "deadline exceeded"):
 		return "传输超时，请确认对方在线后重试"
+	case strings.Contains(note, "暂存空间已满"):
+		return "服务器暂存空间已满，请收取或撤回待收项"
+	case strings.Contains(note, "不暂存服务器"):
+		return "文件超过服务器暂存上限，请等对方上线后再发送"
 	case strings.Contains(note, "空间"), strings.Contains(note, "no space left"):
 		return "存储空间不足，请清理空间后重试"
 	case strings.Contains(note, "证书"), strings.Contains(note, "安全连接"), strings.Contains(note, "不可达"):
@@ -149,6 +228,12 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 		phase, msg = transfer.Paused, "双方已暂停"
 	case v.RemotePaused && live:
 		phase, msg = transfer.Paused, "对方已暂停"
+	case v.State == transfer.Running && row.queued && v.Route == "":
+		phase, msg = "queued", "请求已接纳，尚未交付"
+	case v.State == "responded":
+		msg = "已响应手机拉取，手机端写入结果未知"
+	case v.State == "stored":
+		msg = "服务器暂存，等待对端接收"
 	case v.State == transfer.Done && row.duplicate:
 		phase = "duplicate"
 	case v.State == transfer.Done:
@@ -161,18 +246,32 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 		}
 	case v.State == transfer.Failed:
 		msg = failureMessage(v.Note, v.Sending)
+		if msg == sendFailure {
+			switch v.Route {
+			case protocol.ModeP2P:
+				msg = directFailure
+			case protocol.ModeStream, protocol.ModeOffline:
+				msg = storageFailure
+			}
+		}
 		if row.failure != "" {
 			msg = row.failure
 		}
 	case v.State == transfer.Cancelled:
 		msg = "已取消传输"
+		if v.Receipt.Mode == protocol.ModeOffline {
+			msg = "已撤回服务器暂存"
+		}
 	}
 	e := event{"event": "transfer", "id": id, "direction": direction, "name": name,
 		"device": v.Peer, "target": row.target, "kind": kind, "size": v.Size, "done": v.Bytes,
 		"speed": v.Speed, "phase": phase, "path": row.path, "message": msg,
 		"batch": row.batch, "index": v.Index, "total": max(1, v.Total), "route": v.Route,
-		"cancellable": live, "pausable": live && (!v.RemotePaused || v.State == transfer.Paused),
+		"cancellable": live, "pausable": live && phase != "queued" && (!v.RemotePaused || v.State == transfer.Paused),
 		"remotePaused": v.RemotePaused, "localPaused": live && v.State == transfer.Paused, "wholePaused": live && v.WholePaused}
+	if phase == transfer.Cancelled && v.Receipt.Mode == protocol.ModeOffline || phase == transfer.Failed && v.Note == sender.ErrDeliveryUnconfirmed.Error() {
+		e["unconfirmed"] = true
+	}
 	if phase == "success" && !v.Sending {
 		e["auto"] = row.autoCopy
 		e["awaitDelivery"] = true
@@ -183,10 +282,25 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 	_ = a.emit(e)
 }
 
+// The first committed outcome owns the path. Never resolve by wire key or display name.
+func (a *engine) pendingReceive(m protocol.TransferMeta) *tracking {
+	row := a.active[m.TransferID]
+	if row == nil || row.committed || row.duplicate || row.last.Sending || row.target != m.FromDeviceID ||
+		row.last.Batch != m.BatchID || row.last.Index != m.BatchIndex || row.last.Total != m.BatchTotal || row.kind != m.Kind ||
+		m.GroupGeneration == nil || *m.GroupGeneration != row.generation {
+		return nil
+	}
+	c := a.store.Get()
+	if c.GroupGeneration != row.generation || (m.ToDeviceID != "" && m.ToDeviceID != c.DeviceID) {
+		return nil
+	}
+	return row
+}
+
 func (a *engine) duplicate(m protocol.TransferMeta) {
 	a.taskMu.Lock()
 	defer a.taskMu.Unlock()
-	if row := a.active[m.TransferID]; row != nil {
+	if row := a.pendingReceive(m); row != nil {
 		row.duplicate = true
 	}
 }
@@ -194,7 +308,8 @@ func (a *engine) duplicate(m protocol.TransferMeta) {
 func (a *engine) published(m protocol.TransferMeta, path, text string) {
 	a.taskMu.Lock()
 	defer a.taskMu.Unlock()
-	if row := a.active[m.TransferID]; row != nil {
+	if row := a.pendingReceive(m); row != nil {
+		row.committed = true
 		row.path = path
 		row.autoCopy = !a.store.Get().DisableClipboardWrite
 		if m.BatchTotal == 1 && len(text) <= 64<<10 && !containsPairLink(text) && row.autoCopy {
@@ -227,6 +342,12 @@ func (a *engine) control(req command) {
 	jobs := make(map[string]*transfer.Task)
 	for _, id := range ids {
 		if row := a.active[id]; row != nil {
+			if row.committed || row.duplicate {
+				continue
+			}
+			if row.queued && row.last.Route == "" && state != transfer.Cancelled {
+				continue
+			}
 			jobs[id] = row.task
 		}
 	}
@@ -250,6 +371,7 @@ func (a *engine) stopTransfers() {
 		row.task.Control(transfer.Cancelled)
 	}
 	clear(a.active)
+	clear(a.stored)
 }
 
 func (a *engine) OnClipboardSent(peer, kind string, size int, err error) {

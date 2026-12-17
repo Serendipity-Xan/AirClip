@@ -3,7 +3,9 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -42,8 +44,9 @@ type relayPull struct {
 	client                    *Client
 	ctx                       context.Context
 	cancel                    context.CancelFunc
-	meta                      protocol.TransferMeta
+	meta, local               protocol.TransferMeta // wire identity and local publication identity
 	base, token, server       string
+	pullID                    string
 	task                      *transfer.Task
 	count, written, confirmed int64
 	path                      string
@@ -63,31 +66,43 @@ func validRelayMeta(m protocol.TransferMeta, device string) bool {
 
 func newRelayPull(parent context.Context, c *Client, cfg config.Config, m protocol.TransferMeta) *relayPull {
 	ctx, cancel := context.WithCancel(parent)
+	var pullID string
+	if c.allowRelay != nil && m.RelayV == 2 {
+		var nonce [16]byte
+		rand.Read(nonce[:])
+		pullID = hex.EncodeToString(nonce[:])
+	}
 	return &relayPull{
-		ctx: ctx, cancel: cancel, client: c, meta: m, server: cfg.ServerURL, token: cfg.Token,
+		pullID: pullID,
+		ctx:    ctx, cancel: cancel, client: c, meta: m, local: m, server: cfg.ServerURL, token: cfg.Token,
 		base:  strings.TrimRight(cfg.ServerURL, "/") + "/api/v2/relay/" + url.PathEscape(m.TransferID),
 		count: 1 + (m.Size-1)/relayChunkSize, digest: sha256.New(), retryWindow: relayRetryWindow,
 	}
 }
 
 func (p *relayPull) allowed(cfg config.Config) bool {
+	if p.client.allowRelay != nil {
+		return cfg.GroupGeneration == *p.meta.GroupGeneration && cfg.ServerURL == p.server && cfg.Token == p.token && cfg.DeviceID == p.meta.ToDeviceID && p.client.relayAllowed(cfg, p.meta)
+	}
 	return cfg.GroupGeneration == *p.meta.GroupGeneration && cfg.ServerURL == p.server && cfg.Token == p.token && cfg.DeviceID == p.meta.ToDeviceID &&
 		cfg.Accept(p.meta.FromDeviceID, p.meta.BatchID, p.meta.BatchTotal, config.Relay)
 }
 
+func (p *relayPull) cleanup() {
+	if p.file != nil {
+		_ = p.file.Close()
+	}
+	if p.path != "" {
+		_ = os.Remove(p.path)
+	}
+	if p.delivered {
+		p.client.recordCompletedPull(p.meta.TransferID)
+	}
+}
+
 func (p *relayPull) run() {
 	defer p.cancel()
-	defer func() {
-		if p.file != nil {
-			_ = p.file.Close()
-		}
-		if p.path != "" {
-			_ = os.Remove(p.path)
-		}
-		if p.delivered {
-			p.client.recordCompletedPull(p.meta.TransferID)
-		}
-	}()
+	defer p.cleanup()
 	for p.ctx.Err() == nil && p.allowed(p.client.opts.GetConfig()) {
 		p.task = transfer.Incoming(p.meta)
 		p.task.SetBytes(p.confirmed * relayChunkSize)
@@ -144,6 +159,14 @@ func (p *relayPull) attempt() error {
 		}
 		start := p.confirmed
 		err := p.resume(ctx)
+		if p.delivered && p.client.allowRelay != nil {
+			// A lost final ACK is not a failed local delivery. Reconcile once
+			// to cover loss on either side of the server's commit.
+			if errors.Is(err, errTemporary) && ctx.Err() == nil {
+				return p.resume(ctx)
+			}
+			return err
+		}
 		if !errors.Is(err, errTemporary) || ctx.Err() != nil {
 			return err
 		}
@@ -218,6 +241,9 @@ func (p *relayPull) resume(ctx context.Context) error {
 			return err
 		}
 		p.delivered = true
+		if p.client.allowRelay != nil {
+			p.task.Finish(true)
+		}
 	}
 	return p.reconcile(ctx, true)
 }
@@ -274,14 +300,17 @@ func (p *relayPull) publish(ctx context.Context) error {
 		if verified, ok := dst.(protocol.VerifiedFileIngestor); ok {
 			var sum [sha256.Size]byte
 			digest.Sum(sum[:0])
-			err = verified.IngestVerifiedFile(p.meta, p.path, p.meta.Size, sum, func() error {
+			err = verified.IngestVerifiedFile(p.local, p.path, p.meta.Size, sum, func() error {
+				if p.client.allowRelay != nil && !p.allowed(p.client.opts.GetConfig()) {
+					return context.Canceled
+				}
 				if p.task != nil && p.task.State() == transfer.Cancelled {
 					return transfer.ErrCancelled
 				}
 				return ctx.Err()
 			})
 		} else {
-			err = dst.IngestRelayFile(p.meta, p.path)
+			err = dst.IngestRelayFile(p.local, p.path)
 		}
 		if err != nil {
 			return err
@@ -292,7 +321,7 @@ func (p *relayPull) publish(ctx context.Context) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	n, err = p.client.opts.Ingestor.Ingest(p.meta, f)
+	n, err = p.client.opts.Ingestor.Ingest(p.local, f)
 	if err == nil && n != p.meta.Size {
 		return io.ErrShortWrite
 	}

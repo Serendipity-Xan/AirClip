@@ -92,6 +92,8 @@ extension AppDelegate {
         networkRequests = networkRequests.filter { pairing && $0.value.op == "server" }
         networkReceipts.removeAll()
         networkInfo = nil
+        relayInvites.removeAll()
+        setOutgoing(nil)
         clearSecrets()
     }
 
@@ -137,6 +139,10 @@ extension AppDelegate {
         guard let epoch = event.groupEpoch, epoch == core.groupEpoch, let session = event.session else { return }
         if event.event == "network" {
             guard session >= (networkInfo?.session ?? 0) else { return }
+            if networkInfo?.session != session || event.connected != true || event.disconnected == true {
+                relayInvites.removeAll()
+                setOutgoing(nil)
+            }
             if networkInfo?.session != session {
                 clearSecrets()
                 networkRequests = networkRequests.filter { $0.key == event.id || $0.value.session == session }

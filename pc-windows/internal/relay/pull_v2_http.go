@@ -18,11 +18,17 @@ import (
 )
 
 func (p *relayPull) request(ctx context.Context, method, suffix string) (*http.Response, error) {
+	if p.client.allowRelay != nil && !p.allowed(p.client.opts.GetConfig()) {
+		return nil, context.Canceled
+	}
 	req, err := http.NewRequestWithContext(ctx, method, p.base+suffix, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+p.token)
+	if p.pullID != "" && (method == http.MethodPost || method == http.MethodGet && suffix != "/status") {
+		req.Header.Set("X-AirClip-Pull-Id", p.pullID)
+	}
 	resp, err := p.client.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w：%v", errTemporary, err)

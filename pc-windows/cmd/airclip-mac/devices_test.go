@@ -102,7 +102,9 @@ func TestDeviceHiddenAndRemovedAreNotSendTargets(t *testing.T) {
 	}
 	a.send(command{Kind: "text", Target: id, Text: "test"})
 	out.next(t, "error")
-	if a.waiting != nil || a.sending || a.snapshot(id, true).Kind != "error" || a.OnIncoming(protocol.TransferMeta{FromDeviceID: id}, nil, a.store.Get().Token) {
+	hidden := a.store.Get()
+	meta := protocol.TransferMeta{FromDeviceID: id, Mode: protocol.ModeLAN, TransferID: transferID(), GroupGeneration: &hidden.GroupGeneration}
+	if a.waiting != nil || a.sending || a.snapshot(id, true).Kind != "error" || a.OnIncoming(meta, hidden.Token) != nil {
 		t.Fatal("hidden device can send, receive, wait, or pull")
 	}
 	if err := a.deviceCommand(command{Op: "default", ID: id}); err == nil {

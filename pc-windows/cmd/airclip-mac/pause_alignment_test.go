@@ -88,14 +88,12 @@ func TestAuditWholeThenOne(t *testing.T) {
 // receiver yet, so only the first file can deliver the group commands.
 type pauseAtInit struct{ *macReceiver }
 
-func (r pauseAtInit) OnIncoming(m protocol.TransferMeta, task *transfer.Task, token string) bool {
-	if !r.macReceiver.OnIncoming(m, task, token) {
-		return false
-	}
-	if m.BatchIndex == 0 {
+func (r pauseAtInit) OnIncoming(m protocol.TransferMeta, token string) *transfer.Task {
+	task := r.macReceiver.OnIncoming(m, token)
+	if task != nil && m.BatchIndex == 0 {
 		r.control(command{Op: "pause", IDs: []string{m.TransferID}, Whole: true})
 	}
-	return true
+	return task
 }
 
 type pauseEndpoint struct {

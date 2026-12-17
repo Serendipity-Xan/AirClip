@@ -29,23 +29,30 @@ const (
 	HeaderChunkSize  = "X-AirClip-Chunk-Size"
 	HeaderChunkCount = "X-AirClip-Chunk-Count"
 	HeaderMessage    = "X-AirClip-Message"
+	HeaderStorage    = "X-AirClip-Storage"
+	HeaderPermit     = "X-AirClip-Permit"
+	HeaderReceipt    = "X-AirClip-Receipt"
+	ReceiptCommitV1  = "commit-v1"
 )
 
 // Error codes defined by PROTOCOL.md, P2P_PROTOCOL.md and server conventions.
 const (
-	ErrCodeUnauthorized          = "UNAUTHORIZED"
-	ErrCodeBadRequest            = "BAD_REQUEST"
-	ErrCodeTargetNotFound        = "TARGET_NOT_FOUND"
-	ErrCodeTargetOffline         = "TARGET_OFFLINE"
-	ErrCodeTargetOfflineTooLarge = "TARGET_OFFLINE_TOO_LARGE"
-	ErrCodeOfflineQuotaFull      = "OFFLINE_QUOTA_FULL"
-	ErrCodeReceiverTimeout       = "RECEIVER_TIMEOUT"
-	ErrCodeP2PTimeout            = "P2P_TIMEOUT"
-	ErrCodeClipboardTimeout      = "CLIPBOARD_TIMEOUT"
-	ErrCodeTransferNotFound      = "TRANSFER_NOT_FOUND"
-	ErrCodeTransferInProgress    = "TRANSFER_IN_PROGRESS"
-	ErrCodeStreamAborted         = "STREAM_ABORTED"
-	ErrCodeInternal              = "INTERNAL_ERROR"
+	ErrCodeUnauthorized           = "UNAUTHORIZED"
+	ErrCodeBadRequest             = "BAD_REQUEST"
+	ErrCodeTargetNotFound         = "TARGET_NOT_FOUND"
+	ErrCodeTargetOffline          = "TARGET_OFFLINE"
+	ErrCodeTargetOfflineTooLarge  = "TARGET_OFFLINE_TOO_LARGE"
+	ErrCodeOfflineQuotaFull       = "OFFLINE_QUOTA_FULL"
+	ErrCodeStorageConsentRequired = "STORAGE_CONSENT_REQUIRED"
+	ErrCodeDeliveryUnconfirmed    = "DELIVERY_UNCONFIRMED"
+	ErrCodeStoragePermitLimit     = "STORAGE_PERMIT_LIMIT"
+	ErrCodeReceiverTimeout        = "RECEIVER_TIMEOUT"
+	ErrCodeP2PTimeout             = "P2P_TIMEOUT"
+	ErrCodeClipboardTimeout       = "CLIPBOARD_TIMEOUT"
+	ErrCodeTransferNotFound       = "TRANSFER_NOT_FOUND"
+	ErrCodeTransferInProgress     = "TRANSFER_IN_PROGRESS"
+	ErrCodeStreamAborted          = "STREAM_ABORTED"
+	ErrCodeInternal               = "INTERNAL_ERROR"
 )
 
 // Transfer modes.
@@ -120,12 +127,20 @@ type DevicesResponse struct {
 	Devices []DeviceInfo `json:"devices"`
 }
 
+// RelayAuthorizeResponse grants one relay attempt, optionally restricted to streaming.
+type RelayAuthorizeResponse struct {
+	OK         bool   `json:"ok"`
+	Permit     string `json:"permit"`
+	OnlineOnly bool   `json:"online_only,omitempty"`
+}
+
 // RelayPushResponse is returned by POST /api/v1/relay/push on 200 or 202.
 type RelayPushResponse struct {
 	OK         bool   `json:"ok"`
 	TransferID string `json:"transfer_id"`
 	Mode       string `json:"mode"`
 	Bytes      int64  `json:"bytes"`
+	Delivered  bool   `json:"delivered,omitempty"`
 }
 
 // RelayPendingResponse is returned by GET /api/v1/relay/pending.

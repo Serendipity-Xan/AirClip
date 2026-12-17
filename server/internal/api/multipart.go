@@ -322,8 +322,8 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, exists := s.devices.Get(meta.ToDeviceID); !exists {
-		writeError(w, http.StatusNotFound, protocol.ErrCodeTargetNotFound, "target device not found")
+	permission, ok := s.admitRelay(w, r, meta)
+	if !ok {
 		return
 	}
 
@@ -375,7 +375,10 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		s.hub.CancelStream(meta.TransferID, errors.New("target disconnected before signal"))
 	}
 
-	// Offline path: validate size/quota upfront and prepare random-access spool temp file.
+	// Only an authorized init can create a disk-backed multipart session.
+	if !permission.canStore(w) {
+		return
+	}
 	meta.Mode = protocol.ModeOffline
 	if err := s.offline.CheckQuota(meta.Size); err != nil {
 		s.writeOfflineStoreError(w, err)
@@ -579,6 +582,10 @@ func (s *Server) handleMultipartChunkOffline(w http.ResponseWriter, r *http.Requ
 
 	offset := int64(chunkIndex) * ms.chunkSize
 	endPos := offset + int64(len(data))
+	if ms.meta.Size >= 0 && (endPos > ms.meta.Size || (chunkIndex == ms.chunkCount-1 && endPos != ms.meta.Size)) {
+		s.writeOfflineStoreError(w, store.ErrOfflineSizeMismatch)
+		return
+	}
 
 	ms.mu.Lock()
 	if ms.closed || ms.completing || ms.tmpFile == nil {
@@ -743,8 +750,10 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 	defer drainTimer.Stop()
 
 	var recvErr error
+	var committed <-chan bool
 	select {
-	case recvErr = <-ms.stream.Done():
+	case result := <-ms.stream.Done():
+		recvErr, committed = result.Err, result.Committed
 		ms.stopClaimWatch()
 	case <-drainTimer.C:
 		ms.stopClaimWatch()
@@ -775,16 +784,13 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, protocol.RelayPushResponse{
-		OK:         true,
-		TransferID: transferID,
-		Mode:       protocol.ModeStream,
-		Bytes:      totalBytes,
-	})
+	s.finishLiveRelay(w, r, transferID, totalBytes, committed)
 }
 
 func (s *Server) writeOfflineStoreError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrOfflineSizeMismatch):
+		writeError(w, http.StatusBadRequest, protocol.ErrCodeBadRequest, "payload size does not match X-AirClip-Size")
 	case errors.Is(err, store.ErrOfflineTooLarge):
 		writeError(
 			w,

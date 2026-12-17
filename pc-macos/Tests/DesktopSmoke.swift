@@ -58,10 +58,16 @@ struct DesktopSmoke {
     }
 
     static func exerciseWaiting(_ d: AppDelegate) async throws {
-        func update(_ count: Int) throws {
-            let event: Command = ["event": "waiting", "id": count == 0 ? "" : "pending",
+        let original = d.waitPanel
+        var sent: [Command] = []
+        var cancelled = false
+        d.waitPanel = SendWaitPanel(onCancel: { cancelled = true }, onStore: { sent.append($0) })
+        defer { d.waitPanel.hide(); d.waitPanel = original }
+        func update(_ count: Int, offer: String? = nil, expired: Bool = false) throws {
+            var event: Command = ["event": "waiting", "id": count == 0 ? "" : "pending",
                                   "target": "test-456789", "total": count,
-                                  "deadlineMs": Int64(Date().timeIntervalSince1970 * 1000) + 15000]
+                                  "deadlineMs": Int64(Date().timeIntervalSince1970 * 1000) + (expired ? -1 : 15000)]
+            if let offer = offer { event["storageOffer"] = offer }
             let data = try JSONSerialization.data(withJSONObject: event)
             d.handle(try JSONDecoder().decode(CoreEvent.self, from: data))
         }
@@ -75,6 +81,42 @@ struct DesktopSmoke {
         try update(2)
         let labels = visible().first?.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
         precondition(labels.contains { $0.contains("456789") } && labels.contains { $0.contains("共 2 项") })
+        func button(_ title: String) -> NSButton? {
+            visible().first?.contentView?.subviews.compactMap { $0 as? NSButton }.first { $0.title == title }
+        }
+        let store = "改用公网暂存"
+        precondition(button(store) == nil && button("取消等待") != nil)
+        try update(2, offer: "")
+        precondition(button(store) == nil)
+        try update(2, offer: "offer-before-append")
+        guard let old = button(store), let action = old.action else { preconditionFailure("Missing storage choice") }
+        try update(3, offer: "offer-after-append")
+        guard let current = button(store) else { preconditionFailure("Missing replacement choice") }
+        let fields = visible().first?.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+        precondition(fields.contains { $0.contains("3 项") && $0.contains("上传到服务器") && $0.contains("在线优先中转，离线暂存") })
+        let snapshot = try JSONSerialization.data(withJSONObject: d.snapshot())
+        precondition(!String(decoding: snapshot, as: UTF8.self).contains("offer-after-append"))
+        _ = NSApp.sendAction(action, to: old.target, from: old)
+        precondition(sent.isEmpty && old !== current && !old.isEnabled)
+        d.waitID = "another"
+        d.waitTarget = "changed"
+        current.performClick(nil)
+        _ = NSApp.sendAction(action, to: current.target, from: current)
+        precondition(sent.count == 1 && sent[0] as? [String: String] == [
+            "op": "storeWait", "id": "pending", "target": "test-456789", "storageOffer": "offer-after-append"])
+        try update(3, offer: "revoked")
+        try update(3)
+        precondition(button(store) == nil)
+        button("取消等待")?.performClick(nil)
+        precondition(cancelled && sent.count == 1)
+        try update(3, offer: "before-disconnect")
+        guard let revoked = button(store) else { preconditionFailure("Missing choice before disconnect") }
+        let withdrawn = Data(#"{"event":"waiting","id":"pending","target":"test-456789"}"#.utf8)
+        d.handle(try JSONDecoder().decode(CoreEvent.self, from: withdrawn))
+        _ = NSApp.sendAction(action, to: revoked.target, from: revoked)
+        precondition(visible().isEmpty && d.waitID == "pending" && sent.count == 1)
+        try update(3, offer: "expired", expired: true)
+        precondition(visible().isEmpty && sent.count == 1)
         try update(0)
         precondition(visible().isEmpty && d.waitID.isEmpty)
     }
@@ -107,6 +149,11 @@ struct DesktopSmoke {
             end["awaitDelivery"] = true
             if id == "short" { end["text"] = "sample" }
             try feed(end)
+            let count = d.journal.records.count
+            let previous = board.changeCount
+            try feed(["event": "publish", "kind": "text", "text": "replay", "ids": [id]])
+            try feed(end)
+            precondition(board.changeCount == previous && d.journal.records.count == count)
             precondition(d.isError && d.message.contains(id == "short" ? "重新复制" : "重发"))
         }
         try await wait("Delivery outcomes") { !d.rendering }
@@ -120,6 +167,24 @@ struct DesktopSmoke {
         d.journal.flush()
         precondition(Journal(folder: folder).records.count == 3)
         try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
+
+        // Simulate the helper's partial timeout on a separate board, preserving the caller's marker.
+        let partialBoard = NSPasteboard.withUniqueName()
+        defer { partialBoard.releaseGlobally() }
+        let file = folder.appendingPathComponent("partial.bin")
+        try Data([1]).write(to: file)
+        try feed(["event": "transfer", "phase": "success", "id": "partial", "direction": "receive",
+                  "batch": "gap", "index": 0, "total": 2, "kind": "file", "path": file.path, "awaitDelivery": true])
+        precondition(d.journal.clear(ifUnchanged: d.journal.revision))
+        let fields: Command = ["event": "publish", "ids": ["partial"], "kind": "files", "paths": [file.path]]
+        let publish = try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: fields))
+        d.handle(publish, board: partialBoard)
+        precondition(Clipboard.read(allowFiles: true, board: partialBoard).payload["paths"] as? [String] == [file.path])
+        let written = partialBoard.changeCount
+        d.handle(publish, board: partialBoard)
+        precondition(partialBoard.changeCount == written && d.journal.records.isEmpty)
+        d.journal.flush()
+        precondition(Journal(folder: folder).records.isEmpty)
     }
 
     static func verifyLaunchAndCommands() {
@@ -134,6 +199,7 @@ struct DesktopSmoke {
             NetworkRequest(op: op, requestID: "web", groupEpoch: 7, session: 9)
                 .command(id: "wire", target: "full-device-id", value: value)
         }
+        precondition(command("storeWait", #"{"storageOffer":"fake"}"#) == nil)
         let alias = command("alias", "  别名  ")
         precondition(alias?["id"] as? String == "wire" && alias?["target"] as? String == "full-device-id")
         precondition(alias?["text"] as? String == "别名" && command("rename", " ") == nil)
@@ -165,12 +231,122 @@ struct DesktopSmoke {
         throw NSError(domain: "Desktop", code: 4, userInfo: [NSLocalizedDescriptionKey: label])
     }
 
+    static func exerciseInvites(_ d: AppDelegate, network: CoreEvent, epoch: UInt64, session: UInt64) throws {
+        defer { d.networkInfo = network; d.relayInvites.removeAll(); d.render() }
+        func event(_ fields: Command) throws -> CoreEvent {
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            return try JSONDecoder().decode(CoreEvent.self, from: data)
+        }
+        d.networkInfo = try event(["event": "network", "connected": true, "session": session, "groupEpoch": epoch])
+        let request: Command = ["groupEpoch": String(epoch), "session": String(session)]
+        func snapshot(_ rows: [Command]) throws -> CoreEvent {
+            try event(["event": "relayInvites", "items": rows, "session": session, "groupEpoch": epoch])
+        }
+        let batch: [Command] = [["id": "first", "index": 0, "target": "a", "batch": "set", "total": 3, "route": "stream"],
+                                ["id": "second", "index": 1, "target": "a", "batch": "set", "total": 3, "route": "stream"],
+                                ["id": "other", "index": 0, "target": "b", "batch": "separate", "total": 1, "route": "stream"]]
+        let incoming = try snapshot(batch)
+        d.handle(incoming)
+        precondition((d.snapshot()["relayInvites"] as? [Command])?.count == 3)
+        precondition(d.relayDecision("receiveRelay", id: "first", request: [:]) == nil)
+        precondition(d.relayDecision("receiveRelay", id: "second", request: request) == nil)
+        precondition(d.relayDecision("ignoreRelay", id: "stale", request: request) == nil)
+        let accepted = d.relayDecision("receiveRelay", id: "first", request: request)
+        precondition(accepted as? [String:String] == ["op": "receiveRelay", "id": "first"])
+        precondition(d.relayInvites.map(\.id) == ["other"])
+        precondition(d.relayDecision("ignoreRelay", id: "first", request: request) == nil)
+        precondition(d.relayDecision("ignoreRelay", id: "other", request: request)?["id"] as? String == "other")
+        // Expiring the first member rotates both the remaining member and an unrelated singleton.
+        d.handle(incoming)
+        var survivors = Array(batch.dropFirst())
+        survivors[0]["id"] = "second-new"
+        survivors[1]["id"] = "other-new"
+        let rotated = try snapshot(survivors)
+        precondition(!d.hasNewOnlineInvite(in: rotated.items!))
+        d.handle(rotated)
+        precondition(d.relayInvites.map(\.id) == ["second-new", "other-new"])
+        var addition: Command = ["id": "third", "target": "a", "batch": "set", "index": 2, "total": 3, "route": "offline"]
+        let offline = try snapshot(survivors + [addition])
+        precondition(!d.hasNewOnlineInvite(in: offline.items!))
+        addition["route"] = "stream"
+        let online = try snapshot(survivors + [addition])
+        precondition(d.hasNewOnlineInvite(in: online.items!))
+        let nextSingle = try snapshot([["id": "new", "index": 0, "target": "b", "batch": "next", "total": 1, "route": "stream"]])
+        precondition(d.hasNewOnlineInvite(in: nextSingle.items!))
+        precondition(d.relayDecision("receiveRelay", id: "second", request: request) == nil)
+        precondition(d.relayDecision("ignoreRelay", id: "other", request: request) == nil)
+        precondition(d.relayDecision("receiveRelay", id: "second-new", request: request)?["id"] as? String == "second-new")
+        precondition(d.relayDecision("ignoreRelay", id: "other-new", request: request)?["id"] as? String == "other-new")
+        d.handle(try event(["event": "relayInvites", "items": batch, "session": session + 1, "groupEpoch": epoch]))
+        precondition(d.relayInvites.isEmpty)
+        d.handle(incoming)
+        d.handle(network)
+        d.handle(incoming)
+        precondition(d.relayInvites.isEmpty)
+    }
+
+    static func exerciseRevocation(_ app: AppDelegate) async throws {
+        // Use a disconnected helper and a command sink. A real network snapshot
+        // from the running app must not race the synthetic confirmation sheet.
+        guard let window = app.window else { preconditionFailure("Missing window") }
+        let d = AppDelegate()
+        d.window = window
+        d.state = app.state
+        defer { d.setOutgoing(nil); d.window = nil }
+        let request: Command = ["session": "42", "groupEpoch": "0"]
+        var submitted: [Command] = []
+        func feed(_ fields: Command) throws {
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data))
+        }
+        func show(_ id: String) {
+            d.confirmRevocation(id: id, request: request) { submitted.append($0) }
+        }
+        let network: Command = ["event": "network", "session": 42, "groupEpoch": 0, "connected": true]
+        let item: Command = ["target": "peer-123456", "name": "sample.pdf", "device": "Phone", "size": 2300,
+                             "id": "first", "index": 0, "batch": "local", "total": 2, "expiresAtMs": Int64(Date().timeIntervalSince1970 * 1000) + 60000]
+        var second = item
+        second["id"] = "second"
+        second["index"] = 1
+        second["inFlight"] = true
+        let outgoing: Command = ["event": "relayOutgoing", "session": 42, "groupEpoch": 0, "outgoing": [item, second]]
+        try feed(network)
+        try feed(outgoing)
+        precondition(d.relayOutgoing?.count == 2 && submitted.isEmpty && d.relaySession([:]) == nil)
+        show("second")
+        show("stale")
+        precondition(d.revoking == nil && window.attachedSheet == nil)
+        show("first")
+        guard let cancel = d.revoking?.sheet else { preconditionFailure("Revocation not confirmed") }
+        window.endSheet(cancel, returnCode: .alertFirstButtonReturn)
+        try await wait("Revocation cancelled") { d.revoking == nil && window.attachedSheet == nil }
+        show("first")
+        var claimed = item
+        claimed["inFlight"] = true
+        try feed(outgoing.merging(["outgoing": [claimed, second]]) { _, new in new })
+        try await wait("Claim invalidates confirmation") { d.revoking == nil && window.attachedSheet == nil }
+        precondition(submitted.isEmpty)
+        try feed(outgoing)
+        show("first")
+        guard let confirm = d.revoking?.sheet else { preconditionFailure("Missing confirmation sheet") }
+        window.endSheet(confirm, returnCode: .alertSecondButtonReturn)
+        try await wait("Revocation submitted") { submitted.count == 1 && window.attachedSheet == nil }
+        precondition(submitted[0]["op"] as? String == "revokeRelay" && submitted[0]["id"] as? String == "first" &&
+                     submitted[0]["session"] as? UInt64 == 42 && submitted[0]["batch"] == nil)
+        show("first")
+        try feed(network.merging(["connected": false]) { _, new in new })
+        try await wait("Disconnect dismisses sheet") { d.revoking == nil && window.attachedSheet == nil }
+        try feed(outgoing)
+        precondition(d.relayOutgoing == nil && submitted.count == 1)
+    }
+
     static func exerciseNetwork(_ d: AppDelegate, board: NSPasteboard) async throws {
         verifyLaunchAndCommands()
         try await wait("Network snapshot") { d.networkInfo?.session != nil && !d.rendering }
         guard let info = d.networkInfo, let id = info.deviceID, !id.isEmpty,
               let session = info.session, let epoch = info.groupEpoch else { preconditionFailure("Missing network identity") }
         precondition(info.serverURL == "" && info.sendLANOnly == true && info.connected == false)
+        try exerciseInvites(d, network: info, epoch: epoch, session: session)
         d.copyDeviceID(id, board: board)
         precondition(board.string(forType: .string) == id)
         d.copyDeviceID(id + "-invalid", board: board)
@@ -223,6 +399,7 @@ struct DesktopSmoke {
         d.clearPairing()
         try await wait("QR dismissed") { d.window?.attachedSheet == nil }
         try await exerciseWaiting(d)
+        try await exerciseRevocation(d)
         let menu = NSMenu()
         d.menuNeedsUpdate(menu)
         precondition(menu.items.count >= 10)

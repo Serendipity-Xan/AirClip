@@ -94,6 +94,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
         clearSecrets()
+        dismissRevocation()
         resetNetworkRequests()
         web?.configuration.userContentController.removeScriptMessageHandler(forName: "airclip")
         web?.navigationDelegate = nil
@@ -146,6 +147,8 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
                 "theme": theme, "accent": airClipAccentKey(),
                 "devices": devices.rows, "defaultTarget": devices.preferred,
+                "relayInvites": relayInvites.map(\.row),
+                "relayOutgoing": (relayOutgoing ?? []).map(\.row), "outgoingLoaded": relayOutgoing != nil,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
                 "waitID": waitID, "waitingFor": devices.peer(waitTarget)?.name ?? String(waitTarget.suffix(6)),
                 "lanPort": state?.lanPort ?? 0, "activePort": state?.activePort ?? 0,
@@ -181,6 +184,69 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         }
     }
 
+    func relaySession(_ request: Command) -> UInt64? {
+        guard state != nil, let network = networkInfo, network.connected == true, network.disconnected != true,
+              let session = network.session, network.groupEpoch == core.groupEpoch,
+              request["session"] as? String == String(session),
+              request["groupEpoch"] as? String == String(core.groupEpoch) else { return nil }
+        return session
+    }
+
+    func setOutgoing(_ items: [RelayItem]?) {
+        relayOutgoing = items
+        if let pending = revoking, items?.contains(pending.item) != true { dismissRevocation() }
+    }
+
+    private func dismissRevocation() {
+        guard let sheet = revoking?.sheet else { return }
+        revoking = nil
+        sheet.sheetParent?.endSheet(sheet, returnCode: .cancel)
+    }
+
+    func confirmRevocation(id: String, request: Command, submit: @escaping (Command) -> Void) {
+        guard let window = window, window.attachedSheet == nil, revoking == nil,
+              let session = relaySession(request),
+              let item = relayOutgoing?.first(where: { $0.id == id && !$0.expired && $0.inFlight != true }) else { return }
+        let epoch = core.groupEpoch
+        let destination = devices.peer(item.target)?.name ?? item.device ?? "设备"
+        let size = item.size.flatMap { $0 >= 0 ? ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) : nil }
+        let panel = NSAlert()
+        panel.alertStyle = .warning
+        panel.messageText = "撤回这一项服务器暂存？"
+        panel.informativeText = "发往 \(destination) · \(item.target.suffix(6))\n\(item.name ?? "暂存内容") · \(size ?? "大小未知")\n\n将请求删除服务器上的这一项。不会删除本机原件，也无法收回对方已接收的内容。"
+        panel.addButton(withTitle: "取消")
+        panel.addButton(withTitle: "确认撤回")
+        let sheet = panel.window
+        revoking = (item, sheet)
+        panel.beginSheetModal(for: window) { [weak self, weak sheet] response in
+            guard let self = self, let sheet = sheet, self.revoking?.sheet === sheet else { return }
+            self.revoking = nil
+            guard response == .alertSecondButtonReturn else { return }
+            guard self.core.groupEpoch == epoch, self.networkInfo?.session == session,
+                  self.networkInfo?.connected == true, self.networkInfo?.disconnected != true,
+                  self.relayOutgoing?.contains(item) == true, !item.expired else {
+                self.report("暂存已变化或过期，未撤回。请刷新后重试。", error: true, notify: false)
+                return
+            }
+            submit(["op": "revokeRelay", "id": item.id, "session": session])
+        }
+    }
+
+    // Go rotates handles when the visible membership changes. Do not resolve
+    // an old click via a sender name, selection or a replacement batch.
+    func relayDecision(_ op: String, id: String, request: Command) -> Command? {
+        guard op == "receiveRelay" || op == "ignoreRelay", relaySession(request) != nil,
+              let item = relayInvites.first(where: { $0.id == id }) else { return nil }
+        let batch = item.batch ?? ""
+        let members = relayInvites.filter {
+            batch.isEmpty ? $0.id == id : $0.batch == batch && $0.target == item.target
+        }
+        guard members.min(by: { ($0.index ?? 0) < ($1.index ?? 0) })?.id == id else { return nil }
+        let ids = Set(members.map(\.id))
+        relayInvites.removeAll { ids.contains($0.id) }
+        return ["op": op, "id": id]
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let view = web, view === message.webView, message.frameInfo.isMainFrame,
               isEntry(view.url), message.name == "airclip",
@@ -211,6 +277,15 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "directory": chooseFolder()
         case "select": devices.select(id); render()
         case "default", "pin", "unpin", "hide", "restore", "remove", "pairURI": deviceAction(op, id)
+        case "refreshRelay":
+            guard let session = relaySession(request) else { return }
+            core.send(["op": "refreshRelay", "session": session])
+        case "revokeRelay":
+            confirmRevocation(id: id, request: request) { [weak core] command in core?.send(command) }
+        case "receiveRelay", "ignoreRelay":
+            guard let command = relayDecision(op, id: id, request: request) else { return }
+            core.send(command)
+            render()
         case "cancelWait" where id == waitID: cancelWait()
         case "pause", "resume", "cancel": controlTransfers(op, id, value)
         case "copy", "openFile", "reveal", "retry", "dismiss": recordAction(op, id)

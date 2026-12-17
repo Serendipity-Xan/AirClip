@@ -119,6 +119,32 @@ func (s *Server) putRelayChunk(w http.ResponseWriter, r *http.Request) {
 	relayReply(w, code, result)
 }
 
+// A one-chunk file can be published before next advances from zero. Keep
+// the same receiver across HTTP retries even if the socket reconnects.
+// Legacy peers omit the header. Never switch owners after the first GET.
+func (x *relaySession) checkPull(h http.Header, bind bool) int {
+	const header = "X-AirClip-Pull-Id"
+	id := h.Get(header)
+	if values := h.Values(header); len(values) != 0 {
+		if len(values) != 1 || len(id) != 32 {
+			return http.StatusBadRequest
+		}
+		if _, err := hex.DecodeString(id); err != nil {
+			return http.StatusBadRequest
+		}
+	}
+	if x.pullID != "" || x.legacyPull {
+		if x.pullID != id {
+			return http.StatusConflict
+		}
+	} else if bind {
+		x.pullID, x.legacyPull = id, id == ""
+	} else if id != "" {
+		return http.StatusConflict
+	}
+	return 0
+}
+
 // A single deadline covers every wake-up, including unrelated window changes.
 func (s *Server) getRelayChunk(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -143,6 +169,9 @@ func (s *Server) getRelayChunk(w http.ResponseWriter, r *http.Request) {
 			if index >= 0 && index < x.next {
 				code = http.StatusConflict
 			}
+		}
+		if code == 0 {
+			code = x.checkPull(r.Header, true)
 		}
 		if code != 0 {
 			rs.mu.Unlock()
@@ -195,6 +224,9 @@ func (s *Server) ackRelay(w http.ResponseWriter, r *http.Request) {
 	rs.mu.Lock()
 	x, code := rs.lookup(r.PathValue("id"))
 	var result relayStatus
+	if code == 0 {
+		code = x.checkPull(r.Header, false)
+	}
 	if code == 0 {
 		code = rs.advance(x, next)
 		result = x.status()

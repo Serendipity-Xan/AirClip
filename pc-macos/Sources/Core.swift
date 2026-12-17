@@ -15,7 +15,9 @@ struct Device: Codable, Equatable {
     var policyMask, conflict: Int?
     var address: String?
 
-    // This release only transfers over LAN. Server presence is independent.
+    // Keep availability LAN-only. Direct is permission to attempt P2P, not a live connection.
+    var canStore, canDirect: Bool?
+    var prefersP2P: Bool { !available && canDirect == true && serverOnline == true }
     var lan: Bool { lanOnline ?? (online == true && serverOnline != true) }
     var available: Bool { lan && ((mask ?? 1) & 1) != 0 }
     var presence: String {
@@ -24,17 +26,43 @@ struct Device: Codable, Equatable {
     }
 }
 
+// Relay handles are local to a helper session. Only display metadata
+// crosses into the page, never a transfer URL, body or sender's wire ID.
+struct RelayItem: Decodable, Equatable {
+    let id, target: String
+    let name, device, kind, route, batch: String?
+    let size, expiresAtMs: Int64?
+    let inFlight: Bool?
+    let index, total: Int?
+
+    var expired: Bool {
+        guard let ms = expiresAtMs, ms > 0 else { return false }
+        return Date(timeIntervalSince1970: Double(ms) / 1000) <= Date()
+    }
+
+    var row: Command {
+        ["id": id, "target": target, "name": name ?? "", "device": device ?? "",
+         "kind": kind ?? "", "route": route ?? "", "batch": batch ?? "",
+         "inFlight": inFlight == true, "expiresAtMs": expiresAtMs ?? 0,
+         "size": size ?? -1, "index": index ?? 0, "total": max(1, total ?? 1)]
+    }
+}
+
 struct CoreEvent: Decodable {
     let event: String
     let name, dir, qr, version, message, id, kind, text: String?
     let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
     let direction, device, target, phase, path: String?
+    let storageOffer: String?
     let size, done, speed, deadlineMs: Int64?
     let paths, ids: [String]?
     let devices: [Device]?
+    let items, outgoing: [RelayItem]?
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
     let allowFiles, groupChanged, localPaused, wholePaused, awaitDelivery: Bool?
+    let unconfirmed: Bool?
+    let transferSequence: UInt64?
     let groupEpoch, session: UInt64?
     let op, deviceID, serverURL, status, token: String?
     let totalBytes: Int64?

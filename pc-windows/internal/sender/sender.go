@@ -130,12 +130,13 @@ func EffectiveMultipartWorkers(fileSize int64, maxThreads int, kind string) int 
 
 // PushResult summarizes a completed single or batch outbound transfer.
 type PushResult struct {
-	Mode       string // "lan" | "p2p" | "stream" | "offline"
-	TransferID string
-	BatchID    string
-	Bytes      int64
-	Count      int
-	TargetName string
+	peerConfirmed bool   // Per-item LAN commit, explicit V1 delivery or V2 final ACK.
+	Mode          string // "lan" | "p2p" | "stream" | "offline"
+	TransferID    string
+	BatchID       string
+	Bytes         int64
+	Count         int
+	TargetName    string
 }
 
 // APIError represents a structured HTTP error returned by the server or LAN peer.
@@ -168,6 +169,10 @@ func FriendlyError(err error) string {
 		return ErrDeliveryUnconfirmed.Error()
 	case errors.Is(err, ErrNoAllowedRoute):
 		return ErrNoAllowedRoute.Error()
+	case errors.Is(err, ErrStorageDenied):
+		return ErrStorageDenied.Error()
+	case errors.Is(err, ErrStorageUnavailable):
+		return ErrStorageUnavailable.Error()
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
@@ -261,10 +266,15 @@ func ResolveTarget(devices []protocol.DeviceInfo, selfID, defaultTargetID string
 // Tier 2: P2P UDP domestic direct tunnel (STUN + UDP hole punch + AES-256-GCM SACK)
 // Tier 3: VPS multi-stream parallel relay (4 concurrent files; 6 parallel TCP multipart workers for >512 KiB).
 type Sender struct {
+	// OnDirectUnavailable may ask the user once after a failed P2P handshake.
+	// Return a fresh, explicitly authorized storage sender or nil to decline.
+	OnDirectUnavailable func(context.Context) *Sender
 	// OnTask runs before routing. sourcePath is empty for in-memory clipboard data.
 	OnTask             func(task *transfer.Task, kind, sourcePath string)
 	getConfig          func() config.Config
 	store              *config.Store
+	storage            *storageGrant
+	direct             *directPeer
 	relayClient        *http.Client
 	legacyRelay        legacyRelayCache
 	p2pOfferClient     *http.Client
@@ -413,7 +423,10 @@ func (s *Sender) SendText(ctx context.Context, target protocol.DeviceInfo, text 
 		return PushResult{}, errors.New("文本内容为空")
 	}
 	payload := []byte(text)
-	batchID := generateBatchID()
+	batchID, err := s.newBatchID(ctx, target)
+	if err != nil {
+		return PushResult{}, err
+	}
 	item := uploadItem{
 		batchID:    batchID,
 		batchIndex: 0,
@@ -442,7 +455,10 @@ func (s *Sender) SendImageBytes(ctx context.Context, target protocol.DeviceInfo,
 	if strings.TrimSpace(filename) == "" {
 		filename = fmt.Sprintf("clipboard_%s.png", time.Now().Format("20060102_150405"))
 	}
-	batchID := generateBatchID()
+	batchID, err := s.newBatchID(ctx, target)
+	if err != nil {
+		return PushResult{}, err
+	}
 	item := uploadItem{
 		batchID:    batchID,
 		batchIndex: 0,
@@ -511,10 +527,19 @@ func openSelectedFile(path string, expected os.FileInfo) (*os.File, error) {
 }
 
 func (s *Sender) sendFilesWithIdentity(ctx context.Context, target protocol.DeviceInfo, resolved []string, syncSource string, expected []os.FileInfo) (PushResult, error) {
+	if s.storage != nil && expected == nil {
+		return PushResult{}, ErrStorageDenied
+	}
+	if s.direct != nil && expected == nil {
+		return PushResult{}, ErrDirectDenied
+	}
 	if len(resolved) == 0 {
 		return PushResult{}, errors.New("未选择文件")
 	}
-	batchID := generateBatchID()
+	batchID, err := s.newBatchID(ctx, target)
+	if err != nil {
+		return PushResult{}, err
+	}
 	normSource := protocol.NormalizeSyncSource(syncSource)
 
 	items := make([]uploadItem, 0, len(resolved))
@@ -596,6 +621,7 @@ func (s *sectionFileCloser) Close() error {
 }
 
 type uploadItem struct {
+	permit     string // Single V1 push or multipart init only.
 	task       *transfer.Task
 	source     os.FileInfo
 	sourcePath string
@@ -615,7 +641,19 @@ var ErrNoAllowedRoute = errors.New("已断开服务器，所选通道不可用")
 var ErrLANProbe = errors.New("局域网安全连接失败，未上传公网。请检查手机是否在前台、两端是否允许互访")
 
 func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
-	localID := s.getConfig().DeviceID
+	cfg := s.getConfig()
+	if s.storage != nil && !s.storage.valid(cfg, target, batchID) {
+		return PushResult{}, ErrStorageDenied
+	}
+	if s.direct != nil {
+		if !s.direct.allowed(cfg) || target.LANOnly || target.DeviceID != s.direct.target {
+			return PushResult{}, ErrDirectDenied
+		}
+		if !target.Online {
+			return PushResult{}, p2p.ErrTargetOffline
+		}
+	}
+	localID := cfg.DeviceID
 	if target.DeviceID == localID {
 		return PushResult{}, errors.New("不能发送给本机")
 	}
@@ -626,9 +664,20 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 			s.OnTask(it.task, it.kind, it.sourcePath)
 		}
 	}
-	res, err := s.routeBatch(ctx, target, batchID, items)
-	if s.store != nil && ctx.Err() == nil && routeRejected(err) {
-		res, err = s.retryRoute(ctx, target, batchID, items)
+	var res PushResult
+	var err error
+	switch {
+	case s.direct != nil:
+		res, err = s.sendDirect(ctx, cfg, target, batchID, items)
+		s.p2pOfferClient.CloseIdleConnections()
+	case s.storage != nil:
+		res, err = s.sendBatchRelay(ctx, cfg, target, batchID, items)
+		s.relayClient.CloseIdleConnections()
+	default:
+		res, err = s.routeBatch(ctx, target, batchID, items)
+		if s.store != nil && ctx.Err() == nil && routeRejected(err) {
+			res, err = s.retryRoute(ctx, target, batchID, items)
+		}
 	}
 	cancelled := 0
 	for _, it := range items {
@@ -641,6 +690,10 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 		default:
 			if err == nil {
 				it.task.Finish(true)
+				continue
+			}
+			if s.storage != nil || s.direct != nil {
+				it.task.Fail(FriendlyError(err), nil)
 				continue
 			}
 			it.task.Fail(FriendlyError(err), func() {
@@ -737,44 +790,7 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 	case s.disableP2P:
 		reason = "本机已停用 P2P 直连"
 	default:
-		p2pItems := make([]p2p.SendItem, len(items))
-		for i, it := range items {
-			p2pItems[i] = p2p.SendItem{
-				Task:       it.task,
-				BatchID:    it.batchID,
-				BatchIndex: it.batchIndex,
-				BatchTotal: it.batchTotal,
-				Kind:       it.kind,
-				Filename:   it.filename,
-				MimeType:   it.mimeType,
-				Size:       it.size,
-				SyncSource: it.syncSource,
-				OpenBody: func() (io.ReadCloser, error) {
-					f, e := it.openBody()
-					if e != nil {
-						return nil, e
-					}
-					return struct {
-						io.Reader
-						io.Closer
-					}{it.task.Reader(ctx, f), f}, nil
-				},
-			}
-		}
-		p2pRes, err := p2p.SendBatch(ctx, p2p.SendBatchOptions{
-			Store:            s.store,
-			ServerURL:        cfg.ServerURL,
-			Token:            cfg.Token,
-			FromDeviceID:     cfg.DeviceID,
-			FromDeviceName:   cfg.DeviceName,
-			ToDeviceID:       target.DeviceID,
-			Items:            p2pItems,
-			HTTPClient:       s.p2pOfferClient,
-			STUNServers:      s.p2pSTUNServers,
-			IncludeLoopback:  s.p2pIncludeLoopback,
-			PunchTimeout:     s.p2pPunchTimeout,
-			OfferHTTPTimeout: s.p2pOfferTimeout,
-		})
+		p2pRes, err := s.sendP2P(ctx, cfg, target, items)
 		if err == nil {
 			return PushResult{
 				Mode:       protocol.ModeP2P,
@@ -956,8 +972,10 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 	t.Route(route)
 	ctx, cancel := t.Bind(ctx)
 	defer cancel()
-	stop := t.Sync(ctx, client, endpoint, token)
-	defer stop()
+	if endpoint != "" {
+		stop := t.Sync(ctx, client, endpoint, token)
+		defer stop()
+	}
 	var res PushResult
 	err := t.Wait(ctx)
 	if err == nil {
@@ -970,7 +988,8 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 		return PushResult{}, transfer.ErrCancelled
 	}
 	if err == nil {
-		t.Finish(true)
+		t.FinishUpload(transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID,
+			PeerConfirmed: res.Mode == protocol.ModeLAN || res.peerConfirmed})
 	} else if errors.Is(err, ErrDeliveryUnconfirmed) {
 		t.Fail(FriendlyError(err), nil)
 	}
@@ -1218,6 +1237,9 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 }
 
 func (s *Sender) pushRelayItem(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, maxThreads int) (PushResult, error) {
+	if s.storage != nil {
+		return s.pushStorage(ctx, cfg, target, item, maxThreads)
+	}
 	if target.Online && item.kind != protocol.KindText && item.size > 0 && item.openRange != nil && !s.legacyRelay.contains(cfg.ServerURL) {
 		u := relayUpload{sender: s, cfg: cfg, target: target, item: item, workers: NormalizeRelayMaxThreads(maxThreads), count: (item.size-1)/MultipartChunkSize + 1}
 		return u.send(ctx)
@@ -1249,6 +1271,9 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 		return PushResult{}, fmt.Errorf("build multipart init request: %w", err)
 	}
 	applyAirClipHeaders(initReq.Header, cfg, target, item)
+	if s.storage != nil {
+		initReq.Header.Set(permitHeader, item.permit)
+	}
 	initReq.Header.Set(protocol.HeaderChunkSize, strconv.FormatInt(chunkSize, 10))
 	initReq.Header.Set(protocol.HeaderChunkCount, strconv.Itoa(chunkCount))
 
@@ -1262,7 +1287,7 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 		apiErr := parseAPIError(initResp)
 		// Graceful backwards-compatibility fallback if an older v1.1 server lacks multipart endpoints.
 		var parsedErr *APIError
-		if errors.As(apiErr, &parsedErr) && parsedErr.StatusCode == http.StatusNotFound && parsedErr.Code == "" {
+		if s.storage == nil && errors.As(apiErr, &parsedErr) && parsedErr.StatusCode == http.StatusNotFound && parsedErr.Code == "" {
 			return s.doPush(ctx, cfg, target, baseURL+"/api/v1/relay/push", s.relayClient, item, false)
 		}
 		return PushResult{}, apiErr
@@ -1280,6 +1305,9 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 		}
 	}
 
+	if s.storage != nil && s.storage.onlineOnly && initParsed.Mode != protocol.ModeStream {
+		return PushResult{}, ErrStorageUnavailable
+	}
 	transferID := initParsed.TransferID
 	if initParsed.ChunkSize > 0 {
 		chunkSize = int64(initParsed.ChunkSize)
@@ -1332,7 +1360,7 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 						return
 					}
 					chunkErr = s.uploadMultipartChunk(mpCtx, cfg.Token, chunkURL, item, offset, length)
-					if chunkErr == nil {
+					if chunkErr == nil || s.storage != nil {
 						break
 					}
 					var apiErr *APIError
@@ -1442,6 +1470,9 @@ func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.
 		req.ContentLength = item.size
 	}
 	applyAirClipHeaders(req.Header, cfg, target, item)
+	if s.storage != nil {
+		req.Header.Set(permitHeader, item.permit)
+	}
 	return doDelivery(client, req, item.size, isLAN, "")
 }
 

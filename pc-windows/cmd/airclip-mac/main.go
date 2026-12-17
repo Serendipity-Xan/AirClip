@@ -1,4 +1,4 @@
-// Command airclip-mac handles LAN transfers and server control for the AppKit app.
+// Command airclip-mac handles desktop transfers and server control for the AppKit app.
 // Its only UI transport is a pair of inherited pipes. stdout is JSON lines.
 package main
 
@@ -30,6 +30,7 @@ import (
 const version = "1.6.0"
 
 type command struct {
+	StorageOffer                         string
 	Session                              uint64
 	ServerURL, Token                     string
 	Address                              *string
@@ -54,13 +55,18 @@ type command struct {
 type event map[string]any
 
 type bridge struct {
-	mu  sync.Mutex
-	out *json.Encoder
+	transferSequence uint64
+	mu               sync.Mutex
+	out              *json.Encoder
 }
 
 func (b *bridge) emit(e event) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if e["event"] == "transfer" {
+		b.transferSequence++
+		e["transferSequence"] = b.transferSequence
+	}
 	return b.out.Encode(e)
 }
 func (b *bridge) notice(kind, msg string) { _ = b.emit(event{"event": kind, "message": msg}) }
@@ -158,6 +164,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		cancel() // unblock pending clipboard reads before closing HTTP
 		app.peerMu.Lock()
 		app.cancelWaitLocked("")
+		app.clearInvitesLocked()
 		app.peerMu.Unlock()
 		if responder != nil {
 			_ = responder.Close()
@@ -194,6 +201,12 @@ func run(home string, input io.Reader, b *bridge) error {
 			app.send(req)
 		case "pause", "resume", "cancel":
 			app.control(req)
+		case "refreshRelay", "revokeRelay":
+			app.relayCommand(req)
+		case "receiveRelay", "ignoreRelay":
+			app.chooseRelay(req)
+		case "storeWait":
+			app.storeWait(req)
 		case "cancelWait":
 			app.cancelWait(req.ID)
 		case "limits", "clean":
@@ -237,6 +250,9 @@ type engine struct {
 	ctx               context.Context
 	store             *config.Store
 	server            *lan.Server
+	receiver          *macReceiver
+	stunServers       []string // nil uses production defaults, tests inject an empty list
+	includeLoopback   bool
 	refresh           chan struct{}
 	peerMu            sync.Mutex
 	peers, discovered map[string]protocol.DeviceInfo
@@ -250,6 +266,7 @@ type engine struct {
 	sending           bool
 	taskMu            sync.Mutex
 	active            map[string]*tracking
+	stored            map[string]storedItem // awaiting a peer receipt; no live task or polling
 	monitor           *time.Timer
 	readMu            sync.Mutex
 	seq               uint64
@@ -269,7 +286,8 @@ func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
 		GetConfig: a.store.Get, OnDelivered: a.delivered, OnPublished: a.published, OnDuplicate: a.duplicate, BatchActive: a.batchActive,
 	})
 	a.store.OnChange(agg.GroupChanged)
-	return &macReceiver{agg, a}
+	a.receiver = &macReceiver{agg, a}
+	return a.receiver
 }
 
 func (a *engine) state() {
@@ -413,13 +431,26 @@ func retryTypeMatches(req command) bool {
 }
 
 func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
-	initiallyBlocked := a.lanConfig().Allowed(p.DeviceID) == 0
+	a.dispatchSendLocked(a.ctx, req, p, sender.New(a.lanConfig, a.store), protocol.ModeLAN)
+}
+
+func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol.DeviceInfo, s *sender.Sender, route string) {
+	endpoint := a.store.Network().ServerURL
+	initiallyBlocked := route == protocol.ModeLAN && a.lanConfig().Allowed(p.DeviceID) == 0
 	a.sending = true
 	a.workers.Add(1)
 	go func() {
 		defer a.workers.Done()
+		if offer := s.OnDirectUnavailable; offer != nil {
+			s.OnDirectUnavailable = func(prompt context.Context) *sender.Sender {
+				next := offer(prompt)
+				if next != nil {
+					route = protocol.ModeOffline
+				}
+				return next
+			}
+		}
 		a.notice("status", "正在发送至 "+p.DisplayName()+"…")
-		s := sender.New(a.lanConfig, a.store)
 		var count int
 		original := make(map[string]string)
 		s.OnTask = func(t *transfer.Task, kind, path string) {
@@ -427,7 +458,7 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 			if src, ok := original[path]; ok {
 				path = src
 			}
-			a.track(transferID(), t, p.DeviceID, kind, path)
+			a.register(transferID(), &tracking{task: t, target: p.DeviceID, kind: kind, path: path, queued: req.Op == "pull", endpoint: endpoint})
 			if count == 1 && req.ID != "" {
 				_ = a.emit(event{"event": "retried", "id": req.ID})
 			}
@@ -447,26 +478,26 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 					err = errors.New("无法读取文件")
 				}
 			} else {
-				paths, cleanup, err = prepareSelection(a.ctx, req.Paths, a.stage, req.approved)
+				paths, cleanup, err = prepareSelection(ctx, req.Paths, a.stage, req.approved)
 				for i, path := range paths {
 					if path != req.Paths[i] {
 						original[path] = req.Paths[i]
 					}
 				}
 			}
-			if err == nil && a.ctx.Err() != nil {
-				err = a.ctx.Err()
+			if err == nil && ctx.Err() != nil {
+				err = ctx.Err()
 			}
 			if err == nil {
-				res, err = s.SendSelectedFiles(a.ctx, p, paths, protocol.SyncSourceShare, req.approved)
+				res, err = s.SendSelectedFiles(ctx, p, paths, protocol.SyncSourceShare, req.approved)
 			}
 			if cleanup != nil && cleanup() != nil {
 				defer a.notice("error", "临时 ZIP 未能清除，请稍后在存储设置中清理旧缓存。")
 			}
 		case "text":
-			res, err = s.SendText(a.ctx, p, req.Text, protocol.SyncSourceClipboard)
+			res, err = s.SendText(ctx, p, req.Text, protocol.SyncSourceClipboard)
 		case "image":
-			res, err = s.SendImageBytes(a.ctx, p, "", req.PNG, protocol.SyncSourceClipboard)
+			res, err = s.SendImageBytes(ctx, p, "", req.PNG, protocol.SyncSourceClipboard)
 		default:
 			err = errors.New("没有可发送的内容")
 		}
@@ -490,12 +521,26 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 				msg = errSelectionChanged.Error()
 			}
 			a.rejected(req, p.DisplayName(), msg)
-		case errors.Is(err, sender.ErrNoAllowedRoute):
-			a.notice("error", blockedRoute)
 		case errors.Is(err, sender.ErrDeliveryUnconfirmed):
 			a.notice("error", sender.ErrDeliveryUnconfirmed.Error())
+		case route == protocol.ModeStream && err != nil:
+			a.notice("error", "手机请求的在线传输未完成，未转入离线暂存，请检查手机连接和服务器版本")
+		case errors.Is(err, sender.ErrStorageDenied):
+			a.notice("error", sender.ErrStorageDenied.Error())
+		case errors.Is(err, sender.ErrStorageUnavailable) && count == 1:
+			a.notice("error", sender.ErrStorageUnavailable.Error())
+		case route == protocol.ModeP2P && err != nil:
+			a.notice("error", directFailure)
+		case route == protocol.ModeOffline && err != nil:
+			a.notice("error", storageFailure)
+		case errors.Is(err, sender.ErrNoAllowedRoute):
+			a.notice("error", blockedRoute)
 		case err != nil:
 			a.notice("error", sendFailure)
+		case res.Mode == protocol.ModeOffline:
+			a.notice("status", "有内容已由服务器暂存，等待对端接收")
+		case res.Mode == protocol.ModeStream:
+			a.notice("status", "中转传输结束，请查看各项交付结果")
 		case res.Count < count:
 			a.notice("status", fmt.Sprintf("已发送 %d 项，取消 %d 项", res.Count, count-res.Count))
 		default:

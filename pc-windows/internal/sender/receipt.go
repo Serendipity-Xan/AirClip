@@ -1,11 +1,13 @@
 package sender
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
 
 	"airclip/pc-windows/internal/protocol"
@@ -14,6 +16,34 @@ import (
 // ErrDeliveryUnconfirmed means the peer may already have committed the data.
 // Do not replay the request over another route or treat it as a success.
 var ErrDeliveryUnconfirmed = errors.New("未收到有效的传输回执，请先确认对方是否已接收，避免重复发送")
+
+// encoding/json accepts repeated keys and case-insensitive field aliases.
+// Do not allow a later field to turn a negative receipt into a confirmation.
+func uniqueReceiptFields(body []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(body))
+	open, err := d.Token()
+	if err != nil || open != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		tok, err := d.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return false
+		}
+		key = strings.ToLower(key)
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil {
+			return false
+		}
+	}
+	return true
+}
 
 // Both v1 push and multipart complete can commit a transfer. A transport
 // failure after the POST was written is as ambiguous as a damaged reply.
@@ -44,23 +74,30 @@ func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, tr
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return PushResult{}, ErrDeliveryUnconfirmed
 	default:
-		return PushResult{}, parseAPIError(resp)
+		apiErr := parseAPIError(resp)
+		var api *APIError
+		if !lan && resp.StatusCode == http.StatusGatewayTimeout && errors.As(apiErr, &api) && api.Code == "DELIVERY_UNCONFIRMED" {
+			return PushResult{}, ErrDeliveryUnconfirmed
+		}
+		return PushResult{}, apiErr
 	}
 
 	// Missing/null bytes must not silently confirm an empty file. Read one
 	// bounded JSON value in full, including any trailing data or read error.
 	var receipt struct {
 		OK         bool   `json:"ok"`
+		Delivered  bool   `json:"delivered"`
 		Bytes      *int64 `json:"bytes"`
 		Mode       string `json:"mode"`
 		TransferID string `json:"transfer_id"`
 	}
 	const limit = 64 << 10
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(body) > limit || json.Unmarshal(body, &receipt) != nil || !receipt.OK ||
+	if err != nil || len(body) > limit || json.Unmarshal(body, &receipt) != nil || !uniqueReceiptFields(body) || !receipt.OK ||
 		receipt.Bytes == nil || *receipt.Bytes < 0 || (size >= 0 && *receipt.Bytes != size) ||
 		(receipt.Mode != "" && receipt.Mode != mode) || (transferID != "" && receipt.TransferID != transferID) {
 		return PushResult{}, ErrDeliveryUnconfirmed
 	}
-	return PushResult{Mode: mode, TransferID: receipt.TransferID, Bytes: *receipt.Bytes}, nil
+	return PushResult{Mode: mode, TransferID: receipt.TransferID, Bytes: *receipt.Bytes,
+		peerConfirmed: mode == protocol.ModeStream && receipt.Mode == protocol.ModeStream && receipt.Delivered}, nil
 }

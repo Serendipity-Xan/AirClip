@@ -179,11 +179,13 @@ func (a *engine) publishDevices(c config.Config) {
 		serverOnline := a.netState.devices[id].Online
 		r := c.Routes[id]
 		mask, reason := c.Allowed(id)&config.Local, ""
-		if mask == 0 && !hidden {
+		direct := a.directAvailableLocked(c, id)
+		storage := canStore(c, id)
+		if mask == 0 && !hidden && !storage && !direct {
 			reason = blockedRoute
 		}
 		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform,
-			"mask": mask, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
+			"mask": mask, "canDirect": direct, "canStore": storage, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
 			"lanOnline": online, "serverOnline": serverOnline, "pending": r.Pending(), "conflict": r.Conflict, "address": r.Address,
 			"alias": c.Aliases[id], "online": online || serverOnline, "hidden": hidden, "keep": c.Pinned[id]})
 		if online && !hidden {
@@ -194,6 +196,10 @@ func (a *engine) publishDevices(c config.Config) {
 		}
 	}
 	_ = a.emit(event{"event": "devices", "devices": rows, "target": c.DefaultTargetID})
+	a.pruneInvitesLocked(c)
+	if a.waiting != nil {
+		a.refreshOfferLocked(a.waiting, c, false)
+	}
 }
 
 func (a *engine) deviceCommand(req command) error {

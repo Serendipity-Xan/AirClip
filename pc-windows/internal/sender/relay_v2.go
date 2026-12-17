@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"airclip/pc-windows/internal/config"
@@ -58,6 +59,7 @@ type relayUpload struct {
 	count, next       int64
 	id                string
 	attempted, legacy bool
+	submitted         *atomic.Uint32 // Written PUTs in the final receiver window, low bit is the last chunk.
 	lastProgress      time.Time
 	stallTimeout      time.Duration
 	// A successful PUT stays on this server until ACK or session expiry.
@@ -65,11 +67,10 @@ type relayUpload struct {
 	stored map[int64]bool
 }
 
-func (u relayUpload) send(parent context.Context) (PushResult, error) {
+func (u *relayUpload) watch(parent context.Context) (context.Context, context.CancelCauseFunc) {
 	// Stop the control loop too, even while paused in Task.Wait or while a
 	// slow request is in flight. Every new request independently checks policy.
 	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
 	go func() {
 		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
@@ -85,6 +86,39 @@ func (u relayUpload) send(parent context.Context) (PushResult, error) {
 			}
 		}
 	}()
+	return ctx, cancel
+}
+
+// The caller has already bound the task and started controls after permit
+// issuance. Resume only in this live session. Never install a retry closure.
+func (u *relayUpload) runAuthorized(parent context.Context) (PushResult, error) {
+	ctx, cancel := u.watch(parent)
+	defer cancel(nil)
+	u.submitted = new(atomic.Uint32)
+	res, err := u.run(ctx)
+	if err == nil || u.legacy {
+		return res, err
+	}
+	if u.item.task.State() == transfer.Cancelled {
+		u.discard()
+		return PushResult{}, transfer.ErrCancelled
+	}
+	// Only a complete set of written chunks could have committed. Anything
+	// preceding the final window must already be ACKed to schedule its tail.
+	remaining := u.count - u.next
+	if remaining <= relayWindow && u.submitted.Load()&((1<<remaining)-1) == (1<<remaining)-1 {
+		return PushResult{}, ErrDeliveryUnconfirmed
+	}
+	if !u.allowed() || errors.Is(context.Cause(ctx), errRelayChanged) {
+		return PushResult{}, ErrStorageDenied
+	}
+	u.discard()
+	return PushResult{}, err
+}
+
+func (u relayUpload) send(parent context.Context) (PushResult, error) {
+	ctx, cancel := u.watch(parent)
+	defer cancel(nil)
 	endpoint := strings.TrimRight(u.cfg.ServerURL, "/") + "/api/v1/relay/control"
 	res, err := u.item.controlled(ctx, u.sender.relayClient, endpoint, u.cfg.Token, protocol.ModeStream, u.run)
 	t := u.item.task
@@ -194,9 +228,18 @@ func (u *relayUpload) run(ctx context.Context) (PushResult, error) {
 		if u.id == "" {
 			state, err = u.request(ctx, http.MethodPost, "init", nil)
 			u.attempted = true
+			if u.sender.storage != nil && err != nil {
+				// An ambiguous init might already have consumed its permit.
+				return PushResult{}, err
+			}
 			if err == nil && state.Mode == "legacy" {
 				if !u.allowed() {
 					return PushResult{}, errRelayChanged
+				}
+				if u.sender.storage != nil {
+					if err := u.item.task.Wait(ctx); err != nil {
+						return PushResult{}, err
+					}
 				}
 				u.legacy = true
 				return u.sender.pushRelayLegacy(ctx, u.cfg, u.target, u.item, u.workers)
@@ -216,7 +259,7 @@ func (u *relayUpload) run(ctx context.Context) (PushResult, error) {
 			err = u.stream(ctx)
 		}
 		if err == nil {
-			return PushResult{TransferID: u.id, Mode: protocol.ModeStream, Bytes: u.item.size}, nil
+			return PushResult{TransferID: u.id, Mode: protocol.ModeStream, Bytes: u.item.size, peerConfirmed: true}, nil
 		}
 		if !errors.Is(err, errRelayTransient) || time.Since(u.lastProgress) >= u.stallTimeout {
 			return PushResult{}, err

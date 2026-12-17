@@ -240,7 +240,8 @@ func TestFilePullDuplicateAndShutdown(t *testing.T) {
 
 func TestPairLinkNotRetainedInTransfer(t *testing.T) {
 	a, out := testEngine(t)
-	meta := protocol.TransferMeta{Kind: protocol.KindText, BatchID: transferID(), TransferID: transferID(), BatchTotal: 1}
+	g := a.store.Get().GroupGeneration
+	meta := protocol.TransferMeta{Kind: protocol.KindText, FromDeviceID: "phone", GroupGeneration: &g, BatchID: transferID(), TransferID: transferID(), BatchTotal: 1}
 	job := transfer.Incoming(meta)
 	a.track(meta.TransferID, job, "phone", meta.Kind, "")
 	out.phase(t, "running")

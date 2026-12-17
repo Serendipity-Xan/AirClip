@@ -52,8 +52,17 @@ type CachedFileIngestor interface {
 // TransferObserver is optional. Native clients can bind controls to an
 // individual transfer and reject requests authenticated before a group switch.
 type TransferObserver interface {
-	OnIncoming(meta protocol.TransferMeta, task *transfer.Task, group string) bool
+	OnIncoming(meta protocol.TransferMeta, group string) *transfer.Task
 	OnClipboardSent(peer, kind string, size int, err error)
+}
+
+// Register only after native admission. A rejected task with a reused wire
+// key must never temporarily replace the current receiver's control binding.
+func (s *Server) incoming(meta protocol.TransferMeta, group string) *transfer.Task {
+	if obs, ok := s.ingestor.(TransferObserver); ok {
+		return obs.OnIncoming(meta, group)
+	}
+	return transfer.Incoming(meta)
 }
 
 type tunedTCPListener struct {
@@ -445,10 +454,8 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		meta.Size = r.ContentLength
 	}
 	meta.TransferID = "lan_" + randomHex(16)
-	task := transfer.Incoming(meta)
-	if obs, ok := s.ingestor.(TransferObserver); ok && !obs.OnIncoming(meta, task, cfg.Token) {
-		task.Finish(false)
-		task.Release()
+	task := s.incoming(meta, cfg.Token)
+	if task == nil {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
@@ -616,10 +623,8 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 
 	transferID := "lanmp_" + randomHex(16)
 	meta.TransferID = transferID
-	task := transfer.Incoming(meta)
-	if obs, ok := s.ingestor.(TransferObserver); ok && !obs.OnIncoming(meta, task, cfg.Token) {
-		task.Finish(false)
-		task.Release()
+	task := s.incoming(meta, cfg.Token)
+	if task == nil {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}

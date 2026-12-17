@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -58,6 +59,9 @@ type Options struct {
 	Ingestor           TransferIngestor
 	GetClipboard       func(string, bool, config.Config) protocol.ClipboardSnapshot
 	OnStatusChange     func(Status)
+	OnRelayCommitted   func(protocol.TransferMeta)                                                          // Only NewSessionClient, after welcome.
+	OnClipboardPull    func(context.Context, string, config.Config, func() bool) protocol.ClipboardSnapshot // Session-only Android request.
+	OnClipboardSent    func(peer, kind string, size int, err error)                                         // One result per attempted live text/image response.
 	Logf               func(format string, args ...any)
 	P2PSTUNServers     []string      // nil uses p2p.DefaultSTUNServers; empty non-nil skips STUN (tests)
 	P2PIncludeLoopback bool          // for local loopback tests only
@@ -68,15 +72,20 @@ type Options struct {
 // and streaming relay pulls / offline acks.
 type Client struct {
 	controlOnly bool
+	allowDirect func(config.Config, string) bool
+	allowRelay  func(config.Config, protocol.TransferMeta) bool
+	onInvite    func(protocol.TransferMeta)
 	readTimeout time.Duration
 	lanInterval time.Duration
 	opts        Options
 	httpClient  *http.Client
 
-	mu            sync.RWMutex
-	status        Status
-	inFlightPull  map[string]*relayPull // nil marks a legacy v1 pull
-	completedPull map[string]time.Time
+	mu                sync.RWMutex
+	status            Status
+	inFlightPull      map[string]*relayPull // nil marks a legacy v1 pull
+	completedPull     map[string]time.Time
+	clipboardRequests map[string]time.Time // accepted IDs survive WS reconnects
+	clipboardSlots    chan struct{}
 
 	reconfigCh chan struct{}
 	cancelRun  context.CancelFunc
@@ -120,6 +129,16 @@ func NewClient(opts Options) *Client {
 func NewControlClient(opts Options) *Client {
 	c := NewClient(opts)
 	c.controlOnly = true
+	return c
+}
+
+// NewDirectClient keeps the presence-only allowlist, adding authenticated
+// direct offers after welcome. No pending, pull, clipboard or relay handlers.
+func NewDirectClient(opts Options, allow func(config.Config, string) bool) *Client {
+	c := NewControlClient(opts)
+	if opts.Store != nil && opts.Ingestor != nil {
+		c.allowDirect = allow
+	}
 	return c
 }
 
@@ -334,7 +353,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+cfg.Token)
-	if !c.controlOnly {
+	if !c.controlOnly || c.allowRelay != nil {
 		headers.Set("X-AirClip-Relay", "2")
 	}
 
@@ -391,16 +410,17 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 		return false, fmt.Errorf("send hello: %w", err)
 	}
 
-	// Periodic LAN IP change watcher (every 15s).
-	lanCtx, lanCancel := context.WithCancel(ctx)
-	defer lanCancel()
+	// Clipboard requests and the LAN watcher expire with this socket, even
+	// while runSession is waiting for the watcher to shut down.
+	socketCtx, cancelSocket := context.WithCancel(ctx)
+	defer cancelSocket()
 	lanWG.Go(func() {
 		lastAddrs := append([]string(nil), initialLAN...)
 		ticker := time.NewTicker(c.lanInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-lanCtx.Done():
+			case <-socketCtx.Done():
 				return
 			case <-ticker.C:
 				curr := c.opts.GetLANAddrs()
@@ -437,15 +457,30 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			return connected, err
 		}
 		if c.controlOnly {
-			// Only decode presence. In particular, a welcome may carry pending
-			// transfers. Never dispatch any field to the data handlers below.
+			// Keep presence independent of optional payloads. Only an explicit
+			// session can inspect invitations, never pull them from this loop.
 			var msg struct {
-				Type    string                `json:"type"`
-				Devices []protocol.DeviceInfo `json:"devices"`
+				Type         string                `json:"type"`
+				Devices      []protocol.DeviceInfo `json:"devices"`
+				SessionID    string                `json:"session_id"`
+				RequestID    string                `json:"request_id"`
+				ToDeviceID   string                `json:"to_device_id"`
+				FromDeviceID string                `json:"from_device_id"`
+				Candidates   []string              `json:"candidates"`
 			}
-			if json.Unmarshal(payload, &msg) == nil && (msg.Type == "welcome" || connected && msg.Type == "devices_updated") {
+			if json.Unmarshal(payload, &msg) != nil {
+				continue
+			}
+			if msg.Type == "welcome" || connected && msg.Type == "devices_updated" {
 				connected = true
 				c.publishDevices(cfg.DeviceID, msg.Devices)
+			}
+			if connected && c.allowRelay != nil && (msg.Type == "welcome" || msg.Type == "incoming_transfer" || msg.Type == "relay_committed") {
+				c.sessionMessage(cfg, payload)
+			} else if connected && msg.Type == "clipboard_pull_request" && c.clipboardSlots != nil && (msg.ToDeviceID == "" || msg.ToDeviceID == cfg.DeviceID) {
+				c.requestClipboard(socketCtx, cfg, msg.RequestID, msg.FromDeviceID)
+			} else if connected && msg.Type == "p2p_offer" && msg.SessionID != "" && len(msg.Candidates) > 0 && c.allowDirect != nil && c.allowDirect(cfg, msg.FromDeviceID) {
+				c.answerDirect(clientCtx, cfg, protocol.WSServerMessage{SessionID: msg.SessionID, FromDeviceID: msg.FromDeviceID, Candidates: msg.Candidates}, writeJSON)
 			}
 			continue
 		}
@@ -485,47 +520,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 
 		case "p2p_offer":
 			if msg.SessionID != "" {
-				sessionID := msg.SessionID
-				fromID := msg.FromDeviceID
-				// Check file permissions after the encrypted FILE_START can carry
-				// a more recent policy. This offer alone admits no file data.
-				if fromID == "" || fromID == cfg.DeviceID || c.opts.GetConfig().Disconnect {
-					continue
-				}
-				remoteCandidates := append([]string(nil), msg.Candidates...)
-				generation := cfg.GroupGeneration
-				c.wg.Add(1)
-				go func() {
-					defer c.wg.Done()
-					err := p2p.HandleOffer(clientCtx, p2p.OfferOptions{
-						Store:            c.opts.Store,
-						GetConfig:        c.opts.GetConfig,
-						SessionID:        sessionID,
-						Token:            cfg.Token,
-						FromDeviceID:     fromID,
-						GroupGeneration:  &generation,
-						RemoteCandidates: remoteCandidates,
-						SendAnswer: func(sid string, candidates []string) error {
-							if candidates == nil {
-								candidates = []string{}
-							}
-							return writeJSON(protocol.WSP2PAnswer{
-								Type:       "p2p_answer",
-								SessionID:  sid,
-								Candidates: candidates,
-							})
-						},
-						ControlURL:      strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/control",
-						Ingestor:        c.opts.Ingestor,
-						STUNServers:     c.opts.P2PSTUNServers,
-						IncludeLoopback: c.opts.P2PIncludeLoopback,
-						PunchTimeout:    c.opts.P2PPunchTimeout,
-						Logf:            c.opts.Logf,
-					})
-					if err != nil && clientCtx.Err() == nil {
-						c.logf("p2p responder session %s ended: %v", sessionID, err)
-					}
-				}()
+				c.answerDirect(clientCtx, cfg, msg, writeJSON)
 			}
 
 		case "clipboard_pull_request":
@@ -766,11 +761,43 @@ func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Conf
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	if err := c.postClipboard(reqCtx, cfg, requestID, snap, nil); err != nil {
+		c.logf("post clipboard pull response %s failed: %v", requestID, err)
+	}
+}
+
+// Keep bytes.Reader's WriteTo and automatic HTTP replay off the session path.
+// RoundTrip may return a response while the transport is still reading.
+type clipboardBody struct {
+	src      *bytes.Reader
+	allowed  func() bool
+	complete atomic.Bool
+}
+
+func (b *clipboardBody) Read(p []byte) (int, error) {
+	if b.src == nil || !b.allowed() {
+		b.src = nil
+		return 0, errors.New("剪贴板回传授权已失效")
+	}
+	n, err := b.src.Read(p[:min(len(p), 32<<10)])
+	if b.src.Len() == 0 {
+		b.complete.Store(true)
+	}
+	return n, err
+}
+
+func (c *Client) postClipboard(ctx context.Context, cfg config.Config, requestID string, snap protocol.ClipboardSnapshot, allowed func() bool) error {
 	postURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/clipboard/pull/" + url.PathEscape(requestID)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, postURL, bytes.NewReader(snap.Body))
+	src := bytes.NewReader(snap.Body)
+	var body io.Reader = src
+	var guarded *clipboardBody
+	if allowed != nil && len(snap.Body) != 0 {
+		guarded = &clipboardBody{src: src, allowed: allowed}
+		body = guarded
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, postURL, body)
 	if err != nil {
-		c.logf("build clipboard pull response %s: %v", requestID, err)
-		return
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	req.Header.Set(protocol.HeaderKind, snap.Kind)
@@ -788,12 +815,78 @@ func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Conf
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.logf("post clipboard pull response %s failed: %v", requestID, err)
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("剪贴板回传未确认：HTTP %d", resp.StatusCode)
+	}
+	if guarded != nil && !guarded.complete.Load() {
+		return errors.New("剪贴板回传正文未完整读取")
+	}
+	if c.clipboardSlots != nil {
+		var ack struct {
+			OK bool `json:"ok"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&ack) != nil || !ack.OK {
+			return errors.New("剪贴板回传未确认")
+		}
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	}
+	return nil
+}
+
+func (c *Client) answerDirect(clientCtx context.Context, cfg config.Config, msg protocol.WSServerMessage, writeJSON func(any) error) {
+	sessionID := msg.SessionID
+	fromID := msg.FromDeviceID
+	// Check file permissions after the encrypted FILE_START can carry
+	// a more recent policy. This offer alone admits no file data.
+	if fromID == "" || fromID == cfg.DeviceID || c.opts.GetConfig().Disconnect {
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		c.logf("post clipboard pull response %s status %d", requestID, resp.StatusCode)
-	}
+	remoteCandidates := append([]string(nil), msg.Candidates...)
+	generation := cfg.GroupGeneration
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		getConfig := c.opts.GetConfig
+		if c.allowDirect != nil {
+			if !c.allowDirect(cfg, fromID) {
+				return
+			}
+			getConfig = c.opts.Store.Network
+		}
+		err := p2p.HandleOffer(clientCtx, p2p.OfferOptions{
+			Store:            c.opts.Store,
+			GetConfig:        getConfig,
+			SessionID:        sessionID,
+			Token:            cfg.Token,
+			FromDeviceID:     fromID,
+			GroupGeneration:  &generation,
+			RemoteCandidates: remoteCandidates,
+			SendAnswer: func(sid string, candidates []string) error {
+				if c.allowDirect != nil && !c.allowDirect(cfg, fromID) {
+					return context.Canceled
+				}
+				if candidates == nil {
+					candidates = []string{}
+				}
+				return writeJSON(protocol.WSP2PAnswer{
+					Type:       "p2p_answer",
+					SessionID:  sid,
+					Candidates: candidates,
+				})
+			},
+			ControlURL:      strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/relay/control",
+			Ingestor:        c.opts.Ingestor,
+			STUNServers:     c.opts.P2PSTUNServers,
+			IncludeLoopback: c.opts.P2PIncludeLoopback,
+			PunchTimeout:    c.opts.P2PPunchTimeout,
+			Logf:            c.opts.Logf,
+		})
+		if err != nil && clientCtx.Err() == nil {
+			c.logf("p2p responder session %s ended: %v", sessionID, err)
+		}
+	}()
 }

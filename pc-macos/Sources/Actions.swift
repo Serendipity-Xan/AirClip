@@ -30,19 +30,32 @@ extension AppDelegate {
                 send(paths, to: devices.selected)
             }
             if !changed { return }
+        case "relayInvites", "relayOutgoing":
+            guard let network = networkInfo, network.connected == true, network.disconnected != true,
+                  let session = network.session, event.session == session,
+                  event.groupEpoch == core.groupEpoch, network.groupEpoch == core.groupEpoch else { return }
+            if event.event == "relayOutgoing" {
+                setOutgoing(event.outgoing?.filter { !$0.id.isEmpty && !$0.target.isEmpty && !$0.expired })
+                break
+            }
+            let items = (event.items ?? []).filter { !$0.id.isEmpty && !$0.target.isEmpty }
+            guard items != relayInvites else { return }
+            let notify = hasNewOnlineInvite(in: items)
+            relayInvites = items
+            if notify {
+                notifications.invitation(background: inBackground)
+            }
         case "waiting":
             waitID = event.id ?? ""
             waitTarget = event.target ?? ""
-            if waitID.isEmpty {
-                waitPanel.hide()
-            } else if let deadline = event.deadlineMs {
-                let name = devices.peer(waitTarget)?.name ?? "设备"
-                waitPanel.show(target: "\(name) · \(waitTarget.suffix(6))", count: event.total ?? 0, deadlineMs: deadline)
-            }
+            waitPanel.show(event, name: devices.peer(waitTarget)?.name ?? "设备")
         case "retried", "retryRejected":
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
         case "pairQR", "pairURI": handlePairing(event, board: board); return
         case "paired":
+            waitPanel.hide()
+            waitID = ""
+            waitTarget = ""
             resetNetworkInfo(pairing: true)
             launchFiles = nil
             zone.stop()
@@ -59,6 +72,7 @@ extension AppDelegate {
             if let ids = event.ids, !ids.isEmpty {
                 if event.auto == false {
                     // No pasteboard write was requested for this delivery.
+                    guard journal.canPublish(ids: ids) else { return }
                     if let record = journal.published(ids: ids, success: true).first { announce(record) }
                 } else if event.event == "status" { return }
             }
@@ -79,8 +93,9 @@ extension AppDelegate {
             }
             return
         case "publish":
-            let copied = Clipboard.publish(event, board: board ?? .general)
             let ids = event.ids ?? []
+            guard ids.isEmpty || journal.canPublish(ids: ids) else { return }
+            let copied = Clipboard.publish(event, board: board ?? .general)
             let finished = journal.published(ids: ids, success: copied)
             // One notification for an atomic delivery. Live items are handled
             // when their terminal transfer events provide the actual paths/text.
@@ -94,6 +109,22 @@ extension AppDelegate {
         default: return
         }
         render()
+    }
+
+    // Expiry rotates action IDs across batches. Even a single item's local
+    // batch stays fixed for its lifetime. Use this identity only for notices.
+    func hasNewOnlineInvite(in items: [RelayItem]) -> Bool {
+        struct Key: Hashable {
+            let batch, target: String
+            let index: Int
+        }
+        func key(_ item: RelayItem) -> Key? {
+            guard item.route != "offline" else { return nil }
+            let batch = item.batch ?? ""
+            return Key(batch: batch.isEmpty ? item.id : batch, target: item.target, index: item.index ?? 0)
+        }
+        let previous = Set(relayInvites.compactMap(key))
+        return items.lazy.compactMap(key).contains { !previous.contains($0) }
     }
 
     private func announce(_ record: Record) {
@@ -120,7 +151,7 @@ extension AppDelegate {
         }
         let panel = NSAlert()
         panel.messageText = "仅限新手机 · 扫码配对"
-        panel.informativeText = "请在新手机的 AirClip 中选择扫码配对。Mac 目前通过局域网传输内容。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入已有设备的配对链接。\n\n二维码含密钥，请勿分享。通道策略允许且未隐藏的同组设备可按需获取剪贴板文本、截图和已复制的普通文件（含多选）。"
+        panel.informativeText = "请在新手机的 AirClip 中选择扫码配对。Mac 优先通过局域网直连，策略允许时可尝试 P2P 直连。主动选择公网暂存将上传本批内容，在线优先中转，离线暂存。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入已有设备的配对链接。\n\n二维码含密钥，请勿分享。通道策略允许且未隐藏的同组设备可按需获取剪贴板文本、截图和已复制的普通文件（含多选）。"
         let image = NSImageView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
         image.image = qr
         image.imageScaling = .scaleProportionallyUpOrDown
@@ -299,7 +330,7 @@ extension AppDelegate {
         let revision = journal.revision
         let panel = NSAlert()
         panel.messageText = "清空传输记录？"
-        panel.informativeText = "仅清除已结束任务的本机记录。所有原文件、已接收文件和正在传输的任务都会保留。"
+        panel.informativeText = "仅清除已结束任务的本机记录。原文件、已接收文件、进行中的任务和服务器暂存内容都会保留。"
         panel.addButton(withTitle: "取消")
         panel.addButton(withTitle: "清空记录")
         panel.beginSheetModal(for: window) { [weak self] result in

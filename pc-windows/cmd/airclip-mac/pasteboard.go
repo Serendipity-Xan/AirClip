@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -110,15 +111,38 @@ func (a *engine) snapshot(peer string, local bool) protocol.ClipboardSnapshot {
 }
 
 func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Config) protocol.ClipboardSnapshot {
+	if !local {
+		return protocol.ClipboardSnapshot{Kind: "error", Message: "无法确认请求来源"}
+	}
+	return a.readSnapshot(a.ctx, nil, peer, auth, nil)
+}
+
+// A LAN request is authenticated by its handler. Internet requests must also
+// originate from an active, registered phone on the exact socket session.
+func (a *engine) readSnapshot(ctx, session context.Context, peer string, auth config.Config, pending func() bool) protocol.ClipboardSnapshot {
+	local := session == nil
 	fail := func(msg string) protocol.ClipboardSnapshot {
 		return protocol.ClipboardSnapshot{Kind: "error", Message: msg}
 	}
-	if !local || auth.Token == "" || !canReadClipboard(auth, peer) {
+	if auth.Token == "" || local && !canReadClipboard(auth, peer) {
 		return fail("设备不可用或未启用局域网通道，无法拉取剪贴板")
 	}
+	var routes int
 	valid := func() bool {
-		c := a.store.Get()
-		return a.ctx.Err() == nil && auth.Token == c.Token && auth.GroupGeneration == c.GroupGeneration && canReadClipboard(c, peer)
+		c := a.store.Network()
+		if ctx.Err() != nil || a.ctx.Err() != nil || auth.Token != c.Token || auth.GroupGeneration != c.GroupGeneration || auth.DeviceID != c.DeviceID {
+			return false
+		}
+		if local {
+			return canReadClipboard(c, peer)
+		}
+		n := &a.netState
+		p := n.devices[peer]
+		mask := c.Allowed(peer) & (config.Direct | config.Relay)
+		if routes == 0 {
+			routes = mask
+		}
+		return n.ctx == session && session.Err() == nil && n.connected && c.ServerURL != "" && auth.ServerURL == c.ServerURL && otherDevice(&c, peer) && !c.Hidden(peer) && p.DeviceID == peer && p.Platform == "android" && c.Routes[peer].Conflict == 0 && mask != 0 && mask == routes && (mask&config.Relay != 0 || p.Online)
 	}
 	// Discovery supplies a pinned response destination. A request header alone
 	// is insufficient to enable reading Finder selections.
@@ -130,6 +154,9 @@ func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Conf
 	epoch := a.discoveryEpoch
 	requester, live := a.livePeerLocked(peer)
 	allowFiles := live && requester.DeviceID == peer && requester.LANCertFP != "" && len(requester.LANAddrs) != 0
+	if !local {
+		allowFiles = a.netState.devices[peer].Online
+	}
 	a.readMu.Lock()
 	if len(a.pending) >= 4 {
 		a.readMu.Unlock()
@@ -148,7 +175,7 @@ func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Conf
 		return fail("无法读取剪贴板")
 	}
 	select {
-	case <-a.ctx.Done():
+	case <-ctx.Done():
 		return fail("应用已退出")
 	case <-time.After(5 * time.Second):
 		return fail("读取剪贴板超时")
@@ -156,13 +183,16 @@ func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Conf
 		// A stale native reply must not trigger even a filesystem probe. File
 		// checks may block, so recheck under peerMu again before queuing.
 		a.peerMu.Lock()
-		current := epoch == a.discoveryEpoch && valid()
+		current := (!local || epoch == a.discoveryEpoch) && valid()
 		a.peerMu.Unlock()
 		if !current {
 			return fail("设备或共享设置已更改，请重新请求")
 		}
 		if r.Kind == "files" {
 			if !allowFiles {
+				if !local {
+					return fail("请求设备未连接，请打开手机端后再试")
+				}
 				return fail("无法确认请求设备的局域网地址或证书")
 			}
 			if !publicSelection(a.stage, r.Paths) {
@@ -172,10 +202,19 @@ func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Conf
 			if err != nil {
 				return fail(err.Error())
 			}
+			if !local && !pending() {
+				return fail("手机请求已失效")
+			}
 			// Reserve the sender under the same lock used by manual sends and
 			// re-pairing. Never wait for, substitute, or fall back to another peer.
 			a.peerMu.Lock()
 			defer a.peerMu.Unlock()
+			if !local {
+				if !valid() {
+					return fail("设备或共享设置已更改，请重新请求")
+				}
+				return a.queueRemoteLocked(command{Op: "pull", Kind: "files", Target: peer, Paths: r.Paths, approved: approved})
+			}
 			p, online := a.livePeerLocked(peer)
 			if !online || epoch != a.discoveryEpoch || !valid() ||
 				p.DeviceID != peer || p.LANCertFP != requester.LANCertFP || len(p.LANAddrs) == 0 {
@@ -196,12 +235,27 @@ func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Conf
 			case "unsupported":
 				return fail("剪贴板含受保护或不支持的内容，未发送")
 			case "requester":
+				if !local {
+					return fail("请求设备未连接，请打开手机端后再试")
+				}
 				return fail("无法确认请求设备的局域网地址或证书")
 			default:
 				return fail("无法读取 Mac 剪贴板内容，请重新复制后再试")
 			}
 		}
-		if r.Kind == protocol.KindText && r.Text != "" && !containsPairLink(r.Text) && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Text)), "file://") {
+		text := r.Kind == protocol.KindText && r.Text != "" && !containsPairLink(r.Text) && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Text)), "file://")
+		if !local && routes&config.Relay == 0 && (text || r.Kind == protocol.KindImage && len(r.PNG) > 0) {
+			if !pending() {
+				return fail("手机请求已失效")
+			}
+			a.peerMu.Lock()
+			defer a.peerMu.Unlock()
+			if !valid() {
+				return fail("设备或共享设置已更改，请重新请求")
+			}
+			return a.queueRemoteLocked(command{Op: "pull", Kind: r.Kind, Target: peer, Text: r.Text, PNG: r.PNG})
+		}
+		if text {
 			return protocol.ClipboardSnapshot{Kind: protocol.KindText, MimeType: "text/plain; charset=utf-8", Filename: "clipboard.txt", Body: []byte(r.Text)}
 		}
 		if r.Kind == protocol.KindImage && len(r.PNG) > 0 {

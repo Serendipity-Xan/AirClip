@@ -39,6 +39,7 @@ private struct SystemNotifications: NotificationDelivery {
 @MainActor
 final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
     private enum Kind: String {
+        case invitation = "有在线收件邀请，请尽快查看"
         case received = "已收到新内容"
         case clipboard = "剪贴板写入失败"
         case failure = "操作失败"
@@ -75,6 +76,10 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
         } else if phase == "failed" {
             post(.error(message), recordID)
         }
+    }
+
+    func invitation(background: Bool) {
+        if background { post(.invitation, nil) }
     }
 
     func failure(_ message: String, background: Bool) {

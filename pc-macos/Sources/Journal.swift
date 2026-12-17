@@ -9,7 +9,7 @@ struct Record: Codable {
     // Optional so history written by earlier previews still decodes.
     let bytes: Int64?
     let route: String?
-    var clipboardFailed: Bool?
+    var clipboardFailed, unconfirmed: Bool?
     var state, note: String
 
     init(_ e: CoreEvent, group: String) {
@@ -24,13 +24,14 @@ struct Record: Codable {
         sending = e.direction == "send"
         size = e.size ?? 0
         bytes = e.done
+        unconfirmed = e.unconfirmed
         route = e.route == "" ? nil : e.route
         state = e.phase ?? "failed"
         note = e.message ?? ""
     }
 
     func canRetry(group: String) -> Bool {
-        sending && (state == "failed" || state == "cancelled") && group == self.group && !target.isEmpty && !path.isEmpty
+        sending && unconfirmed != true && (state == "failed" || state == "cancelled") && group == self.group && !target.isEmpty && !path.isEmpty
     }
 
     var hasFile: Bool {
@@ -51,7 +52,7 @@ struct Record: Codable {
         return ["ID": id, "Name": name, "Peer": peer, "At": at, "Route": route ?? "", "Sending": sending,
                 "Bytes": bytes ?? 0,
                 "Size": size, "State": state, "Note": warning ? Self.copyWarning(canCopy: canCopy) : note,
-                "ClipboardFailed": warning, "Kind": kind, "CanOpen": file,
+                "ClipboardFailed": warning, "Unconfirmed": unconfirmed == true, "Kind": kind, "CanOpen": file,
                 "CanCopy": canCopy,
                 "CanRetry": canRetry(group: group)]
     }
@@ -64,7 +65,19 @@ struct Journal {
     private var recentText: [String: String] = [:]
     // Publication may precede transfer completion (single item), or follow it
     // (atomic batch). Only local IDs and outcomes survive between these events.
-    private var earlyCopies: [String: Bool] = [:]
+    private struct CopyResult { let success, notify: Bool }
+    private var earlyCopies: [String: CopyResult] = [:]
+    // The helper serializes pipe frames. A high-water mark rejects replay even
+    // after history eviction; recent IDs also guard legacy unsequenced frames.
+    private var sequence: UInt64 = 0
+    private var settled = Set<String>()
+    private var previous = Set<String>()
+    private mutating func settle(_ id: String) {
+        if settled.count == 256 { previous = settled; settled.removeAll() }
+        settled.insert(id)
+    }
+    // A partial batch can time out after its history row is gone. Keep only
+    // the IDs until published() consumes them, even if the record no longer exists.
     private var waitingForCopy: [String: String] = [:]
     // The LAN receiver can see a gap between two files. Retain display-only
     // completions while the batch is active and briefly across those gaps.
@@ -86,8 +99,20 @@ struct Journal {
     // clipboard write is already visible but must not announce success yet.
     @discardableResult
     mutating func update(_ event: CoreEvent, group: String) -> Record? {
-        guard let id = event.id, let phase = event.phase else { return nil }
-        if phase == "running" || phase == "paused" {
+        guard let id = event.id, !id.isEmpty, let phase = event.phase,
+              !settled.contains(id), !previous.contains(id), waitingForCopy[id] == nil else { return nil }
+        if let number = event.transferSequence {
+            guard number > sequence else { return nil }
+            sequence = number
+        }
+        if let current = active[id] {
+            if current.phase == "stored" && !["success", "failed", "cancelled"].contains(phase) { return nil }
+            if phase == "queued" && current.phase != "queued" { return nil }
+            if let target = current.target, let next = event.target, target != next { return nil }
+            if let direction = current.direction, let next = event.direction, direction != next { return nil }
+        }
+        switch phase {
+        case "queued", "stored", "running", "paused":
             if active[id] == nil, lastBatch != event.batch {
                 let live = Set(active.values.compactMap(\.batch))
                 completed = completed.filter { $0.key == event.batch || live.contains($0.key) }
@@ -97,17 +122,18 @@ struct Journal {
             // Keep the completed slot while a possible retry is being verified.
             // The active row shadows it until the receiver reports the result.
             return nil
-        } else {
+        case "success", "failed", "cancelled", "duplicate", "responded":
+            settle(id)
             active.removeValue(forKey: id)
+            let copied = earlyCopies.removeValue(forKey: id)
             if phase == "duplicate" { return nil }
             if phase == "success", let batch = event.batch, !batch.isEmpty, (event.total ?? 1) > 1 {
                 completed[batch, default: [:]][event.index ?? 0] = Self.taskRow(event, id: id, done: true)
                 if completed[batch]?.count == event.total { completed.removeValue(forKey: batch) }
             }
             var record = Record(event, group: group)
-            let copied = earlyCopies.removeValue(forKey: id)
             if phase == "success", event.direction == "receive" {
-                if copied == false { record.clipboardFailed = true }
+                if copied?.success == false { record.clipboardFailed = true }
                 if copied == nil, event.awaitDelivery ?? (event.auto == true) { waitingForCopy[id] = record.id }
             }
             if phase == "success", record.kind == "text", let value = event.text,
@@ -118,35 +144,48 @@ struct Journal {
             if records.count > 200 {
                 let removed = records.removeLast().id
                 recentText.removeValue(forKey: removed)
-                waitingForCopy = waitingForCopy.filter { $0.value != removed }
             }
             save()
+            if phase == "success", copied?.notify == false { return nil }
             return waitingForCopy[id] == nil ? record : nil
+        default: return nil
         }
+    }
+
+    func canPublish(ids: [String]) -> Bool {
+        ids.contains { waitingForCopy[$0] != nil || (active[$0]?.direction == "receive" && earlyCopies[$0] == nil) }
     }
 
     mutating func published(ids: [String], success: Bool) -> [Record] {
         var finished: [Record] = []
+        var pending: [String] = []
         for id in ids {
             if active[id]?.direction == "receive" {
-                earlyCopies[id] = success
+                if earlyCopies[id] == nil { pending.append(id) }
             } else if let uuid = waitingForCopy.removeValue(forKey: id),
                       let index = records.firstIndex(where: { $0.id == uuid }) {
                 if !success { records[index].clipboardFailed = true }
                 finished.append(records[index])
             }
         }
+        // One announcement per publication, including mixed early/late batches.
+        for id in pending where earlyCopies[id] == nil {
+            earlyCopies[id] = CopyResult(success: success, notify: finished.isEmpty && id == pending.first)
+        }
         if !success && !finished.isEmpty { save() }
         return finished
     }
 
     mutating func interrupt(group: String) {
+        sequence = 0
         earlyCopies.removeAll()
         waitingForCopy.removeAll()
         completed.removeAll()
         guard !active.isEmpty else { return }
-        for task in active.values {
+        for (id, task) in active {
+            settle(id)
             var record = Record(task, group: group)
+            if task.phase == "stored" { record.unconfirmed = true }
             record.state = "failed"
             record.note = "服务中断，请先检查对方是否已收到"
             records.insert(record, at: 0)
@@ -179,7 +218,6 @@ struct Journal {
         guard revision == expected else { return false }
         // Batch progress and pending writes for live tasks survive this clear.
         records.removeAll()
-        waitingForCopy.removeAll()
         recentText.removeAll()
         save()
         return true
@@ -238,8 +276,9 @@ struct Journal {
     func control(_ op: String, id: String, value: String) -> Command? {
         guard ["pause", "resume", "cancel"].contains(op) else { return nil }
         func allowed(_ id: String, whole: Bool = false) -> Bool {
-            guard let e = active[id] else { return false }
+            guard let e = active[id], e.phase != "stored" else { return false }
             if op == "cancel" { return e.cancellable == true }
+            guard e.phase != "queued" else { return false }
             if op == "resume" {
                 return (e.pausable == true && Self.locallyPaused(e)) || (whole && e.wholePaused == true)
             }
@@ -349,6 +388,7 @@ struct Devices {
                     "pending": device.pending == true, "policyMask": device.policyMask ?? 0, "conflict": device.conflict ?? 0,
                     "alias": device.alias ?? "", "keep": device.keep == true, "hidden": device.hidden == true,
                     "mask": device.mask ?? 1, "blockedReason": device.blockedReason ?? "",
+                    "canStore": device.canStore == true, "canDirect": device.canDirect == true && server,
                     "online": live, "available": device.available, "presence": device.presence]
         }
     }

@@ -339,8 +339,17 @@ func TestMacNoWANFallbackWithServerEnabled(t *testing.T) {
 			t.Fatal(err)
 		}
 		q.a.send(command{Op: "send", Target: q.p.DeviceID, Kind: "text", Text: "synthetic"})
-		if q.phases()["failed"] != 1 || accessed.Load() || len(q.bodies) > 0 {
-			t.Fatal("unexpected upload, fallback or delivery")
+		e := q.out.next(t, "waiting")
+		q.a.workers.Wait()
+		q.a.peerMu.Lock()
+		pending := q.a.waiting != nil
+		q.a.peerMu.Unlock()
+		if e["storageOffer"] == nil || e["target"] != q.p.DeviceID || !pending || accessed.Load() || len(q.bodies) > 0 {
+			t.Fatal("expected a wait without an automatic upload, fallback or delivery")
+		}
+		q.a.cancelWait(e["id"].(string))
+		if q.out.next(t, "waiting")["id"] != "" || len(q.phases()) != 0 || accessed.Load() || len(q.bodies) > 0 {
+			t.Fatal("sent after cancellation")
 		}
 	}
 }

@@ -210,7 +210,10 @@ func (ch events) completed(t *testing.T, direction string, count int) (event, []
 					t.Fatalf("invalid transfer %v", ev)
 				}
 				switch ev["phase"] {
-				case "running":
+				case "running", "queued":
+					if ev["phase"] == "queued" && (direction != "send" || ev["done"] != float64(0) || ev["pausable"] != false) {
+						t.Fatalf("bad queued item %v", ev)
+					}
 					started[ev["id"]] = true
 				case "success":
 					if !started[ev["id"]] || ev["size"] != ev["done"] || ev["cancellable"] != false {

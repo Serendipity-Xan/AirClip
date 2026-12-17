@@ -10,11 +10,11 @@
 - **路由优先级（局域网优先，公网兜底）**：
   1. 发送端对目标设备的 `lan_addrs` 并发发起 `300ms` 超时的 HTTPS `GET /api/v1/lan/ping`（TLS 证书指纹固定到 `lan_cert_fp`，带 `Authorization: Bearer <token>`）。
   2. 若任一局域网地址探测通过，直接流式上传到 `POST https://<lan_ip>:<port>/api/v1/lan/push`。
-  3. 若局域网均不可达，自动降级流式上传到公网服务端 `POST <server_url>/api/v1/relay/push`。
+  3. 若局域网均不可达，按设备策略选择通道。2C 的 Mac 客户端在目标离线时等待原设备 15 秒。只有用户主动选择“改用公网暂存”，才为当前批次申请暂存许可。在线状态、通道设置及等待超时均不能代替该选择。
   4. 若公网服务端也不可达（纯断外网局域网），可通过 UDP `18444` 端口 HMAC 广播发现局域网内同集群设备。
 - **VPS 混合中转（零盘流式直通 + 小文件离线暂存）**：
   - 目标设备在线：服务端用 `io.Pipe` 边收边转发（64KB buffer），**不写 VPS 磁盘**。
-  - 目标设备离线：单文件 `<= 50 MiB (52428800 bytes)` 暂存 VPS（默认 TTL 24h，总离线池上限 `200 MiB`）；超过 50 MiB 返回 `409 Conflict` (`TARGET_OFFLINE_TOO_LARGE`)。
+  - 目标设备离线或在线通知失败时，只有持有有效许可的请求可写入 VPS 暂存区。限额及保留时间取自当前服务端设置，见 4.5 和 8.1。
 
 ---
 
@@ -132,7 +132,23 @@
   - 新的传输到达：`{"type": "incoming_transfer", "transfer": TransferMeta}`
 - 心跳：服务端每 25s 发 WS Ping，60s 无响应断开并标记设备离线。
 
-### 4.5 公网中转上传（与局域网直传使用完全一致的 Header）
+### 4.5 公网中转上传与逐项暂存许可
+
+#### 授权扩展（2C 本地开发版）
+
+用户确认的是当时显示的目标和整批选择。追加项目、切换设备组或更换服务器后，客户端须使旧选择失效。未获同意、拒绝、取消、超时都不能触发暂存上传。按下列顺序处理每个项目。
+
+1. 向同一服务器发出经 Bearer 鉴权的 `POST /api/v1/relay/authorize`，请求体为空。携带 `X-AirClip-Storage: allow` 及下文列出的设备、批次、序号、总数、类型和大小等头。目标须已注册。
+2. 仅接受 `200 OK`，响应对象含 `ok` 为 `true` 和 `permit` 为 64 位小写十六进制串。票据保存在服务进程内，60 秒内可使用一次，最多同时保留 4096 张。容量耗尽返回 `429 STORAGE_PERMIT_LIMIT`。不得记录票据或通过 WS、待收列表转发。
+3. 将 `X-AirClip-Permit` 放在本项的 `POST /api/v1/relay/push` 或 `POST /api/v1/relay/multipart/init` 中。服务端校验组、发送方、接收方、批次、序号、总数、大小和类型，并原子消费票据。分片后续请求使用已获准的会话。客户端在发正文前复核设备组、目标、连接和策略，不能自动降级到没有授权保障的旧接口。
+4. 新服允许未带票据的旧端进行在线流式传输。无票据的请求若需落盘（含分片临时文件），或提供的票据无效，返回 `409 STORAGE_CONSENT_REQUIRED`。旧客户端可能已发出正文，只有升级客户端才能保证发送前拦截。旧服不支持授权预检时，新 Mac 停止本次暂存。组密钥只认证设备组，真实用户选择由客户端保证。
+5. `202 offline` 只证明服务器暂存，`200 stream` 只证明 V1 流转发完成。均不能单独证明接收应用已完成收件。提交后回执不明时不得自动重投。
+
+#### 仅在线传输许可（2C 本地开发版）
+
+手机主动拉取普通文件时，用 `X-AirClip-Storage: online` 申请只允许在线转发的票据。除 `ok:true` 和 `permit` 外，响应必须明确给出 `online_only:true`。只有原设备在线且服务端支持该约束才能发正文。服务端在预检和实际转发时检查连接，票据属性由服务器保存，客户端不能在后续请求中改成 `allow`。掉线、信令通知失败、V2 回到 V1 均不能转入离线暂存。
+
+#### V1 单流传输
 - `POST /api/v1/relay/push` (需鉴权)
 - Headers:
   - `Authorization: Bearer <token>`
@@ -153,11 +169,11 @@
     ```json
     {"ok": true, "transfer_id": "tr_...", "mode": "stream", "bytes": 123456}
     ```
-  - 目标离线且 `<= 50 MiB` 暂存成功：`202 Accepted`
+  - 目标离线，持有效许可且在限额内，暂存成功返回 `202 Accepted`
     ```json
     {"ok": true, "transfer_id": "tr_...", "mode": "offline", "bytes": 123456}
     ```
-  - 目标离线且 `> 50 MiB`：`409 Conflict`
+  - 目标离线且超过当前单文件限额时返回 `409 Conflict`，以下示例使用 50 MiB
     ```json
     {"ok": false, "code": "TARGET_OFFLINE_TOO_LARGE", "error": "目标设备离线，超过 50MB 的文件不暂存服务器"}
     ```
@@ -177,10 +193,19 @@
   - 若是 `stream` 模式，直接从 `io.Pipe` 流式输出；读完即结束并自动释放。
   - 若是 `offline` 模式，从暂存文件流式输出。
 - `DELETE /api/v1/relay/ack/{transfer_id}` (需鉴权)
-  - 接收端完整落盘并处理完 `offline` 文件后调用，服务端立即删除该暂存文件。
+  - 未协商应用回执的旧接收端完整处理 `offline` 文件后调用，服务端删除暂存文件。若此时已有协商 `commit-v1` 的领取正在下载或等待提交，迟到的旧确认返回 `409 TRANSFER_IN_PROGRESS`，保留当前领取。
   - Response `200`: `{"ok": true}`
 
 ---
+
+#### 2C 本地扩展 · 应用交付回执与同进程续传
+
+- `GET /api/v1/relay/outgoing?device_id=<发送方>` 返回 `items`，每项在 `TransferMeta` 基础上附带 `expires_at`（Unix 秒）和 `in_flight`。`DELETE /api/v1/relay/outgoing/{transfer_id}?device_id=<发送方>` 按单项撤回。无法匹配或过期返回 404，领取中或正在等待提交返回 `409 TRANSFER_IN_PROGRESS`，撤回成功返回 `200` 和 `ok:true`。清理本地记录不发送撤回请求。
+- Mac 在 `welcome` 后处理邀请，待收列表仅用于展示。选择领取时 V1 GET 携带 `X-AirClip-Receipt: commit-v1`。仅在服务端回显同一值且收件应用已提交后，向 `POST /api/v1/relay/commit/{transfer_id}` 发送空请求体，带组认证，交换两端设备 ID，保留原批次号、序号、总数及实际大小。协商成功的离线 GET 还会返回 `X-AirClip-Receipt-Id`，提交时必须原样带回。服务端为每次领取生成新的随机值，过期领取的旧提交不能作用于后续领取。旧服未回显 `commit-v1` 时仅离线项沿用 DELETE，不能据此向发端证明交付。
+- 协商成功的在线 V1 单流与分片均等待应用提交，`delivered:true` 才确认，超时返回 `504 DELIVERY_UNCONFIRMED`。离线项提交后清理并向原发送方发 WS `relay_committed`，`transfer` 为原元数据。若发送方不在线，不能从列表消失推断成功。组密钥无法证明设备的独立身份。
+- 离线剪贴板仍只保留同一目标最新的待收文本。旧文本已开始领取时，新文本不打断当前下载和提交。旧领取超时或放弃后，被替换的文本不再排回待收列表。
+- 已授权且目标在线的非空二进制、可按范围读取的项目可携票据请求 `POST /api/v2/relay/init`。建立会话即消费许可，明确不支持时保留给 V1。响应不明不得重新建会或另投。断流只在原进程原传输号下恢复，按分片和最终确认记录结果。重新启动后不恢复该会话。
+- Mac 为每次 V2 领取在内存生成随机 128 位标识，分片 GET 和 ACK 均带 `X-AirClip-Pull-Id`（32 位十六进制）。新服务器从首个有效分片 GET 绑定该标识，拒绝其他领取实例继续下载或确认（`409`），重连时不再重发已绑定的邀请。即使只传一片、最终确认丢失，原领取仍可重试，新进程无法接手。旧接收端首次 GET 不带标识时沿用旧协议。旧服务器不能提供该保护，代理需透传此头。
 
 ## 5. 局域网直连协议（Windows 端内置 HTTPS + UDP 发现）
 
@@ -192,7 +217,7 @@
     {"ok": true, "device_id": "win-...", "name": "My-PC", "platform": "windows"}
     ```
 - `POST /api/v1/lan/push` (需鉴权 `Authorization: Bearer <token>`)
-  - Header 与 Body 格式**与 4.5 `POST /api/v1/relay/push` 完全一致**。
+  - 元数据头和正文格式沿用 4.5 的单流传输。局域网直传不申请或携带暂存许可。
   - Response `200`:
     ```json
     {"ok": true, "mode": "lan", "bytes": 123456}
@@ -255,3 +280,9 @@ airclip://pair?url=<url_encoded_server_url>&token=<token>&target_id=<device_id>&
   1. 发起方调用 `POST /api/v1/clipboard/pull`（JSON `{"from_device_id":"...","to_device_id":"..."}`）。
   2. 服务端向在线目标设备下发 WS 帧 `{"type":"clipboard_pull_request","request_id":"cp_...","from_device_id":"..."}`。
   3. 目标设备读取当前剪贴板后回调 `POST /api/v1/clipboard/pull/{request_id}`（相同 `X-AirClip-*` 响应头 + 原始体，≤25 MiB），服务端纯内存转交给等待中的发起方响应。
+
+#### 2C 本地扩展 · 确认请求仍在等待
+
+Mac 仅处理当前会话中已登记、未隐藏、允许公网通道的 Android 请求方。读取前及发送正文或排入反向任务前，使用组认证请求 `HEAD /api/v1/clipboard/pull/{request_id}`，头 `X-AirClip-From-Id` 与 `X-AirClip-To-Id` 保持手机发起请求时的方向。仅当这次请求仍在等待且双方 ID 相符时返回 `204`。查不到、连接失效或旧服务器不支持时不发送内容。普通 WS 通知不触发上传。服务端在请求取消或截止时立即停止接纳 HEAD 核验和迟到的响应。Mac 在实时回传文本或 PNG 时分段复核通道和隐藏状态，失效后停止读取剩余正文，已经发出的字节无法撤回。
+
+允许在线中转时，文本、PNG 直接走实时响应，`ok:true` 仅证明服务器已接纳响应。仅直连时，正文通过 P2P 反向传输。普通文件要求请求设备有实时连接，可通过 P2P 或仅在线中转返回。`queued` 只表示已接受任务，实时 HTTP 响应体为空。不能更换目标、打包目录、自动申请离线暂存或额外要求 Mac 共享开关。平台及设备 ID 是组内声明，现有 Bearer 不提供独立设备签名。

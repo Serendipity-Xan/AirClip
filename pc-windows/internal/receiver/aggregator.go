@@ -180,12 +180,18 @@ func (a *Aggregator) Close() {
 // Ingest reads one incoming transfer stream (from LAN or VPS Relay), saves files to cache,
 // and routes it through atomic or immediate clipboard delivery.
 func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, error) {
+	return a.IngestChecked(meta, r, nil)
+}
+
+// IngestChecked revalidates an admitted session at the final commit, under
+// the same group lock as verified file publication. check must not do I/O.
+func (a *Aggregator) IngestChecked(meta protocol.TransferMeta, r io.Reader, check func() error) (int64, error) {
 	meta, err := a.admit(meta)
 	if err != nil {
 		return 0, err
 	}
 	defer a.BeginReceive(meta)()
-	item := receivedItem{meta: meta}
+	item := receivedItem{meta: meta, check: check}
 	// Previously accepted streams need only be hashed. Concurrent first
 	// arrivals can both stage, but still serialize at the final receipt check.
 	if a.hasReceipt(meta) {

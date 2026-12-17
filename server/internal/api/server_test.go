@@ -185,11 +185,15 @@ func TestHealthAndAuthRejection(t *testing.T) {
 		{http.MethodGet, "/api/v1/devices"},
 		{http.MethodPost, "/api/v1/devices/register"},
 		{http.MethodPost, "/api/v1/p2p/offer"},
+		{http.MethodPost, "/api/v1/relay/authorize"},
+		{http.MethodPost, "/api/v1/relay/commit/tr_01"},
 		{http.MethodPost, "/api/v1/relay/push"},
 		{http.MethodPost, "/api/v1/relay/multipart/init"},
 		{http.MethodPut, "/api/v1/relay/multipart/tr_abc/0"},
 		{http.MethodPost, "/api/v1/relay/multipart/tr_abc/complete"},
 		{http.MethodGet, "/api/v1/relay/pending?device_id=and-11223344"},
+		{http.MethodGet, "/api/v1/relay/outgoing?device_id=and-11223344"},
+		{http.MethodDelete, "/api/v1/relay/outgoing/tr_01?device_id=and-11223344"},
 		{http.MethodGet, "/api/v1/relay/pull/tr_abc"},
 		{http.MethodDelete, "/api/v1/relay/ack/tr_abc"},
 	}
@@ -528,6 +532,7 @@ func TestOfflineSpoolReconnectPullAck(t *testing.T) {
 	req.Header.Set(protocol.HeaderFilename, url.PathEscape("archive.zip"))
 	req.Header.Set(protocol.HeaderMime, "application/zip")
 	req.Header.Set(protocol.HeaderSize, strconv.Itoa(payloadSize))
+	authorizeStorage(t, env.client, req)
 
 	resp, err := env.client.Do(req)
 	if err != nil {
@@ -646,6 +651,7 @@ func TestOfflineTooLargeRejection(t *testing.T) {
 	req1.Header.Set(protocol.HeaderFilename, "big.mp4")
 	req1.Header.Set(protocol.HeaderSize, strconv.FormatInt(limit+1, 10))
 
+	authorizeStorage(t, env.client, req1)
 	resp1, err := env.client.Do(req1)
 	if err != nil {
 		t.Fatalf("req1 push: %v", err)
@@ -676,6 +682,7 @@ func TestOfflineTooLargeRejection(t *testing.T) {
 	req2.Header.Set(protocol.HeaderFilename, "streamed_big.mp4")
 	req2.Header.Set(protocol.HeaderSize, "-1")
 
+	authorizeStorage(t, env.client, req2)
 	resp2, err := env.client.Do(req2)
 	if err != nil {
 		t.Fatalf("req2 push: %v", err)
@@ -719,6 +726,7 @@ func TestOfflineQuotaFullAndTTLEviction(t *testing.T) {
 		req.Header.Set(protocol.HeaderKind, protocol.KindFile)
 		req.Header.Set(protocol.HeaderFilename, "part.bin")
 		req.Header.Set(protocol.HeaderSize, strconv.Itoa(n))
+		authorizeStorage(t, env.client, req)
 		return env.client.Do(req)
 	}
 
@@ -860,6 +868,7 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 	pushReq.Header.Set(protocol.HeaderToID, "win-persist")
 	pushReq.Header.Set(protocol.HeaderKind, protocol.KindText)
 	pushReq.Header.Set(protocol.HeaderFilename, "clipboard.txt")
+	authorizeStorage(t, client1, pushReq)
 	pushResp, err := client1.Do(pushReq)
 	if err != nil || pushResp.StatusCode != http.StatusAccepted {
 		t.Fatalf("offline push #1 failed: err=%v resp=%v", err, pushResp)
@@ -1071,6 +1080,7 @@ func TestRelayPendingAndClipboardSyncSource(t *testing.T) {
 		if syncSource != "" {
 			req.Header.Set(protocol.HeaderSyncSource, syncSource)
 		}
+		authorizeStorage(t, env.client, req)
 		resp, err := env.client.Do(req)
 		if err != nil {
 			t.Fatalf("offline push: %v", err)
@@ -1568,6 +1578,7 @@ func TestOfflineMultipartParallelPendingPullAckAndJanitor(t *testing.T) {
 	initReq.Header.Set(protocol.HeaderChunkSize, strconv.Itoa(chunkSize))
 	initReq.Header.Set(protocol.HeaderChunkCount, strconv.Itoa(chunkCount))
 
+	authorizeStorage(t, env.client, initReq)
 	initResp, err := env.client.Do(initReq)
 	if err != nil {
 		t.Fatalf("offline multipart init: %v", err)
@@ -1704,6 +1715,8 @@ func TestOfflineMultipartParallelPendingPullAckAndJanitor(t *testing.T) {
 	abInitReq.Header.Set(protocol.HeaderFilename, "abandoned.bin")
 	abInitReq.Header.Set(protocol.HeaderChunkSize, strconv.Itoa(64*1024))
 	abInitReq.Header.Set(protocol.HeaderChunkCount, "2")
+	abInitReq.Header.Set(protocol.HeaderSize, "-1")
+	authorizeStorage(t, env.client, abInitReq)
 	abResp, err := env.client.Do(abInitReq)
 	if err != nil {
 		t.Fatalf("abandoned init: %v", err)
@@ -1749,6 +1762,7 @@ func TestOnlineMultipartBackpressureAndOfflineOversize(t *testing.T) {
 	bigInitReq.Header.Set(protocol.HeaderSize, strconv.Itoa(offlineCap+1))
 	bigInitReq.Header.Set(protocol.HeaderChunkSize, strconv.Itoa(512*1024))
 	bigInitReq.Header.Set(protocol.HeaderChunkCount, "3")
+	authorizeStorage(t, env.client, bigInitReq)
 	bigResp, err := env.client.Do(bigInitReq)
 	if err != nil {
 		t.Fatalf("big offline init: %v", err)
@@ -2089,6 +2103,7 @@ func TestOfflinePullLeaseAndUploadIdempotency(t *testing.T) {
 		req.Header.Set(protocol.HeaderBatchTotal, "1")
 		req.Header.Set(protocol.HeaderKind, protocol.KindFile)
 		req.Header.Set(protocol.HeaderFilename, "AirClip.apk")
+		authorizeStorage(t, env.client, req)
 		resp, err := env.client.Do(req)
 		if err != nil {
 			t.Fatalf("offline push: %v", err)
@@ -2115,7 +2130,7 @@ func TestOfflinePullLeaseAndUploadIdempotency(t *testing.T) {
 	}
 
 	// 2. Claim pull lease directly via OfflineStore.ClaimOpen to hold an active in-flight download deterministically.
-	_, f, release, err := env.srv.OfflineStore().ClaimOpen(first.TransferID)
+	_, f, release, err := env.srv.OfflineStore().ClaimOpen(first.TransferID, false)
 	if err != nil {
 		t.Fatalf("ClaimOpen first: %v", err)
 	}

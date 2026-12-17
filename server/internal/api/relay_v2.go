@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -51,6 +52,9 @@ type relaySession struct {
 	changed     chan struct{}
 	progress    time.Time
 	cancelled   bool
+	legacyPull  bool
+	pullID      string            // first chunk GET binds this session to its receiver until expiry
+	permitHash  [sha256.Size]byte // Identical retry after a lost init response.
 }
 
 type relayChunk struct {
@@ -189,7 +193,7 @@ func (s *Server) replayRelayTransfers(client *relay.Client) {
 		return
 	}
 	for _, x := range rs.byID {
-		if x.active() && x.meta.ToDeviceID == client.DeviceID() && time.Since(x.progress) < relayTTL {
+		if x.active() && x.pullID == "" && x.meta.ToDeviceID == client.DeviceID() && time.Since(x.progress) < relayTTL {
 			if !x.notify(client) {
 				// Force reconnect if a saturated connection cannot take its replay.
 				client.Close()
@@ -213,16 +217,34 @@ func (s *Server) initRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.Mode = protocol.ModeStream
-	result, code := s.beginRelay(m)
+	result, code := s.beginRelay(r, m)
+	if code == http.StatusConflict {
+		switch result {
+		case protocol.ErrCodeStorageConsentRequired:
+			storageConsentRequired(w)
+			return
+		case protocol.ErrCodeTargetOffline:
+			targetOffline(w)
+			return
+		}
+	}
 	relayReply(w, code, result)
 }
 
-func (s *Server) beginRelay(m protocol.TransferMeta) (any, int) {
+func (s *Server) beginRelay(r *http.Request, m protocol.TransferMeta) (any, int) {
 	rs := s.relayV2
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.closed {
 		return nil, http.StatusServiceUnavailable
+	}
+	permits := r.Header.Values(protocol.HeaderPermit)
+	var hash [sha256.Size]byte
+	if len(permits) > 0 {
+		if len(permits) != 1 || len(permits[0]) != 64 {
+			return protocol.ErrCodeStorageConsentRequired, http.StatusConflict
+		}
+		hash = sha256.Sum256([]byte(permits[0]))
 	}
 	key := fileKey(m)
 	if x := rs.byFile[key]; x != nil {
@@ -233,16 +255,33 @@ func (s *Server) beginRelay(m protocol.TransferMeta) (any, int) {
 		if m != x.meta {
 			return nil, http.StatusConflict
 		}
+		if len(permits) != 0 && hash != x.permitHash {
+			return protocol.ErrCodeStorageConsentRequired, http.StatusConflict
+		}
 		return x.status(), 0
 	}
 	client := s.hub.RelayV2Client(m.ToDeviceID)
 	if client == nil {
+		if len(permits) != 0 {
+			switch s.storagePermits.check(permits[0], storageScopeFor(r, m), false) {
+			case noPermit:
+				return protocol.ErrCodeStorageConsentRequired, http.StatusConflict
+			case onlineOnly:
+				if !s.hub.IsOnline(m.ToDeviceID) {
+					return protocol.ErrCodeTargetOffline, http.StatusConflict
+				}
+			}
+		}
 		return map[string]any{"ok": true, "mode": "legacy"}, 0
 	}
 	if rs.active >= relayMaxActive || len(rs.byID) >= relayMaxRecords || rs.byID[m.TransferID] != nil {
 		return nil, http.StatusTooManyRequests
 	}
-	x := &relaySession{meta: m, count: (m.Size-1)/relayChunkSize + 1,
+	// The explicit legacy response leaves the permit intact for the V1 request.
+	if len(permits) != 0 && s.storagePermits.consume(permits[0], storageScopeFor(r, m)) == noPermit {
+		return protocol.ErrCodeStorageConsentRequired, http.StatusConflict
+	}
+	x := &relaySession{meta: m, permitHash: hash, count: (m.Size-1)/relayChunkSize + 1,
 		chunks: make(map[int64]*relayChunk), changed: make(chan struct{}), progress: time.Now()}
 	if !x.notify(client) {
 		return nil, http.StatusServiceUnavailable

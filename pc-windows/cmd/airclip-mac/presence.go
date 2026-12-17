@@ -24,6 +24,7 @@ func (a *engine) startNetwork() {
 // so the worker owns Close and cancellation never waits under the mutex.
 func (a *engine) restartNetworkLocked(req command) {
 	n := &a.netState
+	a.clearInvitesLocked()
 	if n.cancel != nil {
 		n.cancel()
 	}
@@ -34,12 +35,14 @@ func (a *engine) restartNetworkLocked(req command) {
 	a.emitNetworkLocked(req)
 	if c.ServerURL != "" {
 		port := a.server.Port()
-		client := relay.NewControlClient(relay.Options{
+		opts := relay.Options{
 			Platform: protocol.PlatformMacOS, CertFP: a.server.CertFingerprint(),
 			GetConfig:      func() config.Config { return c },
 			GetLANAddrs:    func() []string { return lan.LocalLANAddrs(port) },
 			OnStatusChange: func(st relay.Status) { a.acceptStatus(ctx, st) },
-		})
+		}
+		client := a.signalingClient(ctx, opts)
+		n.client = client
 		previous, closed := n.closed, make(chan struct{})
 		n.closed = closed
 		a.workers.Go(func() {
@@ -72,6 +75,9 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 		return
 	}
 	wasConnected := n.connected
+	if !st.Connected {
+		a.clearInvitesLocked()
+	}
 	n.connected, n.failed = st.Connected, st.LastError != ""
 	n.devices = make(map[string]protocol.DeviceInfo)
 	if st.Connected {
@@ -106,6 +112,7 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 	}
 	a.emitNetworkLocked(command{})
 	a.publishDevices(c)
+	a.resolveWaitLocked()
 }
 
 func (a *engine) extraHintsLocked(c config.Config) []protocol.DeviceInfo {

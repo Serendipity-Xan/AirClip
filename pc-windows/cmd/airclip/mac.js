@@ -23,6 +23,7 @@ let s, page = 0, tab = 0, lastNotice, toastTimer;
 function post(op, id = '', value = '', requestID) {
   const message = {op, id, value: String(value)};
   if (requestID) Object.assign(message, {requestID, session: s.network.session});
+  if (['receiveRelay','ignoreRelay','refreshRelay','revokeRelay'].includes(op)) message.session = s.network.session;
   if (s?.network?.groupEpoch) message.groupEpoch = s.network.groupEpoch;
   window.webkit.messageHandlers.airclip.postMessage(message);
 }
@@ -43,10 +44,13 @@ function documentIcon(name) {
 }
 let detail = '', highlighted = '';
 const selected = new Set();
-const isLive = t => t.State === 'running' || t.State === 'paused';
+const inTransfer = t => t.State === 'running' || t.State === 'paused';
+const isWaiting = t => t.State === 'queued' || t.State === 'stored';
+const isLive = t => inTransfer(t) || isWaiting(t);
+const selectable = t => inTransfer(t) || canControl(t, 'cancel');
 const locallyPaused = t => t.LocalPaused ?? (t.State === 'paused' && !t.RemotePaused);
 function canControl(t, op, whole) {
-  if (!isLive(t)) return false;
+  if (!inTransfer(t)) return op === 'cancel' && t.State === 'queued' && !!t.Cancellable;
   if (op === 'cancel') return t.Cancellable;
   if (op === 'resume') return (t.Pausable && locallyPaused(t)) || (whole && t.WholePaused);
   return t.Pausable && !t.RemotePaused && !locallyPaused(t);
@@ -70,33 +74,49 @@ function taskRows() {
 }
 function taskSummary(group) {
   const summary = transferSummary(group);
+  const waiting = summary.active.filter(isWaiting);
+  if (waiting.length) {
+    // Bytes may already cover the entire upload without a delivery receipt.
+    const stored = waiting.filter(t => t.State === 'stored').length;
+    summary.state = waiting.length < summary.active.length ? `${waiting.length} 项等待交付` :
+      !stored ? '请求已接纳，尚未交付' : stored === waiting.length ? '服务器暂存，等待对端接收' :
+      `${waiting.length - stored} 项排队，${stored} 项暂存待接收`;
+    summary.hideProgress = waiting.length === summary.active.length || summary.pct === 100;
+    return summary;
+  }
   const both = summary.active.filter(x => x.LocalPaused && x.RemotePaused).length;
   if (both) summary.state = both === summary.active.length ? '双方已暂停' : '部分任务双方已暂停';
   return summary;
 }
+function taskProgress({done, size, pct, state, hideProgress}) {
+  if (hideProgress) return `<div class="row sub"><span class="grow">${bytes(done)} / ${bytes(size)}</span><span>${state}</span></div>`;
+  return `<div role="progressbar" aria-label="传输进度" aria-valuenow="${pct}" class="track"><i style="width:${pct}%"></i></div>
+    <div class="row sub"><strong>${pct}%</strong><span class="grow">${bytes(done)} / ${bytes(size)}</span><span>${state}</span></div>`;
+}
 function taskRow(group) {
-  const {t, done, size, pct, state, active} = taskSummary(group);
+  const summary = taskSummary(group);
+  const {t, active} = summary;
   const many = !detail && t.Batch && (t.Total > 1 || group.length > 1);
   const name = t.Name + (many ? ` 等 ${Math.max(t.Total || 0, group.length)} 个文件` : '');
   const key = rowID(group);
-  const select = page ? `<input type="checkbox" data-task="${esc(key)}" aria-label="选择 ${esc(name)}" ${selected.has(key) ? 'checked' : ''} ${active.length ? '' : 'disabled'}>` : '';
+  const select = page ? `<input type="checkbox" data-task="${esc(key)}" aria-label="选择 ${esc(name)}" ${selected.has(key) ? 'checked' : ''} ${group.some(selectable) ? '' : 'disabled'}>` : '';
   const pause = canControl(t, 'resume', false) ? command('resume', t.ID, t.RemotePaused ? '解除本机暂停' : '继续', 'play') :
     canControl(t, 'pause', false) ? command('pause', t.ID, '暂停', 'pause') : '';
-  const controls = many ? command('detail', t.Batch, '详情') : !isLive(t) ? '' :
-    pause + (t.Cancellable ? command('cancel', t.ID, '取消传输', 'close') : '');
+  const controls = many ? command('detail', t.Batch, '详情') :
+    pause + (canControl(t, 'cancel') ? command('cancel', t.ID, '取消传输', 'close') : '');
   return `<article class="task">
     <div class="row">${select}${documentIcon(t.Name)}<div class="grow">
       <h3 class="cut" title="${esc(name)}">${esc(name)}</h3>
-      <p class="cut">${t.Sending ? '发送至' : '来自'} ${esc(t.Peer)}${page ? ` · ${esc(route(active[0]?.Route || t.Route))}` : ''}</p></div>
+      <p class="cut">${t.Sending ? '发送至' : '来自'} ${esc(t.Peer)}${page ? ` · ${esc(route((active[0] || t).Route))}` : ''}</p></div>
       <div class="actions">${controls}</div></div>
-    <div role="progressbar" aria-label="传输进度" aria-valuenow="${pct}" class="track"><i style="width:${pct}%"></i></div>
-    <div class="row sub"><strong>${pct}%</strong><span class="grow">${bytes(done)} / ${bytes(size)}</span><span>${state}</span></div>
+    <div class="task-progress">${taskProgress(summary)}</div>
   </article>`;
 }
 function recordRow(r, mini = false) {
   const {time, peer} = recordDetails(r, !mini);
   const channel = r.Route ? route(r.Route) : r.State === 'success' ? '未知通道' : '未连接';
-  const result = r.ClipboardFailed ? '<strong class="warn">已接收，复制失败</strong>' : r.State === 'failed' ? '<strong class="danger">失败</strong>' :
+  const result = r.State === 'responded' ? '已响应拉取' : r.State === 'cancelled' && r.Route === 'offline' && r.Unconfirmed ? '已撤回' : r.Unconfirmed ? '<strong class="warn">交付未确认</strong>' :
+    r.ClipboardFailed ? '<strong class="warn">已接收，复制失败</strong>' : r.State === 'failed' ? '<strong class="danger">失败</strong>' :
     r.State === 'cancelled' ? '已取消' : '已完成';
   const action = (op, label, key) => command(op, r.ID, label, mini ? key : '');
   const controls = (r.CanOpen && !mini ? action('openFile', '打开文件') : '') +
@@ -116,11 +136,15 @@ function liveTasks() {
 // destination is resolved separately so an offline send never falls back.
 const onLAN = d => d?.lanOnline ?? d?.available;
 const onlinePeer = d => onLAN(d) || d.serverOnline;
+const canTryLAN = d => d?.mask !== 0 && (s.lanReady || onLAN(d));
+// P2P availability is an offer to try a connection. Preserve actual LAN presence.
+const preferP2P = d => d?.canDirect === true && d.serverOnline === true && !(onLAN(d) && d.mask !== 0);
 const candidate = d => !d.hidden && (onlinePeer(d) || d.keep);
 function peerStatus(d) {
   if (d.hidden) return '已隐藏';
   const status = onLAN(d) ? (d.serverOnline ? '局域网与服务器在线' : '局域网在线') : d.serverOnline ? '仅服务器在线' : d.keep ? '离线 · 已保留' : '离线';
-  return [status, d.mask === 0 && '无可用通道', d.conflict ? '通道冲突' : d.pending && '待同步'].filter(Boolean).join(' · ');
+  const route = preferP2P(d) ? '可尝试 P2P 直连' : d.mask === 0 && (d.canStore ? '可手动暂存' : '无可用通道');
+  return [status, route, d.conflict ? '通道冲突' : d.pending && '待同步'].filter(Boolean).join(' · ');
 }
 const currentDevice = () => s.devices.find(d => !d.hidden && d.id === s.target);
 function connection(device) {
@@ -131,21 +155,26 @@ function connection(device) {
   const presence = !s.ready ? (s.error ? '服务已停止' : '正在启动') :
     online ? '局域网在线' : device?.serverOnline ? '仅服务器在线' : !s.lanReady ? '局域网不可用' :
     device ? '设备离线' : s.devices.length ? '待选择' : '待配对';
-  const blocked = device?.mask === 0 && s.ready;
+  const storage = s.ready && device?.canStore === true;
+  const direct = s.ready && preferP2P(device);
+  const blocked = device?.mask === 0 && !direct && !storage && s.ready;
+  const channel = direct ? '尝试 P2P 直连' : canTryLAN(device) ? '局域网直连' : storage ? '公网暂存（需手动选择）' : '无可用通道';
   const hint = blocked ? `${esc(device.blockedReason)} · ${esc(device.id.slice(-6))}` : !device ? (s.devices.length ? '点击选择接收设备' : '首次使用可扫码配对，已有设备组请导入') :
+    direct ? `直连失败不会自动中转 · ${esc(device.id.slice(-6))}` :
+    storage && (!online || !canTryLAN(device)) ? `等待 15 秒内可选公网暂存 · ${esc(device.id.slice(-6))}` :
     (online ? `${s.defaultTarget === device.id ? '默认发送目标' : '本次发送目标'} · ${esc(device.id.slice(-6))}` :
       s.lanReady && s.ready ? `仅等待此设备局域网上线 · 最多 15 秒 · ${esc(device.id.slice(-6))}` : '请检查局域网连接');
   return `<div class="connection">
     <div class="bar"><span class="presence ${blocked ? 'warn' : online ? 'good' : 'sub'}"><i class="dot"></i>${presence}</span>${btn('refresh', '探测', 'radar')}</div>
     <button class="target" data-action="target"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
     <p>${hint}</p>
-    <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${blocked || (!online && !s.lanReady) ? '无可用通道' : '局域网直连'}</small></div>
+    <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${channel}</small></div>
   </div>`;
 }
 function home() {
   const liveCount = s.tasks.filter(isLive).length;
   const device = currentDevice();
-  const ready = s.ready && !!device && (s.lanReady || onLAN(device)) && device.mask !== 0;
+  const ready = s.ready && !!device && (canTryLAN(device) || preferP2P(device) || device.canStore === true);
   const recent = s.records.filter(r => !r.Sending && r.State === 'success').slice(0, 3);
   const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '自动发现不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
   const card = (action, icon, tone, title, hint) => {
@@ -176,6 +205,59 @@ function failedTasks() {
      <p class="warn">${esc(r.Note || '传输中断')}</p><p>${bytes(r.Bytes || 0)} / ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p></div>
      <div class="actions">${command('dismiss', r.ID, '移除')}${r.CanRetry ? command('retry', r.ID, '重试') : ''}</div></article>`).join('')}</div>`;
 }
+const relayConnected = () => s.ready && s.network?.connected && !s.network.disconnected;
+function inviteGroups() {
+  if (!relayConnected()) return [];
+  const groups = new Map();
+  for (const item of s.relayInvites || []) {
+    const key = JSON.stringify([item.target, item.batch || '', item.batch ? '' : item.id]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return [...groups.values()].map(items => items.sort((a,b) => a.index - b.index))
+    .sort((a,b) => Number(a[0].route === 'offline') - Number(b[0].route === 'offline'));
+}
+function relayContent(item) {
+  const kind = item.kind === 'text' ? '文本' : item.kind === 'image' ? '图片' : '文件';
+  const size = item.size >= 0 ? bytes(item.size) : '大小未知';
+  return `<p>${kind} · ${size}${item.name ? ` · <bdi>${esc(item.name)}</bdi>` : ''}</p>`;
+}
+const relayPeer = item => s.devices.find(d => d.id === item.target)?.alias || item.device || '未知设备';
+const canRevoke = item => !item.inFlight && (!item.expiresAtMs || item.expiresAtMs > Date.now());
+function outgoingRow(item) {
+  const expiry = item.expiresAtMs > 0 ? `${new Date(item.expiresAtMs).toLocaleString('zh-CN')} 到期` : '到期时间未知';
+  const position = item.total > 1 ? `第 ${item.index + 1} / ${item.total} 项 · ` : '';
+  return `<article class="row outgoing"><div class="grow"><h3 title="${esc(item.target)}">发往 <bdi>${esc(relayPeer(item))}</bdi> · <bdi>${esc(item.target.slice(-6))}</bdi></h3>
+    ${relayContent(item)}<p>${position}${esc(expiry)}</p></div>
+    ${canRevoke(item) ? command('revokeRelay',item.id,'撤回…','','danger') : `<small>${item.inFlight ? '领取中' : '已过期，请刷新'}</small>`}</article>`;
+}
+function relayPanel() {
+  if (!relayConnected()) return '';
+  const groups = inviteGroups();
+  const outgoing = s.relayOutgoing || [];
+  const title = groups.some(group => group[0].route !== 'offline') ? '待收 · 在线邀请请尽快确认' : '待收与暂存';
+  const refresh = heading(title,btn('refreshRelay','刷新待收与发出','refresh'));
+  const incoming = groups.length ? `<div class="list task-failures">${groups.map(invitationRow).join('')}</div>` : '';
+  const sent = outgoing.length ? heading(`我发出的暂存 · ${outgoing.length} 项`) +
+    `<div class="list task-failures">${outgoing.map(outgoingRow).join('')}</div>` : '';
+  const hint = !s.outgoingLoaded && !outgoing.length ? '手动刷新可查看服务器待收内容和我发出的暂存。' :
+    !incoming && !sent ? '本次刷新没有待收或发出的暂存内容。' : '';
+  return refresh + incoming + sent + (hint ? `<p class="note">${hint}</p>` : '');
+}
+function invitationRow(items) {
+  const first = items[0], count = items.length;
+  const sender = relayPeer(first);
+  const details = items.map(relayContent).join('');
+  const total = Math.max(count, Number(first.total) || 0);
+  const scope = total > count ? `已到 ${count} / ${total} 项，后续邀请需另行确认` : `共 ${count} 项`;
+  return `<article class="row invitation"><div class="grow">
+    <div class="row"><div class="grow">
+      <h3 title="${esc(first.target)}">来自 <bdi>${esc(sender)}</bdi> · <bdi>${esc(first.target.slice(-6))}</bdi></h3>
+      <p>${esc(route(first.route || 'relay'))} · ${scope}</p></div>
+      <div class="actions">${command('ignoreRelay', first.id, `忽略当前 ${count} 项`)}
+        ${command('receiveRelay', first.id, `接收当前 ${count} 项`, '', 'primary')}</div>
+    </div>${details}</div></article>`;
+}
 function activePanel() {
   const rows = taskRows();
   const failures = detail ? '' : failedTasks();
@@ -183,11 +265,13 @@ function activePanel() {
     selected.clear();
     return failures || list(empty('transfer', '暂无正在传输的任务'));
   }
-  const keys = new Set(rows.filter(g => g.some(isLive)).map(rowID));
+  const keys = new Set(rows.filter(g => g.some(selectable)).map(rowID));
   for (const id of selected) if (!keys.has(id)) selected.delete(id);
+  const targets = rows.filter(g => !selected.size || selected.has(rowID(g))).flat();
   const tools = `<div class="task-tools">${detail ? btn('back', '返回批次') : ''}
-    ${btn('all', selected.size === keys.size ? '取消全选' : '全选')}<small>已选 ${selected.size} 项</small>
-    ${btn('bulkPause', '暂停')}${btn('bulkResume', selected.size ? '继续' : '全部继续')}${btn('bulkCancel', '取消传输', '', 'danger')}</div>`;
+    ${keys.size ? btn('all', selected.size === keys.size ? '取消全选' : '全选') + `<small>已选 ${selected.size} 项</small>` : ''}
+    ${targets.some(inTransfer) ? btn('bulkPause', '暂停') + btn('bulkResume', selected.size ? '继续' : '全部继续') : ''}
+    ${targets.some(t => canControl(t, 'cancel')) ? btn('bulkCancel', '取消传输', '', 'danger') : ''}</div>`;
   return failures + tools + `<div id="live" class="list">${rows.map(taskRow).join('')}</div>`;
 }
 function bulkControl(op) {
@@ -205,7 +289,7 @@ function transfers() {
   const head = `<header><h1>传输记录</h1>${s.records.length ? btn('clear', '清空记录', 'trash', 'danger') : ''}</header>
     <div class="tabs" role="group" aria-label="传输状态">${tabs.map((title, i) =>
       `<button data-action="tab${i}" aria-pressed="${tab === i}">${title}</button>`).join('')}</div>`;
-  if (tab === 0) return head + activePanel();
+  if (tab === 0) return head + relayPanel() + activePanel();
   const records = s.records.filter(r => r.Sending === (tab === 1));
   return head + list(records.map(r => recordRow(r)).join('') || empty('timer', `暂无${tabs[tab]}记录`));
 }
@@ -304,7 +388,7 @@ function performanceSettings() {
      <span class="grow"><span class="cut">${esc(nameOf(d))} · ${esc(d.id.slice(-6))}</span>
      <small class="${d.conflict ? 'warn' : ''}">${maskName(d.policyMask)} · ${peerStatus(d)}</small></span>${svg('right')}</button>`).join('');
   return list(toggleItem('lanOnly','wifi','good','默认仅通过局域网发送',n.sendLANOnly,'仅适用于未单独设置通道的设备') + peers) +
-    '<p class="note">通道设置双向同步。此版 Mac 仅支持局域网传输，服务器用于设备发现和设置同步。</p>' +
+    '<p class="note">通道设置双向同步。Mac 优先通过局域网直连，策略允许时可尝试 P2P 直连，失败不会自动中转。等待时主动选择公网暂存将上传本批内容，在线优先中转，离线暂存。超时不会自动上传。请在传输页确认在线收件，手动刷新待收与发出的暂存内容。</p>' +
     list(settingItem('editVps','inbox','blue','服务器暂存限额', n.serverURL && !n.disconnected ? '读取或修改单文件上限与保留时间' : '请先配置并恢复服务器连接') +
       settingItem('threads','layers','purple','公网大文件并发上限', `${n.relayMaxThreads || 6} 个线程 · 仅保存在本机`));
 }
@@ -492,7 +576,7 @@ function editPeer(mode, id) {
     `<p class="policy-summary">${d.policyMask ? d.pending ? '本机已生效 · 待同步' : '已单独设置' : '当前跟随默认设置'}</p>`;
   openEditor(d.conflict ? '裁决通道冲突' : '双向传输通道',mode,info + summary +
     channels.map((name,i) => check('channel' + i,name,mask & (1 << i))).join('') +
-    '<p>保存后按所选通道双向同步，已有批次沿用原通道。此版 Mac 仅支持局域网传输。</p>',
+    '<p>保存后按所选通道双向同步。Mac 优先使用局域网直连，可尝试 P2P 直连。勾选公网中转后，仍需在等待时手动选择公网暂存才会上传本批内容，在线优先中转，离线暂存。</p>',
     'savePolicy', d.conflict ? '确认并同步' : '保存通道',d);
 }
 function validAddress(address) {
@@ -628,7 +712,9 @@ function render() {
   const waiting = s.waitID ? `<div class="row wait" role="status"><span class="grow cut">等待 ${esc(s.waitingFor)} 响应 · 最多 15 秒</span>${command('cancelWait', s.waitID, '取消等待')}</div>` : '';
   const restore = rememberSetting();
   const scroll = main.scrollTop;
-  section.innerHTML = banner + waiting + [home, transfers, devices, settings][page]();
+  const invitation = (page !== 1 || tab !== 0) && inviteGroups().length ?
+    `<div class="row wait" role="status"><span class="grow">有待收内容，请尽快确认</span>${btn('invitations', '查看收件', 'inbox')}</div>` : '';
+  section.innerHTML = banner + invitation + waiting + [home, transfers, devices, settings][page]();
   main.scrollTop = scroll;
   enableControls(section);
   restore?.();
@@ -692,7 +778,21 @@ function action({action: op, id, value}) {
       updateTheme();
       all('[data-action=accent]').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === value));
       return post('accent', '', value);
-    case 'live': return navigate(1);
+    case 'invitations': case 'live': return navigate(1);
+    case 'refreshRelay':
+      if (page === 1 && tab === 0 && relayConnected()) post(op);
+      return;
+    case 'revokeRelay':
+      if (page !== 1 || tab !== 0 || !relayConnected() || !s.relayOutgoing?.some(item => item.id === id && canRevoke(item))) {
+        return toast('暂存已变化或过期，请刷新。');
+      }
+      return post(op, id); // Opens a native confirmation for this handle only.
+    case 'receiveRelay': case 'ignoreRelay': {
+      if (page !== 1 || tab !== 0 || !inviteGroups().some(group => group[0].id === id)) {
+        return toast('邀请已变化，请查看当前收件。');
+      }
+      return post(op, id);
+    }
     case 'recent': return navigate(1, 2);
     case 'close':
       if (editor?.mode === 'server') window.airclipClearSecrets();
@@ -729,7 +829,7 @@ function action({action: op, id, value}) {
       main.scrollTop = 0;
       return render();
     case 'all': {
-      const keys = taskRows().filter(g => g.some(isLive)).map(rowID);
+      const keys = taskRows().filter(g => g.some(selectable)).map(rowID);
       if (selected.size === keys.length) selected.clear();
       else keys.forEach(key => selected.add(key));
       return render();
@@ -737,11 +837,14 @@ function action({action: op, id, value}) {
     case 'bulkPause': return bulkControl('pause');
     case 'bulkResume': return bulkControl('resume');
     case 'bulkCancel': return bulkControl('cancel');
-    case 'confirmBulkCancel':
+    case 'confirmBulkCancel': {
       dialog.close();
       selected.clear();
-      post('cancel', '', value);
+      const ids = new Set(JSON.parse(value).ids);
+      if (s.tasks.some(t => ids.has(t.ID) && !canControl(t, 'cancel'))) toast('任务状态已变化，请重新选择');
+      else post('cancel', '', value);
       return render();
+    }
     case 'dismiss':
       return modal('移除失败任务？', '<p>仅移除此条失败记录，发送原件和已完成的文件会保留。</p>', 'dismiss',
         `<div class="actions">${btn('close', '保留')}${command('confirmDismiss', id, '移除', '', 'danger')}</div>`);
@@ -749,7 +852,10 @@ function action({action: op, id, value}) {
     case 'cancel':
       return modal('取消这次传输？', '<p>发送原件和已完成的文件会保留。</p>', 'cancel',
         `<div class="actions">${btn('close', '继续传输')}${command('confirmCancel', id, '取消传输', '', 'danger')}</div>`);
-    case 'confirmCancel': dialog.close(); return post('cancel', id);
+    case 'confirmCancel':
+      dialog.close();
+      if (!s.tasks.some(t => t.ID === id && canControl(t, 'cancel'))) return toast('任务状态已变化，无法取消');
+      return post('cancel', id);
     case 'limits': return editLimits();
     case 'saveLimits': {
       const data = {};
@@ -782,7 +888,12 @@ function action({action: op, id, value}) {
 }
 document.addEventListener('click', event => {
   const button = event.target.closest('button[data-action]');
-  if (button && !button.disabled) action(button.dataset);
+  if (button && !button.disabled) {
+    if (button.matches('[data-action=receiveRelay],[data-action=ignoreRelay]')) {
+      button.closest('.invitation')?.querySelectorAll('button').forEach(b => b.disabled = true);
+    }
+    action(button.dataset);
+  }
 });
 document.addEventListener('change', ({target}) => {
   const binding = /^(filesKey|clipboardKey)(?:Modifiers)?$/.exec(target.id);
@@ -870,11 +981,7 @@ window.airclipUpdate = snapshot => {
   if (!$('#live') || sameData(previous.tasks, s.tasks)) return;
   const rows = taskRows();
   all('#live .task').forEach((node, i) => {
-    const {done, size, pct, state} = taskSummary(rows[i]);
-    const bar = node.querySelector('.track');
-    bar.setAttribute('aria-valuenow', pct);
-    bar.firstElementChild.style.width = pct + '%';
-    node.querySelector('.sub').innerHTML = `<strong>${pct}%</strong><span class="grow">${bytes(done)} / ${bytes(size)}</span><span>${state}</span>`;
+    node.querySelector('.task-progress').innerHTML = taskProgress(taskSummary(rows[i]));
   });
 };
 post('ready');

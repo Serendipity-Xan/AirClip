@@ -29,7 +29,15 @@ const (
 	Failed    = "failed"
 )
 
+// Receipt describes what a successful upload actually proved. It is local
+// metadata, not part of the Windows UI, peer protocol or task control key.
+type Receipt struct {
+	Mode, TransferID string
+	PeerConfirmed    bool
+}
+
 type View struct {
+	Receipt                             Receipt `json:"-"`
 	ID, Batch, Name, Peer, Route, State string
 	Index, Total                        int
 	Size, Bytes, Speed                  int64
@@ -109,6 +117,7 @@ func Incoming(m protocol.TransferMeta) *Task {
 	t.Route(m.Mode)
 	return t
 }
+
 func (t *Task) live() bool { return t.local == Running || t.local == Paused }
 func (t *Task) signal()    { close(t.changed); t.changed = make(chan struct{}) }
 func (t *Task) Route(route string) {
@@ -163,8 +172,14 @@ func (t *Task) position(n int64) {
 		t.lastProgress = now
 	}
 }
-func OnSent(fn func(View)) { registry.Lock(); registry.sent = fn; registry.Unlock() }
-func (t *Task) Finish(ok bool) {
+func OnSent(fn func(View))     { registry.Lock(); registry.sent = fn; registry.Unlock() }
+func (t *Task) Finish(ok bool) { t.finish(ok, Receipt{}) }
+
+// FinishUpload publishes the result and Done atomically. Calling Route here
+// would reset byte progress, and a batch result can mix stream and offline.
+func (t *Task) FinishUpload(receipt Receipt) { t.finish(true, receipt) }
+
+func (t *Task) finish(ok bool, receipt Receipt) {
 	if t == nil {
 		return
 	}
@@ -178,6 +193,7 @@ func (t *Task) Finish(ok bool) {
 		return
 	}
 	t.cleanup = nil
+	t.v.Receipt = receipt
 	t.local = Done
 	t.releaseGroup()
 	t.v.Finished = time.Now()

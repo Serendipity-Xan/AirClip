@@ -223,6 +223,30 @@
     update({...state,lanReady:false});
     assert(find('.presence').innerText.includes('仅服务器在线') && button('picker').disabled && button('push').disabled &&
       find('.channel').innerText.includes('无可用通道'), 'server-only device misreported without discovery');
+    const direct = {...peer,mask:0,policyMask:2,canDirect:true};
+    update({...state,lanReady:false,devices:[direct]});
+    assert(find('.presence').innerText.includes('仅服务器在线') && find('.channel').innerText.includes('尝试 P2P 直连') &&
+      find('.connection').innerText.includes('不会自动中转') && !requests.length, 'P2P advertised as LAN or auto relay');
+    click('picker'); expect('picker',peer.id); click('push'); expect('push',peer.id);
+    click('nav2'); assert(find('.peer').innerText.includes('可尝试 P2P 直连') && !find('.peer').innerText.includes('无可用通道'), 'P2P peer shown as blocked'); click('nav0');
+    update({...state,devices:[{...direct,mask:1,policyMask:7,canStore:true}]});
+    assert(find('.channel').innerText.includes('P2P 直连') && !button('storeWait'), 'LAN discovery or storage displaced P2P');
+    update({...state,devices:[{...direct,serverOnline:false}]});
+    assert(button('picker').disabled && button('push').disabled, 'off-server P2P was offered');
+    update({...state,devices:[{...direct,lanOnline:true,available:true,mask:1,policyMask:3}]});
+    assert(find('.channel').innerText.includes('局域网直连') && !find('.channel').innerText.includes('P2P'), 'P2P displaced live LAN');
+    update({...state,devices:[{...direct,lanOnline:true}]});
+    assert(find('.channel').innerText.includes('P2P 直连'), 'masked live LAN displaced P2P');
+    const eligible = {...peer,serverOnline:false,mask:0,policyMask:4,canStore:true};
+    update({...state,lanReady:false,devices:[eligible],waitID:'storage-pending',waitingFor:eligible.name});
+    assert(find('.channel').innerText.includes('需手动选择') && find('.connection').innerText.includes('15 秒') &&
+      !button('storeWait') && !requests.length, 'manual storage confused with automatic relay or web consent');
+    click('cancelWait'); expect('cancelWait','storage-pending');
+    click('picker'); expect('picker',peer.id); click('push'); expect('push',peer.id);
+    update({...state,devices:[{...eligible,mask:1,policyMask:5}]});
+    assert(find('.channel').innerText.includes('局域网直连') && find('.connection').innerText.includes('可选公网暂存'), 'lost LAN wait path');
+    update({...state,ready:false,devices:[eligible]});
+    assert(button('picker').disabled && button('push').disabled, 'storage bypassed helper readiness');
     const manual = {...peer,address:'10.77.0.2:18443',lanOnline:true,available:true};
     update({...state,lanReady:false,devices:[manual]});
     assert(find('.presence').innerText.includes('局域网在线') && find('.channel').innerText.includes('局域网直连'), 'manual LAN hidden');
@@ -322,6 +346,53 @@
     assert(modals.map(m => m.value).join() === 'true,false', 'modal drag protection');
     click('target'); click('default', '[data-id=two]'); expect('default', 'two');
     click('default', '[data-id=""]'); expect('default'); click('close');
+    const invite = {id:'invite-a',device:'phone',target:'and-123456',batch:'group',kind:'file',name:'<img id="unsafe">.pdf',
+      size:2048,index:0,total:3,route:'stream'};
+    const invitationState = {tasks:[],records:[],relayInvites:[invite]};
+    update(invitationState);
+    assert(!requests.length && button('invitations') && !button('receiveRelay'), 'invitation accepted on arrival');
+    click('invitations');
+    const staleButton = button('receiveRelay');
+    assert(!requests.length && staleButton.innerText.includes('接收当前 1 项') && !find('#unsafe') &&
+      find('.invitation').innerText.includes('已到 1 / 3 项') && find('.invitation').innerText.includes('2.0 KB') &&
+      !find('.task') && !find('.record') && !find('.count').textContent, 'partial invitation blocked or treated as a transfer');
+    const revised = {...invite,id:'invite-b'};
+    const more = {...invite,id:'invite-c',index:1,name:'design.png'};
+    const otherInvite = {...invite,id:'invite-d',target:'and-654321',batch:'other',total:1,kind:'text',name:'剪贴板文本'};
+    const revisedState = {...invitationState,relayInvites:[more,revised,otherInvite]};
+    update(revisedState);
+    staleButton.click();
+    assert(!requests.length && document.querySelectorAll('.invitation').length === 2 &&
+      button('receiveRelay').innerText.includes('接收当前 2 项') && button('receiveRelay').dataset.id === revised.id &&
+      find('.invitation').innerText.includes('123456') && find('.invitation').innerText.includes('design.png'), 'stale or crossed invitation');
+    await shot('mac-invitations');
+    click('receiveRelay'); button('ignoreRelay').click();
+    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch, 'missing invitation session');
+    expect('receiveRelay',revised.id);
+    click('ignoreRelay','[data-id=invite-d]'); expect('ignoreRelay',otherInvite.id);
+    const sentItem = {...invite,id:'sent-a',device:'<img id="unsafe">',total:2,expiresAtMs:Date.now() + 3600000};
+    const sentState = {relayInvites:[{...invite,route:'offline',total:1}],outgoingLoaded:true,relayOutgoing:[sentItem,
+      {...sentItem,id:'sent-b',index:1,inFlight:true},{...sentItem,id:'expired',expiresAtMs:1}]};
+    update(sentState);
+    assert(!requests.length && find('.invitation').innerText.includes('离线暂存') && !find('#unsafe') &&
+      find('.outgoing').innerText.includes('2.0 KB') && find('.outgoing').innerText.includes('到期') &&
+      find('section').innerText.includes('领取中') && document.querySelectorAll('[data-action=revokeRelay]').length === 1,
+      'outgoing snapshot leaked markup, auto fetched, or enabled an expired or claimed entry');
+    await shot('mac-outgoing');
+    click('refreshRelay');
+    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch, 'refresh session');
+    expect('refreshRelay');
+    click('revokeRelay');
+    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch, 'revoke session');
+    expect('revokeRelay',sentItem.id);
+    const oldRevoke = button('revokeRelay');
+    update({outgoingLoaded:true,relayOutgoing:[]});
+    oldRevoke.click();
+    assert(!requests.length && !button('revokeRelay') && find('section').innerText.includes('本次刷新没有'), 'stale revoke handle');
+    update({...sentState,network:{...network,connected:false}});
+    assert(!button('refreshRelay') && !button('revokeRelay') && !button('receiveRelay') && !button('ignoreRelay') &&
+      !requests.length && !find('.outgoing'), 'stale relay controls on disconnect');
+    update(); click('nav0');
     click('live');
     const pauseButton = button('pause');
     update({tasks: [{Bytes: 300 * mb, ...Object.fromEntries(Object.entries(task).filter(([key]) => key !== 'Bytes').reverse())}]});
@@ -337,6 +408,30 @@
     const first = {...task, ID:'first', Batch:'set', Total:3, Size:100, Bytes:20};
     const second = {...first, ID:'second', Bytes:30};
     const remote = {...task, ID:'remote', State:'paused', RemotePaused:true, Pausable:false};
+    const queued = {...task, State:'queued', Route:'relay', Bytes:task.Size, Note:'已完成', WholePaused:true};
+    const stored = {...queued, State:'stored', Route:'offline', LocalPaused:true, RemotePaused:true};
+    update({tasks:[queued]});
+    const checkWaiting = (status, channel) => {
+      const text = find('.task')?.innerText || '';
+      assert(find('.count').textContent === '1' && text.includes(status) && text.includes(channel) &&
+        !/已完成|已送达|已暂停|100%/.test(text), `incorrect waiting status: ${text}`);
+      assert(!button('pause') && !button('resume') && !button('bulkPause') && !button('bulkResume'), 'waiting task pausable');
+    };
+    checkWaiting('请求已接纳，尚未交付', '公网中转');
+    click('cancel'); click('confirmCancel'); expect('cancel', 'job');
+    update({tasks:[{...queued, Cancellable:false}]});
+    assert(!button('cancel') && !button('bulkCancel'), 'non-cancellable queue');
+    update({tasks:[queued]}); click('cancel'); update({tasks:[stored]}); click('confirmCancel');
+    assert(!requests.length && !button('cancel') && !button('bulkCancel'), 'stored task cancelled');
+    checkWaiting('服务器暂存，等待对端接收', '离线暂存');
+    update({tasks:[{...stored, Note:'已送达', Bytes:1}]});
+    checkWaiting('服务器暂存，等待对端接收', '离线暂存');
+    const waitingBatch = [finished, {...queued, Batch:'set'}, {...stored, ID:'held', Batch:'set'}];
+    update({tasks:waitingBatch});
+    assert(find('.count').textContent === '2' && !find('.task').innerText.includes('已完成'), 'waiting batch dropped');
+    click('all'); click('bulkCancel'); click('confirmBulkCancel'); expect('cancel', '', JSON.stringify({ids:['job'], whole:true}));
+    update({tasks:[first, ...waitingBatch]}); click('all'); click('bulkPause');
+    expect('pause', '', JSON.stringify({ids:['first'], whole:true}));
     const both = {...remote, LocalPaused:true, Pausable:true};
     update({tasks:[both]});
     assert(find('.task').innerText.includes('双方已暂停') && button('resume').title === '解除本机暂停', 'local pause obscured');
@@ -447,7 +542,8 @@
     click('nav3'); click('permission'); expect('permission');
     find('[data-toggle=auto]').click(); expect('auto', '', 'false');
     update({waitID:'w1', waitingFor:'<img id="unsafe">', activePort:1234, lanPort:4567, cacheDays:7, cacheMB:2048});
-    assert(!find('#unsafe') && find('.wait').innerText.includes('15 秒'), 'unsafe wait panel');
+    assert(!find('#unsafe') && find('.wait').innerText.includes('15 秒') && !button('storeWait'), 'unsafe wait panel');
+    assert(find('main').innerText.includes('超时不会自动上传') && find('main').innerText.includes('P2P 直连，失败不会自动中转'), 'missing storage disclosure');
     click('cancelWait'); expect('cancelWait','w1');
     for (const op of ['open','directory','configuration','clean']) {click(op);expect(op);}
     click('limits');

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,8 +30,9 @@ type ClipboardPullPayload struct {
 }
 
 type clipboardWaiter struct {
-	toDeviceID string
-	ch         chan ClipboardPullPayload
+	ctx                      context.Context
+	fromDeviceID, toDeviceID string
+	ch                       chan ClipboardPullPayload
 }
 
 const (
@@ -102,7 +104,7 @@ type StreamSession struct {
 	pipe      *RingPipe
 	claimed   atomic.Bool
 	claimedCh chan struct{}
-	doneCh    chan error
+	doneCh    chan StreamResult
 	finishOne sync.Once
 }
 
@@ -121,8 +123,13 @@ func (s *StreamSession) Claimed() <-chan struct{} {
 	return s.claimedCh
 }
 
-// Done delivers the receiver's completion result (nil on full transfer, error on abort).
-func (s *StreamSession) Done() <-chan error {
+// StreamResult separates stream completion from an optional application commit.
+type StreamResult struct {
+	Err       error
+	Committed <-chan bool
+}
+
+func (s *StreamSession) Done() <-chan StreamResult {
 	return s.doneCh
 }
 
@@ -138,8 +145,12 @@ func (s *StreamSession) CloseReader(err error) {
 
 // Finish notifies the push handler that the pull handler has completed.
 func (s *StreamSession) Finish(err error) {
+	s.FinishWithReceipt(err, nil)
+}
+
+func (s *StreamSession) FinishWithReceipt(err error, committed <-chan bool) {
 	s.finishOne.Do(func() {
-		s.doneCh <- err
+		s.doneCh <- StreamResult{Err: err, Committed: committed}
 	})
 }
 
@@ -353,7 +364,7 @@ func (h *Hub) DeliverP2PAnswer(sessionID, fromDeviceID string, candidates []stri
 }
 
 // RegisterClipboardPull registers a one-shot waiter for an on-demand remote clipboard pull.
-func (h *Hub) RegisterClipboardPull(requestID, toDeviceID string) (<-chan ClipboardPullPayload, error) {
+func (h *Hub) RegisterClipboardPull(ctx context.Context, requestID, fromDeviceID, toDeviceID string) (<-chan ClipboardPullPayload, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, exists := h.clipboardWaiters[requestID]; exists {
@@ -361,10 +372,34 @@ func (h *Hub) RegisterClipboardPull(requestID, toDeviceID string) (<-chan Clipbo
 	}
 	ch := make(chan ClipboardPullPayload, 1)
 	h.clipboardWaiters[requestID] = &clipboardWaiter{
-		toDeviceID: toDeviceID,
-		ch:         ch,
+		ctx:          ctx,
+		fromDeviceID: fromDeviceID,
+		toDeviceID:   toDeviceID,
+		ch:           ch,
 	}
 	return ch, nil
+}
+
+// Check the deadline under the hub lock even if the timer or handler has
+// not run yet. HEAD and delivery must agree on the same request lifetime.
+func (h *Hub) liveClipboardPullLocked(id string) *clipboardWaiter {
+	w := h.clipboardWaiters[id]
+	if w == nil || w.ctx.Err() != nil {
+		return nil
+	}
+	if deadline, ok := w.ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return nil
+	}
+	return w
+}
+
+// PendingClipboardPull lets a responder verify that an HTTP request is
+// still waiting. The check does not consume the response slot.
+func (h *Hub) PendingClipboardPull(id, requester, responder string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	w := h.liveClipboardPullLocked(id)
+	return w != nil && requester != "" && requester != responder && w.fromDeviceID == requester && w.toDeviceID == responder
 }
 
 // CancelClipboardPull removes a pending clipboard pull waiter.
@@ -377,18 +412,13 @@ func (h *Hub) CancelClipboardPull(requestID string) {
 // DeliverClipboardPull delivers an in-memory clipboard payload to the waiting pull HTTP handler.
 func (h *Hub) DeliverClipboardPull(requestID string, payload ClipboardPullPayload) bool {
 	h.mu.Lock()
-	w, ok := h.clipboardWaiters[requestID]
-	if !ok {
-		h.mu.Unlock()
+	defer h.mu.Unlock()
+	w := h.liveClipboardPullLocked(requestID)
+	if w == nil {
 		return false
 	}
 	delete(h.clipboardWaiters, requestID)
-	h.mu.Unlock()
-
-	select {
-	case w.ch <- payload:
-	default:
-	}
+	w.ch <- payload // One buffered slot, consumed exactly once under h.mu.
 	return true
 }
 
@@ -398,7 +428,7 @@ func (h *Hub) CreateStream(meta protocol.TransferMeta) *StreamSession {
 		Meta:      meta,
 		pipe:      NewRingPipe(DefaultRingPipeSize),
 		claimedCh: make(chan struct{}),
-		doneCh:    make(chan error, 1),
+		doneCh:    make(chan StreamResult, 1),
 	}
 
 	h.mu.Lock()

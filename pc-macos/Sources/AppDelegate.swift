@@ -12,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let defaults = UserDefaults.standard
     var state: CoreEvent?
     var networkInfo: CoreEvent?
+    var relayInvites: [RelayItem] = []
+    var relayOutgoing: [RelayItem]?
+    var revoking: (item: RelayItem, sheet: NSWindow)?
     var networkRequests: [String: NetworkRequest] = [:]
     var networkReceipts: [Command] = []
     var launchedAtLogin = false
@@ -40,7 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var restarts = 0
     var exiting = false
     var retrying = Set<String>()
-    lazy var waitPanel = SendWaitPanel { [weak self] in self?.cancelWait() }
+    lazy var waitPanel = SendWaitPanel(onCancel: { [weak self] in self?.cancelWait() },
+                                      onStore: { [weak self] command in self?.core.send(command) })
     var waitID = ""
     var waitTarget = ""
     var receivedDevices = false
@@ -270,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             row.isEnabled = enabled && action != nil
         }
         item("打开 AirClip", #selector(showWindow))
+        if !relayInvites.isEmpty { item("查看待收内容", #selector(showInvites)) }
         item("\(devices.destination?.name ?? "请选择目标设备") · \(journal.active.count) 项传输中")
         if let reason = devices.destination?.blockedReason, !reason.isEmpty { item(reason) }
         if !message.isEmpty && message != devices.destination?.blockedReason { item(String(message.prefix(55))) }
@@ -277,7 +282,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !devices.targets.isEmpty {
             let sub = NSMenu()
             for device in devices.targets {
-                let status = device.lan && !device.available ? "在线，无可用局域网通道" : device.presence
+                let status = device.prefersP2P ? device.presence + "，可尝试 P2P 直连" :
+                    !device.available && device.canStore == true ? device.presence + "，等待时可选公网暂存" :
+                    device.lan && !device.available ? "在线，无可用局域网通道" : device.presence
                 let row = sub.addItem(withTitle: "\(device.name) · \(device.id.suffix(6)) · \(status)", action: #selector(selectDevice(_:)), keyEquivalent: "")
                 row.target = self
                 row.representedObject = device.id
@@ -300,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func cancelWait() {
+        waitPanel.hide()
         if !waitID.isEmpty { core.send(["op": "cancelWait", "id": waitID]) }
     }
     @objc func showAbout() {
@@ -308,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func quit() { NSApp.terminate(nil) }
     @objc private func showZone() { zone.show() }
+    @objc private func showInvites() { page = "transfers"; showWindow() }
     @objc private func showSettings() { page = "settings"; showWindow() }
     @objc private func selectDevice(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { devices.select(id); render() }
