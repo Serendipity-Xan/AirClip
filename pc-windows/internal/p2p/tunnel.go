@@ -104,6 +104,7 @@ type BatchResult struct {
 
 // OfferOptions configures a responder P2P session triggered by a WS p2p_offer.
 type OfferOptions struct {
+	GroupGeneration   *uint64 // Local generation of the authenticated signalling connection.
 	Store             *config.Store
 	GetConfig         func() config.Config
 	ControlURL        string
@@ -836,9 +837,23 @@ func sendSingleFile(
 	copy(sum[:], hasher.Sum(nil))
 	endPayload := EncodeFileEnd(totalBytes, sum)
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	// Data and SACKs alone cannot commit the file. Once any FILE_END
+	// datagram is sent, the peer may commit even if all its replies are lost.
+	var submitted bool
 	sendFileEnd := func() {
 		f := SealFrame(aead, FrameFileEnd, RoleInitiator, fileIdx, nextSeq, nextNonce(), endPayload)
-		_, _ = conn.WriteToUDP(f, remoteAddr)
+		if n, err := conn.WriteToUDP(f, remoteAddr); err == nil && n == len(f) {
+			submitted = true
+		}
+	}
+	endFailure := func(err error) error {
+		if submitted {
+			return fmt.Errorf("%w: %w", ErrDeliveryUnconfirmed, err)
+		}
+		return err
 	}
 	sendFileEnd()
 
@@ -850,30 +865,38 @@ func sendSingleFile(
 	for {
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, endFailure(ctx.Err())
 		case <-endDeadline.C:
-			return 0, errors.New("FILE_END_ACK timeout")
+			return 0, endFailure(errors.New("FILE_END_ACK timeout"))
 		case <-endRetry.C:
 			sendFileEnd()
 		case pkt, ok := <-recvCh:
 			if !ok {
-				return 0, errors.New("socket closed waiting for FILE_END_ACK")
+				return 0, endFailure(errors.New("socket closed waiting for FILE_END_ACK"))
 			}
 			frame, err := OpenFrame(aead, pkt.data)
 			if err != nil || frame.Role != RoleResponder || frame.FileIdx != fileIdx {
 				continue
 			}
-			if frame.Type == FrameFileEndAck && len(frame.Payload) >= 1 {
-				if frame.Payload[0] == FileEndOK {
-					return int64(totalBytes), nil
+			if frame.Type == FrameFileEndAck && len(frame.Payload) == FileEndAckPayloadSize {
+				switch frame.Payload[0] {
+				case FileEndOK:
+					if submitted {
+						return int64(totalBytes), nil
+					}
+				case FileEndErr:
+					return 0, errors.New("receiver rejected FILE_END")
 				}
-				return 0, errors.New("receiver reported SHA-256 or size mismatch on FILE_END")
 			}
 		}
 	}
 }
 
+// ErrDeliveryUnconfirmed forbids replay over a new session or another route.
+var ErrDeliveryUnconfirmed = errors.New("P2P file delivery unconfirmed")
+
 type activeRecvFile struct {
+	endReceive   func()
 	startReply   []byte
 	task         *transfer.Task
 	stopSync     func()
@@ -917,13 +940,16 @@ func (a *activeRecvFile) writeBytes(p []byte) error {
 }
 
 func (a *activeRecvFile) abort() {
+	if a == nil {
+		return
+	}
+	if a.endReceive != nil {
+		a.endReceive()
+	}
 	a.task.Finish(false)
 	if a.stopSync != nil {
 		a.stopSync()
 		a.stopSync = nil
-	}
-	if a == nil {
-		return
 	}
 	if a.file != nil {
 		_ = a.file.Close()
@@ -1161,20 +1187,21 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		}
 
 		transferMeta := protocol.TransferMeta{
-			TransferID:     fmt.Sprintf("%s_%d", opts.SessionID, fileIdx),
-			BatchID:        batchID,
-			BatchIndex:     active.meta.BatchIndex,
-			BatchTotal:     batchTotal,
-			FromDeviceID:   active.meta.FromDeviceID,
-			FromDeviceName: fromName,
-			ToDeviceID:     active.meta.ToDeviceID,
-			Kind:           kind,
-			Filename:       filename,
-			MimeType:       active.meta.MimeType,
-			Size:           int64(active.writtenBytes),
-			Mode:           protocol.ModeP2P,
-			SyncSource:     protocol.NormalizeSyncSource(active.meta.SyncSource),
-			CreatedAt:      time.Now().Unix(),
+			GroupGeneration: opts.GroupGeneration,
+			TransferID:      fmt.Sprintf("%s_%d", opts.SessionID, fileIdx),
+			BatchID:         batchID,
+			BatchIndex:      active.meta.BatchIndex,
+			BatchTotal:      batchTotal,
+			FromDeviceID:    active.meta.FromDeviceID,
+			FromDeviceName:  fromName,
+			ToDeviceID:      active.meta.ToDeviceID,
+			Kind:            kind,
+			Filename:        filename,
+			MimeType:        active.meta.MimeType,
+			Size:            int64(active.writtenBytes),
+			Mode:            protocol.ModeP2P,
+			SyncSource:      protocol.NormalizeSyncSource(active.meta.SyncSource),
+			CreatedAt:       time.Now().Unix(),
 		}
 
 		var deliverErr error
@@ -1185,7 +1212,16 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 				deliverErr = cerr
 			} else {
 				active.file = nil
-				deliverErr = cachedIngestor.IngestCachedFile(transferMeta, active.filePath, int64(active.writtenBytes))
+				if dst, ok := cachedIngestor.(protocol.VerifiedFileIngestor); ok {
+					deliverErr = dst.IngestVerifiedFile(transferMeta, active.filePath, transferMeta.Size, gotSum, func() error {
+						if active.task != nil && active.task.State() == transfer.Cancelled {
+							return transfer.ErrCancelled
+						}
+						return ctx.Err()
+					})
+				} else {
+					deliverErr = cachedIngestor.IngestCachedFile(transferMeta, active.filePath, int64(active.writtenBytes))
+				}
 			}
 		} else {
 			if _, serr := active.file.Seek(0, io.SeekStart); serr != nil {
@@ -1202,15 +1238,16 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			if opts.Logf != nil {
 				opts.Logf("p2p responder deliver failed session=%s file_idx=%d: %v", opts.SessionID, fileIdx, deliverErr)
 			}
-			if !active.isText && active.filePath != "" && !active.tempFile {
-				_ = os.Remove(active.filePath)
-			}
+			active.abort()
 			active = nil
 			completedFiles[fileIdx] = FileEndErr
 			sendFileEndAck(fileIdx, FileEndErr)
 			return
 		}
 
+		if active.endReceive != nil {
+			active.endReceive()
+		}
 		active.task.Finish(true)
 		if active.stopSync != nil {
 			active.stopSync()
@@ -1247,6 +1284,9 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			var meta FileStartMeta
 			if err := json.Unmarshal(frame.Payload, &meta); err != nil {
 				return false, nil
+			}
+			if opts.GroupGeneration != nil && opts.GetConfig != nil && *opts.GroupGeneration != opts.GetConfig().GroupGeneration {
+				return true, ErrRouteDisabled
 			}
 			reply, allowed := opts.admit(meta, frame.Payload)
 			if !allowed {
@@ -1306,6 +1346,9 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 				recvFile.task = transfer.Begin(meta.BatchID, meta.BatchIndex, meta.BatchTotal, meta.Filename, meta.FromDeviceName, meta.Size, false)
 				recvFile.task.Route(protocol.ModeP2P)
 				recvFile.stopSync = recvFile.task.Sync(ctx, directhttp.Client, opts.ControlURL, opts.Token)
+			}
+			if tracker, ok := opts.Ingestor.(protocol.ReceiveTracker); ok {
+				recvFile.endReceive = tracker.BeginReceive(protocol.TransferMeta{GroupGeneration: opts.GroupGeneration, FromDeviceID: meta.FromDeviceID, BatchID: meta.BatchID, BatchTotal: meta.BatchTotal})
 			}
 			active = recvFile
 			ack := SealFrame(aead, FrameFileStartAck, RoleResponder, frame.FileIdx, 0, nextNonce(), active.startReply)

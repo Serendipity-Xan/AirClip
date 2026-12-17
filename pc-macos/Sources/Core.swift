@@ -7,6 +7,8 @@ struct Device: Codable, Equatable {
     var online: Bool? = nil
     var hidden: Bool? = nil
     var keep: Bool? = nil
+    var mask: Int? = nil
+    var blockedReason: String? = nil
 }
 
 struct CoreEvent: Decodable {
@@ -15,11 +17,11 @@ struct CoreEvent: Decodable {
     let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
     let direction, device, target, phase, path: String?
     let size, done, speed, deadlineMs: Int64?
-    let paths: [String]?
+    let paths, ids: [String]?
     let devices: [Device]?
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
-    let allowFiles, allowFilePull, groupChanged: Bool?
+    let allowFiles, groupChanged, localPaused, wholePaused, awaitDelivery: Bool?
     let groupEpoch: UInt64?
 }
 
@@ -95,7 +97,7 @@ final class Core {
                 if line.count >= (128 << 20) {
                     DispatchQueue.main.async { self.onWarning?("剪贴板内容过大，请改为发送文件。") }
                     guard let id = command["id"] as? String else { return }
-                    line = try JSONSerialization.data(withJSONObject: ["op": "clipboard", "kind": "empty", "id": id])
+                    line = try JSONSerialization.data(withJSONObject: ["op": "clipboard", "kind": "error", "reason": "unsupported", "id": id, "groupEpoch": epoch])
                 }
                 line.append(10)
                 try self.input.fileHandleForWriting.write(contentsOf: line)

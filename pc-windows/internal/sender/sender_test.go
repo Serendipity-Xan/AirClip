@@ -129,7 +129,7 @@ func TestSenderLANFirstAndSyncSourceHeader(t *testing.T) {
 	var relayHits atomic.Int32
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		relayHits.Add(1)
-		_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream})
+		_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream, Bytes: r.ContentLength})
 	}))
 	defer relaySrv.Close()
 

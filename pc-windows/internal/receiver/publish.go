@@ -1,6 +1,7 @@
 package receiver
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -10,15 +11,26 @@ import (
 	"syscall"
 )
 
-func (a *Aggregator) publish(item *receivedItem) error {
-	if item.path == "" || a.getConfig == nil {
-		return nil
+// Keep every unverified upload outside published folders, including when
+// the cache itself is the destination. Never expose a replay under a new name.
+func (a *Aggregator) stage(r io.Reader) (string, int64, error) {
+	f, path, err := a.CreateCacheFile("", "")
+	if err != nil {
+		return "", 0, err
 	}
-	dir := a.getConfig().ReceiveDir
-	if dir == "" {
-		return nil
+	bw := bufio.NewWriterSize(f, streamCopyBufSize)
+	n, err := io.CopyBuffer(bw, r, make([]byte, streamCopyBufSize))
+	if err == nil {
+		err = bw.Flush()
 	}
-	return publishInDir(item, dir)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return "", n, err
+	}
+	return path, n, nil
 }
 
 func publishInDir(item *receivedItem, dir string) error {
@@ -28,7 +40,7 @@ func publishInDir(item *receivedItem, dir string) error {
 	name := SanitizeFilename(item.meta.Filename)
 	path, err := moveUnique(item.path, dir, name)
 	if errors.Is(err, syscall.EXDEV) {
-		path, err = copyAcrossVolumes(item.path, dir, name)
+		path, err = checkedCopyAcrossVolumes(item.path, dir, name, item.check)
 	}
 	if err != nil {
 		return err
@@ -60,6 +72,22 @@ func moveUnique(src, dir, name string) (string, error) {
 // Copy once to a private temporary file on the destination volume. Only a
 // complete, closed file can become visible under the requested name.
 func copyAcrossVolumes(src, dir, name string) (string, error) {
+	return checkedCopyAcrossVolumes(src, dir, name, nil)
+}
+
+type checkedReader struct {
+	io.Reader
+	check func() error
+}
+
+func (r checkedReader) Read(buf []byte) (int, error) {
+	if err := r.check(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(buf)
+}
+
+func checkedCopyAcrossVolumes(src, dir, name string, check func() error) (string, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return "", err
@@ -69,12 +97,19 @@ func copyAcrossVolumes(src, dir, name string) (string, error) {
 		_ = in.Close()
 		return "", err
 	}
-	_, err = io.Copy(out, in)
+	var source io.Reader = in
+	if check != nil {
+		source = checkedReader{in, check}
+	}
+	_, err = io.Copy(out, source)
 	_ = in.Close()
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
 	var path string
+	if err == nil && check != nil {
+		err = check()
+	}
 	if err == nil {
 		path, err = moveUnique(out.Name(), dir, name)
 	}

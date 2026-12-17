@@ -1,6 +1,7 @@
 package receiver
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,6 +107,32 @@ func TestPublishWithoutClobber(t *testing.T) {
 				t.Fatalf("unexpected source after publish: %v", err)
 			}
 		})
+	}
+}
+
+func TestCopyCancellationBeforePublish(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(t.TempDir(), "incoming.part")
+	if err := os.WriteFile(src, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := errors.New("cancelled")
+	reads := 0
+	_, err := checkedCopyAcrossVolumes(src, dir, "out.bin", func() error {
+		reads++
+		if reads > 1 {
+			return cancelled
+		}
+		return nil
+	})
+	if !errors.Is(err, cancelled) {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) > 0 {
+		t.Fatal("partial visible", err)
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "keep" {
+		t.Fatal("removed source", err)
 	}
 }
 

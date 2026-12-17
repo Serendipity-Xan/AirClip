@@ -420,6 +420,18 @@ func TestLANMultipartZeroCopyOutOfOrderAndIdempotent(t *testing.T) {
 	// 3. Upload chunk 1 twice (idempotent retry)
 	putChunk(1)
 	putChunk(1)
+	conflict := bytes.Clone(payload[initOut.ChunkSize : 2*initOut.ChunkSize])
+	conflict[0] ^= 1
+	bad, _ := http.NewRequest(http.MethodPut, baseURL+"/api/v1/lan/multipart/"+initOut.TransferID+"/1", bytes.NewReader(conflict))
+	bad.Header.Set("Authorization", "Bearer "+cfg.Token)
+	res, err := client.Do(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("conflicting chunk status=%d", res.StatusCode)
+	}
 
 	// 4. Complete
 	compReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/lan/multipart/%s/complete", baseURL, initOut.TransferID), nil)

@@ -53,7 +53,7 @@ func TestLANPeerRouteExchange(t *testing.T) {
 			return
 		}
 		relayHits.Add(1)
-		_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream})
+		_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream, Bytes: r.ContentLength})
 	}))
 	defer relay.Close()
 	pc, phone := routeStore(t, "pc", relay.URL), routeStore(t, "phone", relay.URL)
@@ -165,7 +165,7 @@ func TestP2PRouteExchangeAndReselect(t *testing.T) {
 			}
 		case "/api/v1/relay/push":
 			relays.Add(1)
-			_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream})
+			_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream, Bytes: r.ContentLength})
 		default:
 			http.NotFound(w, r)
 		}
@@ -229,7 +229,7 @@ func TestRouteRetrySkipsCompletedItems(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(protocol.ErrorResponse{Code: "ROUTE_DISABLED"})
 						return
 					}
-					_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream})
+					_ = json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Mode: protocol.ModeStream, Bytes: r.ContentLength})
 				default:
 					http.NotFound(w, r)
 				}

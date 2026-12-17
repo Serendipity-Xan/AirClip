@@ -33,8 +33,8 @@ func TestApplyInstances(t *testing.T) {
 	other.change(Paused, true)
 	registry.Unlock()
 	ApplyInstances(both, Running, true)
-	if other.State() != Paused || retry.State() != Running {
-		t.Fatal("remote pause overridden")
+	if other.State() != Running || !other.View().RemotePaused || retry.State() != Running {
+		t.Fatal("resume should release only the local pause")
 	}
 	ApplyInstances(both, Cancelled, true)
 	if other.State() != Cancelled || retry.State() != Cancelled {

@@ -40,7 +40,7 @@ type Config struct {
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`
-	AllowFilePull          bool              `json:"allow_file_pull,omitempty"`
+	GroupGeneration        uint64            `json:"-"` // Process-local generation for authenticated, in-flight work.
 	JoinedGroup            bool              `json:"joined_group,omitempty"`
 	ReceiveDir             string            `json:"receive_dir,omitempty"`
 	Theme                  string            `json:"theme,omitempty"`
@@ -343,6 +343,9 @@ func SaveToPath(path string, cfg Config) error {
 
 // Store provides thread-safe read/update access to Config with change listeners.
 type Store struct {
+	// Receivers may hold a read lock across the final generation check and
+	// publication. Get is safe there, Update and nested RLock are not.
+	GroupLock sync.RWMutex
 	mu        sync.RWMutex
 	path      string
 	cfg       Config
@@ -396,22 +399,30 @@ func (s *Store) Update(fn func(*Config)) (Config, error) {
 
 // A superseded poll must not rewrite the config or notify listeners.
 func (s *Store) updateIf(fn func(*Config) bool) (Config, error) {
+	s.GroupLock.Lock()
 	s.mu.Lock()
 	next := s.cfg.clone()
 	if !fn(&next) {
 		current := s.cfg.clone()
 		s.mu.Unlock()
+		s.GroupLock.Unlock()
 		return current, nil
 	}
 	next.Normalize()
 	if err := SaveToPath(s.path, next); err != nil {
 		previous := s.cfg.clone()
 		s.mu.Unlock()
+		s.GroupLock.Unlock()
 		return previous, err
+	}
+	next.GroupGeneration = s.cfg.GroupGeneration
+	if next.Token != s.cfg.Token {
+		next.GroupGeneration++
 	}
 	s.cfg = next.clone()
 	listeners := append([]func(Config){}, s.listeners...)
 	s.mu.Unlock()
+	s.GroupLock.Unlock()
 
 	for _, l := range listeners {
 		l(next.clone())

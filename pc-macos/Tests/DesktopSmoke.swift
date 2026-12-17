@@ -78,6 +78,49 @@ struct DesktopSmoke {
         precondition(visible().isEmpty && d.waitID.isEmpty)
     }
 
+    // Use a private pasteboard and a disposable history. An absent text body
+    // deterministically fails before changing the board, exercising the same
+    // failure path as a rejected AppKit write, without changing permissions.
+    static func exerciseDelivery(_ d: AppDelegate, board: NSPasteboard) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let original = d.journal
+        d.journal = Journal(folder: folder)
+        defer {
+            d.journal.flush()
+            d.journal = original
+            d.render()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        func feed(_ fields: Command) throws {
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data), board: board)
+        }
+        for id in ["short", "large"] {
+            let base: Command = ["event": "transfer", "id": id, "direction": "receive", "kind": "text", "route": "lan"]
+            try feed(base.merging(["phase": "running"]) { _, new in new })
+            try feed(["event": "publish", "kind": "text", "ids": [id]])
+            try feed(["event": "status", "ids": [id], "auto": true, "message": "已收到"])
+            var end = base
+            end["phase"] = "success"
+            end["awaitDelivery"] = true
+            if id == "short" { end["text"] = "sample" }
+            try feed(end)
+            precondition(d.isError && d.message.contains(id == "short" ? "重新复制" : "重发"))
+        }
+        try await wait("Delivery outcomes") { !d.rendering }
+        try await check(d, "document.querySelector('[data-action=nav1]').click(); document.querySelector('[data-action=tab2]').click(); document.querySelectorAll('.record [data-action=copy]').length === 1 && document.querySelector('.record').innerText.includes('重发')")
+        try await check(d, "document.querySelector('[data-action=clear]').click(); true")
+        try await wait("History confirmation") { d.window?.attachedSheet != nil }
+        guard let window = d.window, let sheet = window.attachedSheet else { preconditionFailure("Missing history sheet") }
+        try feed(["event": "transfer", "phase": "failed", "id": "late", "direction": "send", "name": "late.bin"])
+        window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
+        try await wait("Stale clear refused") { window.attachedSheet == nil && d.message.contains("未清空") && !d.rendering }
+        d.journal.flush()
+        precondition(Journal(folder: folder).records.count == 3)
+        try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
+    }
+
     static func exercise(_ d: AppDelegate) async throws {
         try await wait("Waiting for native state and JS ready") { d.loaded && d.state != nil && !d.rendering }
         precondition(d.window?.isVisible == true && d.qr != nil)
@@ -99,6 +142,9 @@ struct DesktopSmoke {
         }
         d.copyPairURI("invalid", board: board)
         precondition(board.string(forType: .string) == marker && d.journal.records.count == beforeCopy)
+        precondition(snapshot["allowFilePull"] == nil)
+        try await exerciseDelivery(d, board: board)
+        precondition(board.string(forType: .string) == marker)
         let afterCopy = try JSONSerialization.data(withJSONObject: d.snapshot())
         precondition(!String(decoding: afterCopy, as: UTF8.self).contains("private-smoke-check"))
         try await wait("Clipboard notice rendered") { !d.rendering }
@@ -126,6 +172,7 @@ struct DesktopSmoke {
             d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate" && d.defaults.string(forKey: "accent") == "teal" && !d.rendering
         }
         try await check(d, "document.querySelector('[data-action=nav3]').click(); !!document.querySelector('.reception [data-action=directory]') && !!document.querySelector('.reception [data-action=open]') && !!document.querySelector('[data-action=accent][data-value=teal][aria-pressed=true]')")
+        try await check(d, "!document.querySelector('[data-toggle=pullPermission]') && document.querySelector('main').innerText.includes('普通文件')")
         try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
         let oldCore = d.core
         weak var previousView = d.web

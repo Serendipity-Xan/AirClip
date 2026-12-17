@@ -10,6 +10,7 @@ import (
 
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/receiver"
+	"airclip/pc-windows/internal/sender"
 	"airclip/pc-windows/internal/transfer"
 )
 
@@ -36,13 +37,14 @@ type tracking struct {
 	target, kind, path, text string
 	batch, failure           string
 	last                     transfer.View
+	autoCopy, duplicate      bool
 }
 
 func (a *engine) OnIncoming(meta protocol.TransferMeta, task *transfer.Task, group string) bool {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	c := a.store.Get()
-	if a.ctx.Err() != nil || group != c.Token || (meta.ToDeviceID != "" && meta.ToDeviceID != c.DeviceID) || c.Hidden(meta.FromDeviceID) {
+	if a.ctx.Err() != nil || group != c.Token || (meta.GroupGeneration != nil && *meta.GroupGeneration != c.GroupGeneration) || (meta.ToDeviceID != "" && meta.ToDeviceID != c.DeviceID) || c.Hidden(meta.FromDeviceID) {
 		return false
 	}
 	a.track(meta.TransferID, task, meta.FromDeviceID, meta.Kind, "")
@@ -106,6 +108,10 @@ func (a *engine) update(id string, row *tracking, force bool) {
 // Never forward a raw network, filesystem or peer error to the journal.
 func failureMessage(note string, sending bool) string {
 	switch {
+	case note == sender.ErrNoAllowedRoute.Error():
+		return blockedRoute
+	case note == sender.ErrDeliveryUnconfirmed.Error():
+		return sender.ErrDeliveryUnconfirmed.Error()
 	case strings.Contains(note, "超时"), strings.Contains(note, "timeout"), strings.Contains(note, "deadline exceeded"):
 		return "传输超时，请确认对方在线后重试"
 	case strings.Contains(note, "空间"), strings.Contains(note, "no space left"):
@@ -139,8 +145,12 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 	}
 	live := v.State == transfer.Running || v.State == transfer.Paused
 	switch {
+	case v.RemotePaused && v.State == transfer.Paused:
+		phase, msg = transfer.Paused, "双方已暂停"
 	case v.RemotePaused && live:
 		phase, msg = transfer.Paused, "对方已暂停"
+	case v.State == transfer.Done && row.duplicate:
+		phase = "duplicate"
 	case v.State == transfer.Done:
 		phase = "success"
 		if v.Size < 0 {
@@ -161,11 +171,24 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 		"device": v.Peer, "target": row.target, "kind": kind, "size": v.Size, "done": v.Bytes,
 		"speed": v.Speed, "phase": phase, "path": row.path, "message": msg,
 		"batch": row.batch, "index": v.Index, "total": max(1, v.Total), "route": v.Route,
-		"cancellable": live, "pausable": live && !v.RemotePaused, "remotePaused": v.RemotePaused}
+		"cancellable": live, "pausable": live && (!v.RemotePaused || v.State == transfer.Paused),
+		"remotePaused": v.RemotePaused, "localPaused": live && v.State == transfer.Paused, "wholePaused": live && v.WholePaused}
+	if phase == "success" && !v.Sending {
+		e["auto"] = row.autoCopy
+		e["awaitDelivery"] = true
+	}
 	if phase == "success" && row.text != "" {
 		e["text"] = row.text
 	}
 	_ = a.emit(e)
+}
+
+func (a *engine) duplicate(m protocol.TransferMeta) {
+	a.taskMu.Lock()
+	defer a.taskMu.Unlock()
+	if row := a.active[m.TransferID]; row != nil {
+		row.duplicate = true
+	}
 }
 
 func (a *engine) published(m protocol.TransferMeta, path, text string) {
@@ -173,17 +196,18 @@ func (a *engine) published(m protocol.TransferMeta, path, text string) {
 	defer a.taskMu.Unlock()
 	if row := a.active[m.TransferID]; row != nil {
 		row.path = path
-		if m.BatchTotal == 1 && len(text) <= 64<<10 && !containsPairLink(text) && !a.store.Get().DisableClipboardWrite {
+		row.autoCopy = !a.store.Get().DisableClipboardWrite
+		if m.BatchTotal == 1 && len(text) <= 64<<10 && !containsPairLink(text) && row.autoCopy {
 			row.text = text
 		}
 	}
 }
 
-func (a *engine) batchActive(batch string) bool {
+func (a *engine) batchActive(peer, batch string) bool {
 	a.taskMu.Lock()
 	defer a.taskMu.Unlock()
 	for _, row := range a.active {
-		if !row.last.Sending && row.last.Batch == batch {
+		if !row.last.Sending && row.target == peer && row.last.Batch == batch {
 			return true
 		}
 	}
@@ -232,7 +256,7 @@ func (a *engine) OnClipboardSent(peer, kind string, size int, err error) {
 	a.peerMu.Lock()
 	p, ok := a.peers[peer]
 	a.peerMu.Unlock()
-	v := transfer.View{Peer: peer, Sending: true, Size: int64(size), State: transfer.Failed}
+	v := transfer.View{Peer: peer, Sending: true, Size: int64(size), State: transfer.Failed, Route: protocol.ModeLAN}
 	if ok {
 		v.Peer = p.DisplayName()
 	}

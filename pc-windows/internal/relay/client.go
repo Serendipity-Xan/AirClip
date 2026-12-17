@@ -56,7 +56,7 @@ type Options struct {
 	GetLANAddrs        func() []string
 	CertFP             string
 	Ingestor           TransferIngestor
-	GetClipboard       func(string, bool) protocol.ClipboardSnapshot
+	GetClipboard       func(string, bool, config.Config) protocol.ClipboardSnapshot
 	OnStatusChange     func(Status)
 	Logf               func(format string, args ...any)
 	P2PSTUNServers     []string      // nil uses p2p.DefaultSTUNServers; empty non-nil skips STUN (tests)
@@ -423,6 +423,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 					continue
 				}
 				remoteCandidates := append([]string(nil), msg.Candidates...)
+				generation := cfg.GroupGeneration
 				c.wg.Add(1)
 				go func() {
 					defer c.wg.Done()
@@ -432,6 +433,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 						SessionID:        sessionID,
 						Token:            cfg.Token,
 						FromDeviceID:     fromID,
+						GroupGeneration:  &generation,
 						RemoteCandidates: remoteCandidates,
 						SendAnswer: func(sid string, candidates []string) error {
 							if candidates == nil {
@@ -485,6 +487,11 @@ func (c *Client) drainPendingItems(ctx context.Context, cfg config.Config, items
 }
 
 func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta protocol.TransferMeta) {
+	generation := cfg.GroupGeneration
+	meta.GroupGeneration = &generation
+	if generation != c.opts.GetConfig().GroupGeneration {
+		return
+	}
 	if meta.RelayV >= 2 && !validRelayMeta(meta, cfg.DeviceID) {
 		c.logf("ignore invalid relay metadata %q", meta.TransferID)
 		return
@@ -531,6 +538,9 @@ func (c *Client) pullTransfer(ctx context.Context, cfg config.Config, meta proto
 		c.mu.Unlock()
 	}()
 
+	if tracker, ok := c.opts.Ingestor.(protocol.ReceiveTracker); ok {
+		defer tracker.BeginReceive(meta)()
+	}
 	if p != nil {
 		p.run()
 		return
@@ -654,9 +664,24 @@ func (c *Client) ackOfflineTransfer(cfg config.Config, transferID string) {
 }
 
 func (c *Client) handleClipboardPullRequest(ctx context.Context, cfg config.Config, requestID, peer string) {
+	// A queued invitation belongs to its authenticated WebSocket session.
+	// Do not read a new group's clipboard or post its contents to the old URL.
+	current := func() (config.Config, bool) {
+		now := c.opts.GetConfig()
+		return now, ctx.Err() == nil && !now.Disconnect && now.ServerURL != "" && now.ServerURL == cfg.ServerURL &&
+			now.Token != "" && now.Token == cfg.Token && now.DeviceID == cfg.DeviceID && now.GroupGeneration == cfg.GroupGeneration
+	}
+	auth, ok := current()
+	if !ok {
+		return
+	}
 	snap := protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
 	if c.opts.GetClipboard != nil {
-		snap = c.opts.GetClipboard(peer, false)
+		snap = c.opts.GetClipboard(peer, false, auth)
+	}
+	now, ok := current()
+	if !ok || (len(snap.Body) != 0 && (now.Hidden(peer) || now.Allowed(peer)&config.Relay == 0)) {
+		return
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

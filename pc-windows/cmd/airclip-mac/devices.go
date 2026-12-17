@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -13,6 +14,28 @@ import (
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/qr"
 )
+
+const blockedRoute = "通道策略未启用局域网，请在对方设备上启用局域网直连"
+
+// The UDP responder and outbound probes are independent of the HTTPS listener.
+func (a *engine) startDiscovery(listenErr error, probe func()) {
+	if listenErr != nil {
+		a.notice("error", discoveryFailure(listenErr))
+	}
+	go probe()
+}
+
+func discoveryFailure(err error) string {
+	const fallback = "，仍可主动探测设备"
+	switch {
+	case errors.Is(err, syscall.EADDRINUSE):
+		return "局域网发现端口被占用，请检查其他实例" + fallback
+	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return "没有权限监听局域网发现端口，请检查系统网络权限" + fallback
+	default:
+		return "无法监听局域网发现端口" + fallback
+	}
+}
 
 // Use the current listener for both the native QR panel and explicit copy.
 func (a *engine) pairURI(c config.Config) (string, bool) {
@@ -142,7 +165,12 @@ func (a *engine) publishDevices(c config.Config) {
 		_, online := a.discovered[id]
 		online = online && !a.expiredLocked(id)
 		hidden := c.Hidden(id)
+		mask, reason := c.Allowed(id), ""
+		if mask == 0 && !hidden {
+			reason = blockedRoute
+		}
 		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform,
+			"mask": mask, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
 			"alias": c.Aliases[id], "online": online, "hidden": hidden, "keep": c.Pinned[id]})
 		if online && !hidden {
 			if alias := c.Aliases[id]; alias != "" {

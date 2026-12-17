@@ -19,7 +19,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var page = ""
     var message = "正在启动传输服务…"
     var isError = false
-    var clipboardFailure = false
     var notice = 0
     var restarts = 0
     var exiting = false
@@ -244,12 +243,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         item("打开 AirClip", #selector(showWindow))
         item("\(devices.destination?.name ?? "请选择目标设备") · \(journal.active.count) 项传输中")
-        if !message.isEmpty { item(String(message.prefix(55))) }
+        if let reason = devices.destination?.blockedReason, !reason.isEmpty { item(reason) }
+        if !message.isEmpty && message != devices.destination?.blockedReason { item(String(message.prefix(55))) }
         if !waitID.isEmpty { item("取消等待设备响应", #selector(cancelWait)) }
         if !devices.targets.isEmpty {
             let sub = NSMenu()
             for device in devices.targets {
-                let row = sub.addItem(withTitle: "\(device.name) · \(device.id.suffix(6))" + (device.online == true ? "" : " · 离线"), action: #selector(selectDevice(_:)), keyEquivalent: "")
+                let row = sub.addItem(withTitle: "\(device.name) · \(device.id.suffix(6))" + (device.online != true ? " · 离线" : device.mask == 0 ? " · 在线，无可用通道" : ""), action: #selector(selectDevice(_:)), keyEquivalent: "")
                 row.target = self
                 row.representedObject = device.id
                 row.state = devices.selected == device.id ? .on : .off
@@ -279,10 +279,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let id = sender.representedObject as? String { devices.select(id); render() }
     }
 
-    func report(_ text: String, error: Bool = false) {
+    func report(_ text: String, error: Bool = false, notify: Bool = true) {
         message = text
         isError = error
-        if error && (state != nil || restarts >= 3 && restartWork == nil) {
+        if error && notify && (state != nil || restarts >= 3 && restartWork == nil) {
             notifications.failure(text, background: inBackground)
         }
         notice += 1

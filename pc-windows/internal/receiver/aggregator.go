@@ -1,10 +1,10 @@
 package receiver
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +23,7 @@ const (
 // DeliveryEvent describes a completed clipboard write for notifications/logging.
 type DeliveryEvent struct {
 	BatchID        string
+	TransferIDs    []string
 	FromDeviceID   string
 	FromDeviceName string
 	Mode           string // "lan" | "p2p" | "stream" | "offline"
@@ -37,39 +38,37 @@ type DeliveryEvent struct {
 }
 
 type receivedItem struct {
-	meta  protocol.TransferMeta
-	path  string
-	text  string
-	bytes int64
-	seq   int
-}
-
-type pendingBatch struct {
-	batchID string
-	total   int
-	items   []receivedItem
-	timer   *time.Timer
-	seq     int
+	meta   protocol.TransferMeta
+	path   string
+	text   string
+	bytes  int64
+	check  func() error
+	digest [sha256.Size]byte
 }
 
 // Aggregator buffers incoming transfers, manages atomic vs immediate batch delivery,
 // writes to the clipboard, and triggers asynchronous cache cleanup.
 type Aggregator struct {
-	cache             *CacheManager
-	clip              clipboard.Writer
-	echoGuard         *clipboard.EchoGuard
-	getConfig         func() config.Config
-	inactivityTimeout time.Duration
-	onDelivered       func(DeliveryEvent)
-	onPublished       func(protocol.TransferMeta, string, string)
-	batchActive       func(string) bool
+	cache                *CacheManager
+	clip                 clipboard.Writer
+	echoGuard            *clipboard.EchoGuard
+	getConfig            func() config.Config
+	inactivityTimeout    time.Duration
+	onDelivered          func(DeliveryEvent)
+	onPublished          func(protocol.TransferMeta, string, string)
+	onDuplicate          func(protocol.TransferMeta)
+	batchActive          func(peer, batch string) bool
+	groupLock            sync.Locker
+	clipboardForDelivery func(DeliveryEvent) clipboard.Writer
 
-	mu        sync.Mutex
-	closed    bool
-	batches   map[string]*pendingBatch
-	cleanupCh chan struct{}
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
+	mu         sync.Mutex
+	closed     bool
+	generation uint64
+	batches    map[batchKey]*pendingBatch
+	active     map[batchKey]int
+	cleanupCh  chan struct{}
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
 }
 
 // AggregatorOptions configures an Aggregator.
@@ -82,7 +81,13 @@ type AggregatorOptions struct {
 	OnDelivered       func(DeliveryEvent)
 	// OnPublished reports the actual, collision-free path before batch clipboard delivery.
 	OnPublished func(protocol.TransferMeta, string, string)
-	BatchActive func(string) bool
+	// OnDuplicate suppresses a redundant history entry for an acknowledged retry.
+	OnDuplicate func(protocol.TransferMeta)
+	BatchActive func(peer, batch string) bool
+	// Use the store's read lock to serialize the final generation check and
+	// clipboard commit with group changes. Callbacks must not mutate the store.
+	GroupLock            sync.Locker
+	ClipboardForDelivery func(DeliveryEvent) clipboard.Writer
 }
 
 // NewAggregator creates and starts a new Aggregator.
@@ -92,17 +97,21 @@ func NewAggregator(opts AggregatorOptions) *Aggregator {
 		timeout = DefaultInactivityTimeout
 	}
 	a := &Aggregator{
-		cache:             opts.Cache,
-		clip:              opts.Clipboard,
-		echoGuard:         opts.EchoGuard,
-		getConfig:         opts.GetConfig,
-		inactivityTimeout: timeout,
-		onDelivered:       opts.OnDelivered,
-		onPublished:       opts.OnPublished,
-		batchActive:       opts.BatchActive,
-		batches:           make(map[string]*pendingBatch),
-		cleanupCh:         make(chan struct{}, 1),
-		stopCh:            make(chan struct{}),
+		cache:                opts.Cache,
+		clip:                 opts.Clipboard,
+		echoGuard:            opts.EchoGuard,
+		getConfig:            opts.GetConfig,
+		inactivityTimeout:    timeout,
+		onDelivered:          opts.OnDelivered,
+		onPublished:          opts.OnPublished,
+		onDuplicate:          opts.OnDuplicate,
+		batchActive:          opts.BatchActive,
+		groupLock:            opts.GroupLock,
+		clipboardForDelivery: opts.ClipboardForDelivery,
+		batches:              make(map[batchKey]*pendingBatch),
+		active:               make(map[batchKey]int),
+		cleanupCh:            make(chan struct{}, 1),
+		stopCh:               make(chan struct{}),
 	}
 
 	a.wg.Add(1)
@@ -130,7 +139,8 @@ func (a *Aggregator) cleanupLoop() {
 		case <-a.stopCh:
 			return
 		case <-a.cleanupCh:
-		case <-ticker.C:
+		case now := <-ticker.C:
+			a.expireReceipts(now)
 		}
 		cfg := a.getConfig()
 		if a.cache == nil {
@@ -170,15 +180,26 @@ func (a *Aggregator) Close() {
 // Ingest reads one incoming transfer stream (from LAN or VPS Relay), saves files to cache,
 // and routes it through atomic or immediate clipboard delivery.
 func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, error) {
-	if meta.BatchTotal < 1 {
-		meta.BatchTotal = 1
+	meta, err := a.admit(meta)
+	if err != nil {
+		return 0, err
 	}
-	if meta.BatchID == "" {
-		meta.BatchID = fmt.Sprintf("b_%d", time.Now().UnixNano())
+	defer a.BeginReceive(meta)()
+	item := receivedItem{meta: meta}
+	// Previously accepted streams need only be hashed. Concurrent first
+	// arrivals can both stage, but still serialize at the final receipt check.
+	if a.hasReceipt(meta) {
+		h := sha256.New()
+		if meta.Kind == protocol.KindText {
+			r = io.LimitReader(r, maxTextPayloadBytes+1)
+		}
+		item.bytes, err = io.Copy(h, r)
+		if err != nil {
+			return item.bytes, err
+		}
+		h.Sum(item.digest[:0])
+		return item.bytes, a.commit(item)
 	}
-
-	var item receivedItem
-	item.meta = meta
 
 	if meta.Kind == protocol.KindText {
 		limited := io.LimitReader(r, maxTextPayloadBytes+1)
@@ -189,6 +210,7 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 		if len(raw) > maxTextPayloadBytes {
 			return int64(len(raw)), fmt.Errorf("text payload exceeds %d bytes", maxTextPayloadBytes)
 		}
+		item.digest = sha256.Sum256(raw)
 		item.text = string(raw)
 		item.bytes = int64(len(raw))
 		// Preserve text as a file for multi-item batches and when automatic copy is off.
@@ -199,16 +221,17 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 			}
 			if meta.BatchTotal == 1 {
 				fname = time.Now().Format("AirClip-20060102-150405.txt")
-				item.meta.Filename = fname
 			}
-			p, err := a.cache.SaveBytes(meta.BatchID, fname, raw)
+			item.meta.Filename = fname
+			item.path, _, err = a.stage(strings.NewReader(item.text))
 			if err != nil {
 				return item.bytes, err
 			}
-			item.path = p
 		}
 	} else {
-		p, n, err := a.cache.SaveStream(meta.BatchID, meta.Filename, r)
+		h := sha256.New()
+		p, n, err := a.stage(io.TeeReader(r, h))
+		h.Sum(item.digest[:0])
 		if err != nil {
 			return n, err
 		}
@@ -216,11 +239,13 @@ func (a *Aggregator) Ingest(meta protocol.TransferMeta, r io.Reader) (int64, err
 		item.bytes = n
 	}
 
-	if err := a.publish(&item); err != nil {
-		_ = os.Remove(item.path)
+	if err := a.commit(item); err != nil {
+		if item.path != "" {
+			_ = os.Remove(item.path)
+		}
 		return item.bytes, err
 	}
-	return a.enqueueItem(meta, item), nil
+	return item.bytes, nil
 }
 
 // CreateRelayTemp keeps partial downloads outside the published batch folders.
@@ -238,119 +263,59 @@ func (a *Aggregator) IngestRelayFile(meta protocol.TransferMeta, path string) er
 	if !info.Mode().IsRegular() || info.Size() != meta.Size {
 		return fmt.Errorf("中转文件大小不符，预期 %d 字节", meta.Size)
 	}
-	dir := a.getConfig().ReceiveDir
-	if dir == "" {
-		dir = filepath.Join(a.cache.Root(), SanitizeBatchID(meta.BatchID))
-	}
-	item := receivedItem{meta: meta, path: path, bytes: meta.Size}
-	if err := publishInDir(&item, dir); err != nil {
-		return err
-	}
-	a.enqueueItem(meta, item)
-	return nil
+	return a.IngestCachedFile(meta, path, meta.Size)
 }
 
 // CreateCacheFile creates a streaming file in the underlying CacheManager for direct chunked writers (such as P2P).
 func (a *Aggregator) CreateCacheFile(batchID, filename string) (*os.File, string, error) {
-	return a.cache.CreateFile(batchID, filename)
+	f, err := os.CreateTemp(a.cache.Root(), "incoming-*.part")
+	if err != nil {
+		return nil, "", err
+	}
+	return f, f.Name(), nil
+}
+
+// IngestVerifiedFile reuses the transport's local digest. It is never taken
+// from peer-supplied metadata or headers.
+func (a *Aggregator) IngestVerifiedFile(meta protocol.TransferMeta, path string, size int64, digest [32]byte, check func() error) error {
+	meta, err := a.admit(meta)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != size {
+		return fmt.Errorf("接收文件大小不符，预期 %d 字节", size)
+	}
+	return a.commit(receivedItem{meta: meta, path: path, bytes: size, digest: digest, check: check})
 }
 
 // IngestCachedFile delivers an already-verified file saved in CacheManager through the exact same
 // atomic/immediate batch aggregation and clipboard delivery pipeline as Ingest without copying it twice.
 func (a *Aggregator) IngestCachedFile(meta protocol.TransferMeta, absPath string, size int64) error {
-	if meta.BatchTotal < 1 {
-		meta.BatchTotal = 1
-	}
-	if meta.BatchID == "" {
-		meta.BatchID = fmt.Sprintf("b_%d", time.Now().UnixNano())
-	}
-	item := receivedItem{
-		meta:  meta,
-		path:  absPath,
-		bytes: size,
-	}
-	if err := a.publish(&item); err != nil {
+	meta, err := a.admit(meta)
+	if err != nil {
 		return err
 	}
-	a.enqueueItem(meta, item)
-	return nil
-}
-
-func (a *Aggregator) enqueueItem(meta protocol.TransferMeta, item receivedItem) int64 {
-	if a.onPublished != nil {
-		a.onPublished(meta, item.path, item.text)
+	defer a.BeginReceive(meta)()
+	item := receivedItem{meta: meta, path: absPath, bytes: size}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return err
 	}
-	cfg := a.getConfig()
-	if cfg.BatchMode == config.BatchModeImmediate || meta.BatchTotal <= 1 {
-		a.deliverItems(meta.BatchID, []receivedItem{item}, false)
-		return item.bytes
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	_ = f.Close()
+	if err != nil {
+		return err
 	}
-
-	// Atomic batch mode with BatchTotal > 1.
-	var readyItems []receivedItem
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return item.bytes
+	if n != size {
+		return fmt.Errorf("接收文件大小不符，预期 %d 字节", size)
 	}
-
-	b, ok := a.batches[meta.BatchID]
-	if !ok {
-		b = &pendingBatch{
-			batchID: meta.BatchID,
-			total:   meta.BatchTotal,
-		}
-		a.batches[meta.BatchID] = b
-	}
-	if meta.BatchTotal > b.total {
-		b.total = meta.BatchTotal
-	}
-	item.seq = b.seq
-	b.seq++
-	b.items = append(b.items, item)
-
-	if len(b.items) >= b.total {
-		if b.timer != nil {
-			b.timer.Stop()
-		}
-		readyItems = b.items
-		delete(a.batches, meta.BatchID)
-	} else {
-		if b.timer != nil {
-			b.timer.Stop()
-		}
-		batchID := meta.BatchID
-		b.timer = time.AfterFunc(a.inactivityTimeout, func() {
-			a.flushBatchOnTimeout(batchID)
-		})
-	}
-	a.mu.Unlock()
-
-	if len(readyItems) > 0 {
-		a.deliverItems(meta.BatchID, readyItems, false)
-	}
-	return item.bytes
-}
-
-func (a *Aggregator) flushBatchOnTimeout(batchID string) {
-	a.mu.Lock()
-	b, ok := a.batches[batchID]
-	if !ok || a.closed {
-		a.mu.Unlock()
-		return
-	}
-	if a.batchActive != nil && a.batchActive(batchID) {
-		b.timer = time.AfterFunc(a.inactivityTimeout, func() { a.flushBatchOnTimeout(batchID) })
-		a.mu.Unlock()
-		return
-	}
-	items := b.items
-	delete(a.batches, batchID)
-	a.mu.Unlock()
-
-	if len(items) > 0 {
-		a.deliverItems(batchID, items, true)
-	}
+	h.Sum(item.digest[:0])
+	return a.commit(item)
 }
 
 func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial bool) {
@@ -359,10 +324,7 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 	}
 
 	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].meta.BatchIndex != items[j].meta.BatchIndex {
-			return items[i].meta.BatchIndex < items[j].meta.BatchIndex
-		}
-		return items[i].seq < items[j].seq
+		return items[i].meta.BatchIndex < items[j].meta.BatchIndex
 	})
 
 	cfg := a.getConfig()
@@ -377,6 +339,13 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 		Kind:           summarizeKinds(items),
 		Partial:        partial,
 	}
+	for _, item := range items {
+		event.TransferIDs = append(event.TransferIDs, item.meta.TransferID)
+	}
+	clip := a.clip
+	if a.clipboardForDelivery != nil {
+		clip = a.clipboardForDelivery(event)
+	}
 
 	if len(items) == 1 && first.meta.Kind == protocol.KindText {
 		event.WrittenAs = "text"
@@ -386,17 +355,17 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 			event.Paths = []string{first.path}
 		} else {
 			a.echoGuard.Suppress(clipboard.HashText(first.text))
-			event.Err = a.clip.WriteText(first.text)
+			event.Err = clip.WriteText(first.text)
 		}
 	} else if len(items) == 1 && first.meta.Kind == protocol.KindImage && cfg.SingleImageMode == config.SingleImageBitmap {
 		event.Paths = []string{first.path}
-		if err := a.writeImage(first.path); err == nil {
+		if err := a.writeImage(clip, first.path); err == nil {
 			event.WrittenAs = "bitmap"
 		} else {
 			// Keep the original file available even if the native decoder rejects it.
 			event.WrittenAs = "files"
 			a.echoGuard.Suppress(clipboard.HashFiles(event.Paths))
-			event.Err = a.clip.WriteFiles(event.Paths)
+			event.Err = clip.WriteFiles(event.Paths)
 		}
 	} else {
 		paths := make([]string, 0, len(items))
@@ -415,7 +384,7 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 		event.Paths = paths
 		event.WrittenAs = "files"
 		a.echoGuard.Suppress(clipboard.HashFiles(paths))
-		event.Err = a.clip.WriteFiles(paths)
+		event.Err = clip.WriteFiles(paths)
 	}
 
 	if a.onDelivered != nil {
@@ -428,8 +397,8 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 	}
 }
 
-func (a *Aggregator) writeImage(path string) error {
-	if native, ok := a.clip.(clipboard.ImageFileWriter); ok {
+func (a *Aggregator) writeImage(clip clipboard.Writer, path string) error {
+	if native, ok := clip.(clipboard.ImageFileWriter); ok {
 		return native.WriteImageFile(path)
 	}
 	imgBytes, err := os.ReadFile(path)
@@ -437,7 +406,7 @@ func (a *Aggregator) writeImage(path string) error {
 		return err
 	}
 	a.echoGuard.Suppress(clipboard.HashImageBytes(imgBytes))
-	return a.clip.WriteImageDIB(imgBytes)
+	return clip.WriteImageDIB(imgBytes)
 }
 
 func summarizeKinds(items []receivedItem) string {

@@ -219,7 +219,7 @@ func TestRelayV2FallbackOnlyAtNegotiation(t *testing.T) {
 					return relayResponse(404,"404 page not found")
 				case "/api/v1/relay/push":
 					pushes.Add(1)
-					return relayResponse(200,`{"ok":true,"mode":"stream"}`)
+					return relayResponse(200,`{"ok":true,"mode":"stream","bytes":1}`)
 				}
 				return nil
 			})

@@ -93,6 +93,18 @@ struct NotificationTests {
         center.respond(true)
         service.open(identifier: center.posts.last!.identifier, action: UNNotificationDefaultActionIdentifier)
         precondition(clicks == [a, b, nil, b, b, nil])
+        for hidden in [false, true] {
+            service.transfer(phase: "success", direction: "receive", message: privateData,
+                             recordID: a, background: hidden, clipboardFailed: true)
+            precondition((center.result != nil) == hidden)
+        }
+        center.respond(true)
+        precondition(center.posts.count == 7)
+        let copy = center.posts.last!
+        precondition(copy.identifier == "airclip.record." + a && copy.content.title == "剪贴板写入失败")
+        precondition(copy.content.body == "打开 AirClip 查看详情。" && copy.content.userInfo.isEmpty)
+        service.open(identifier: copy.identifier, action: UNNotificationDefaultActionIdentifier)
+        precondition(clicks == [a, b, nil, b, b, nil, a])
         print("Verified background notifications, private payloads, throttle, permission changes and click routing")
     }
 }

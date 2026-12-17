@@ -144,7 +144,6 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "lanPort": state?.lanPort ?? 0, "activePort": state?.activePort ?? 0,
                 "cacheDays": state?.cacheDays ?? 7, "cacheMB": state?.cacheMB ?? 2048,
                 "singleImageMode": state?.singleImageMode ?? "bitmap", "batchMode": state?.batchMode ?? "atomic",
-                "allowFilePull": state?.allowFilePull == true,
                 "target": devices.selected, "tasks": journal.tasks, "records": journal.rows(group: devices.group),
                 "dragEnabled": dragEnabled, "dragKey": dragKey, "permission": DropZone.hasPermission,
                 "autostart": login == .enabled, "approval": login == .requiresApproval,
@@ -201,8 +200,6 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             view.callAsyncJavaScript("window.airclipKeyResult(id, error)", arguments: ["id": id, "error": error],
                                      in: nil, in: .page, completionHandler: nil)
             render()
-        case "allowFilePull" where state != nil:
-            core.send(["op": "clipboardSettings", op: value == "true"])
         case "batchMode", "singleImageMode":
             if state != nil { core.send(["op": "clipboardSettings", op: value]) }
         case "limits":

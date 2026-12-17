@@ -9,6 +9,7 @@ struct Record: Codable {
     // Optional so history written by earlier previews still decodes.
     let bytes: Int64?
     let route: String?
+    var clipboardFailed: Bool?
     var state, note: String
 
     init(_ e: CoreEvent, group: String) {
@@ -32,12 +33,26 @@ struct Record: Codable {
         sending && (state == "failed" || state == "cancelled") && group == self.group && !target.isEmpty && !path.isEmpty
     }
 
+    var hasFile: Bool {
+        !path.isEmpty && (sending || state == "success") &&
+            (clipboardFailed != true || FileManager.default.isReadableFile(atPath: path))
+    }
+
+    static func copyWarning(canCopy: Bool) -> String {
+        canCopy
+            ? "已收到内容，但剪贴板写入失败，请在传输记录中重新复制。"
+            : "已收到内容，但剪贴板写入失败，无法重新获取内容，请对方重发。"
+    }
+
     func row(group: String, canCopyText: Bool) -> Command {
-        let file = !path.isEmpty && (sending || state == "success")
-        return ["ID": id, "Name": name, "Peer": peer, "At": at, "Route": route ?? "lan", "Sending": sending,
+        let file = hasFile
+        let canCopy = file || canCopyText
+        let warning = clipboardFailed == true
+        return ["ID": id, "Name": name, "Peer": peer, "At": at, "Route": route ?? "", "Sending": sending,
                 "Bytes": bytes ?? 0,
-                "Size": size, "State": state, "Note": note, "Kind": kind, "CanOpen": file,
-                "CanCopy": file || canCopyText,
+                "Size": size, "State": state, "Note": warning ? Self.copyWarning(canCopy: canCopy) : note,
+                "ClipboardFailed": warning, "Kind": kind, "CanOpen": file,
+                "CanCopy": canCopy,
                 "CanRetry": canRetry(group: group)]
     }
 }
@@ -45,7 +60,12 @@ struct Record: Codable {
 struct Journal {
     private(set) var records: [Record] = []
     private(set) var active: [String: CoreEvent] = [:]
+    private(set) var revision: UInt64 = 0
     private var recentText: [String: String] = [:]
+    // Publication may precede transfer completion (single item), or follow it
+    // (atomic batch). Only local IDs and outcomes survive between these events.
+    private var earlyCopies: [String: Bool] = [:]
+    private var waitingForCopy: [String: String] = [:]
     // The LAN receiver can see a gap between two files. Retain display-only
     // completions while the batch is active and briefly across those gaps.
     private var completed: [String: [Int: Command]] = [:]
@@ -62,8 +82,11 @@ struct Journal {
         }
     }
 
-    mutating func update(_ event: CoreEvent, group: String) {
-        guard let id = event.id, let phase = event.phase else { return }
+    // Return only records ready to notify. A receipt awaiting an automatic
+    // clipboard write is already visible but must not announce success yet.
+    @discardableResult
+    mutating func update(_ event: CoreEvent, group: String) -> Record? {
+        guard let id = event.id, let phase = event.phase else { return nil }
         if phase == "running" || phase == "paused" {
             if active[id] == nil, lastBatch != event.batch {
                 let live = Set(active.values.compactMap(\.batch))
@@ -71,25 +94,55 @@ struct Journal {
                 lastBatch = event.batch
             }
             active[id] = event
-            if let batch = event.batch { completed[batch]?.removeValue(forKey: event.index ?? 0) }
+            // Keep the completed slot while a possible retry is being verified.
+            // The active row shadows it until the receiver reports the result.
+            return nil
         } else {
             active.removeValue(forKey: id)
+            if phase == "duplicate" { return nil }
             if phase == "success", let batch = event.batch, !batch.isEmpty, (event.total ?? 1) > 1 {
                 completed[batch, default: [:]][event.index ?? 0] = Self.taskRow(event, id: id, done: true)
                 if completed[batch]?.count == event.total { completed.removeValue(forKey: batch) }
             }
-            let record = Record(event, group: group)
+            var record = Record(event, group: group)
+            let copied = earlyCopies.removeValue(forKey: id)
+            if phase == "success", event.direction == "receive" {
+                if copied == false { record.clipboardFailed = true }
+                if copied == nil, event.awaitDelivery ?? (event.auto == true) { waitingForCopy[id] = record.id }
+            }
             if phase == "success", record.kind == "text", let value = event.text,
                value.utf8.count <= 65536, !value.lowercased().contains("airclip://pair") {
                 recentText[record.id] = value
             }
             records.insert(record, at: 0)
-            if records.count > 200 { recentText.removeValue(forKey: records.removeLast().id) }
+            if records.count > 200 {
+                let removed = records.removeLast().id
+                recentText.removeValue(forKey: removed)
+                waitingForCopy = waitingForCopy.filter { $0.value != removed }
+            }
             save()
+            return waitingForCopy[id] == nil ? record : nil
         }
     }
 
+    mutating func published(ids: [String], success: Bool) -> [Record] {
+        var finished: [Record] = []
+        for id in ids {
+            if active[id]?.direction == "receive" {
+                earlyCopies[id] = success
+            } else if let uuid = waitingForCopy.removeValue(forKey: id),
+                      let index = records.firstIndex(where: { $0.id == uuid }) {
+                if !success { records[index].clipboardFailed = true }
+                finished.append(records[index])
+            }
+        }
+        if !success && !finished.isEmpty { save() }
+        return finished
+    }
+
     mutating func interrupt(group: String) {
+        earlyCopies.removeAll()
+        waitingForCopy.removeAll()
         completed.removeAll()
         guard !active.isEmpty else { return }
         for task in active.values {
@@ -105,7 +158,13 @@ struct Journal {
         save()
     }
 
-    mutating func forgetText() { recentText.removeAll() }
+    mutating func forgetText() {
+        recentText.removeAll()
+        waitingForCopy.removeAll()
+        earlyCopies.removeAll()
+        completed.removeAll()
+        lastBatch = nil
+    }
 
     mutating func removeFailure(_ id: String, retried: Bool = false) {
         guard let index = records.firstIndex(where: { $0.id == id }) else { return }
@@ -116,16 +175,20 @@ struct Journal {
         save()
     }
 
-    mutating func clear() {
-        // Batch progress belongs to the live transfer, even between received files.
+    mutating func clear(ifUnchanged expected: UInt64) -> Bool {
+        guard revision == expected else { return false }
+        // Batch progress and pending writes for live tasks survive this clear.
         records.removeAll()
+        waitingForCopy.removeAll()
         recentText.removeAll()
         save()
+        return true
     }
 
     func text(_ id: String) -> String? { recentText[id] }
 
-    private func save() {
+    private mutating func save() {
+        revision &+= 1
         queue.async { [records, file, onFailure] in
             do {
                 guard let file = file else { throw CocoaError(.fileNoSuchFile) }
@@ -147,9 +210,10 @@ struct Journal {
         let route = e.route ?? ""
         return ["ID": id, "Name": e.name ?? "文件", "Peer": e.device ?? "", "State": done ? "done" : (e.phase ?? "running"),
                 "Batch": e.batch ?? id, "Index": e.index ?? 0, "Total": e.total ?? 1,
-                "Sending": e.direction == "send", "Route": route.isEmpty ? "lan" : route, "Size": e.size ?? 0, "Bytes": e.done ?? 0,
+                "Sending": e.direction == "send", "Route": route, "Size": e.size ?? 0, "Bytes": e.done ?? 0,
                 "Speed": done ? 0 : (e.speed ?? 0), "Note": e.message ?? "", "Cancellable": !done && e.cancellable == true,
-                "Pausable": !done && e.pausable == true, "RemotePaused": !done && e.remotePaused == true]
+                "Pausable": !done && e.pausable == true, "RemotePaused": !done && e.remotePaused == true,
+                "LocalPaused": !done && Self.locallyPaused(e), "WholePaused": !done && e.wholePaused == true]
     }
 
     var tasks: [Command] {
@@ -167,12 +231,19 @@ struct Journal {
         return rows
     }
 
+    private static func locallyPaused(_ e: CoreEvent) -> Bool {
+        e.localPaused ?? (e.phase == "paused" && e.remotePaused != true)
+    }
+
     func control(_ op: String, id: String, value: String) -> Command? {
         guard ["pause", "resume", "cancel"].contains(op) else { return nil }
-        func allowed(_ id: String) -> Bool {
+        func allowed(_ id: String, whole: Bool = false) -> Bool {
             guard let e = active[id] else { return false }
             if op == "cancel" { return e.cancellable == true }
-            return e.pausable == true && e.remotePaused != true && e.phase == (op == "pause" ? "running" : "paused")
+            if op == "resume" {
+                return (e.pausable == true && Self.locallyPaused(e)) || (whole && e.wholePaused == true)
+            }
+            return e.pausable == true && e.remotePaused != true && e.phase == "running"
         }
         if !id.isEmpty { return value.isEmpty && allowed(id) ? ["op": op, "id": id] : nil }
         struct Selection: Decodable {
@@ -180,7 +251,7 @@ struct Journal {
             let whole: Bool
         }
         guard let selection = try? JSONDecoder().decode(Selection.self, from: Data(value.utf8)) else { return nil }
-        let ids = Set(selection.ids.filter(allowed))
+        let ids = Set(selection.ids.filter { allowed($0, whole: selection.whole) })
         guard !ids.isEmpty else { return nil }
         return ["op": op, "ids": ids.sorted(), "whole": selection.whole]
     }
@@ -216,7 +287,8 @@ struct Devices {
 
     private func display(_ device: Device) -> Device {
         guard let alias = device.alias, !alias.isEmpty else { return device }
-        return Device(id: device.id, name: alias, platform: device.platform, online: device.online)
+        return Device(id: device.id, name: alias, platform: device.platform, online: device.online,
+                      mask: device.mask, blockedReason: device.blockedReason)
     }
 
     var online: [Device] { known.filter { $0.hidden != true && $0.online == true }.map(display) }
@@ -271,6 +343,7 @@ struct Devices {
             let live = device.online == true
             return ["id": device.id, "name": device.name, "platform": device.platform, "lan": live,
                     "alias": device.alias ?? "", "keep": device.keep == true, "hidden": device.hidden == true,
+                    "mask": device.mask ?? 1, "blockedReason": device.blockedReason ?? "",
                     "online": live, "available": live, "presence": live ? "局域网在线" : "离线"]
         }
     }

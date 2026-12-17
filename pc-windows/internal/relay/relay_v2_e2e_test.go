@@ -63,6 +63,33 @@ func TestRelayConstrainedDownload(t *testing.T) {
 	}
 }
 
+// Count payload at the local proxy, excluding HTTP overhead. Concurrent retries
+// may overlap. Attribute only the extension of a chunk's high-water mark to
+// unique bytes, regardless of which request reads that range first.
+type countedChunk struct {
+	io.ReadCloser
+	total, duplicate, prefix *atomic.Int64
+	read                     int64
+}
+
+func (p *countedChunk) Read(b []byte) (int, error) {
+	n, err := p.ReadCloser.Read(b)
+	p.total.Add(int64(n))
+	p.read += int64(n)
+	for {
+		old := p.prefix.Load()
+		if old >= p.read {
+			p.duplicate.Add(int64(n))
+			break
+		}
+		if p.prefix.CompareAndSwap(old, p.read) {
+			p.duplicate.Add(int64(n) - (p.read - old))
+			break
+		}
+	}
+	return n, err
+}
+
 type pacedBody struct{ io.ReadCloser }
 
 func (p pacedBody) Read(b []byte) (int, error) {
@@ -100,7 +127,21 @@ func runRelay(t *testing.T, v2, interrupt bool) {
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	var pu, ge, ack atomic.Bool
 	var first atomic.Int32
+	var upload, download, repeated, reread atomic.Int64
+	var puts, gets [49]atomic.Int64
+	count := func(path string, body io.ReadCloser, total, duplicate *atomic.Int64, prefix []atomic.Int64) io.ReadCloser {
+		_, raw, _ := strings.Cut(path, "/chunk/")
+		var index int
+		if _, err := fmt.Sscanf(raw, "%d", &index); err != nil || index < 0 || index >= len(prefix) {
+			t.Errorf("unexpected chunk %q", raw)
+			return body
+		}
+		return &countedChunk{ReadCloser: body, total: total, duplicate: duplicate, prefix: &prefix[index]}
+	}
 	proxy.ModifyResponse = func(r *http.Response) error {
+		if interrupt && r.Request.Method == "GET" && r.StatusCode == http.StatusOK && strings.Contains(r.Request.URL.Path, "/chunk/") {
+			r.Body = count(r.Request.URL.Path, r.Body, &download, &reread, gets[:])
+		}
 		if !interrupt && r.Request.Method == "GET" && (strings.Contains(r.Request.URL.Path, "/pull/") || strings.Contains(r.Request.URL.Path, "/chunk/")) {
 			r.Body = pacedBody{r.Body}
 		}
@@ -124,6 +165,9 @@ func runRelay(t *testing.T, v2, interrupt bool) {
 		if (strings.HasSuffix(r.URL.Path, "/chunk/25") && r.Method == "PUT" && pu.CompareAndSwap(false, true)) || (strings.HasSuffix(r.URL.Path, "/chunk/18") && r.Method == "GET" && ge.CompareAndSwap(false, true)) {
 			http.Error(w, "synthetic network interruption", http.StatusServiceUnavailable)
 			return
+		}
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/chunk/") {
+			r.Body = count(r.URL.Path, r.Body, &upload, &repeated, puts[:])
 		}
 		proxy.ServeHTTP(w, r)
 	}))
@@ -167,6 +211,18 @@ func runRelay(t *testing.T, v2, interrupt bool) {
 		t.Fatal("file not delivered")
 	}
 	elapsed := time.Since(start)
+	if interrupt {
+		for i := range puts {
+			want := min(int64(512<<10), int64(len(data)-i*(512<<10)))
+			if puts[i].Load() != want || gets[i].Load() != want {
+				t.Errorf("incomplete chunk %d", i)
+			}
+		}
+		t.Logf("stream V2 SHA256=%x PUT=%d GET=%d repeated PUT=%d repeated GET=%d", dst.digest, upload.Load(), download.Load(), repeated.Load(), reread.Load())
+		if upload.Load()-repeated.Load() != int64(len(data)) || download.Load()-reread.Load() != int64(len(data)) {
+			t.Error("unexpected unique bytes")
+		}
+	}
 	if res.Mode != "stream" || res.Bytes != int64(len(data)) || dst.count.Load() != 1 || interrupt && (first.Load() != 1 || !ge.Load() || !pu.Load() || !ack.Load()) {
 		t.Fatalf("result %+v count=%d first=%d get=%v put=%v ack=%v", res, dst.count.Load(), first.Load(), ge.Load(), pu.Load(), ack.Load())
 	}

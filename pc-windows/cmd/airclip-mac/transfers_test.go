@@ -128,8 +128,9 @@ func TestAndroidLANControlAndDisconnect(t *testing.T) {
 		t.Fatal("group changed while receiving")
 	}
 	for range 2 {
-		if post("PUT", "multipart/"+init["transfer_id"].(string)+"/0", bytes.NewReader(make([]byte, chunk)), batch, chunk)["ok"] != true {
-			t.Fatal("chunk rejected")
+		ack := post("PUT", "multipart/"+init["transfer_id"].(string)+"/0", bytes.NewReader(make([]byte, chunk)), batch, chunk)
+		if ack["ok"] != true || ack["chunk_index"] != float64(0) || ack["bytes"] != float64(chunk) {
+			t.Fatal("missing or invalid first chunk acknowledgement", ack)
 		}
 	}
 	progress := ch.phase(t, "running")

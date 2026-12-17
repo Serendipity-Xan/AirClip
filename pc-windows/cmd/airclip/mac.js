@@ -30,6 +30,13 @@ function documentIcon(name) {
 let detail = '', highlighted = '';
 const selected = new Set();
 const isLive = t => t.State === 'running' || t.State === 'paused';
+const locallyPaused = t => t.LocalPaused ?? (t.State === 'paused' && !t.RemotePaused);
+function canControl(t, op, whole) {
+  if (!isLive(t)) return false;
+  if (op === 'cancel') return t.Cancellable;
+  if (op === 'resume') return (t.Pausable && locallyPaused(t)) || (whole && t.WholePaused);
+  return t.Pausable && !t.RemotePaused && !locallyPaused(t);
+}
 const rowID = g => detail ? g[0].ID : g[0].Batch || g[0].ID;
 function taskRows() {
   const groups = new Map();
@@ -47,15 +54,22 @@ function taskRows() {
   }
   return page ? live : live.slice(0, 1);
 }
+function taskSummary(group) {
+  const summary = transferSummary(group);
+  const both = summary.active.filter(x => x.LocalPaused && x.RemotePaused).length;
+  if (both) summary.state = both === summary.active.length ? '双方已暂停' : '部分任务双方已暂停';
+  return summary;
+}
 function taskRow(group) {
-  const {t, done, size, pct, state, active} = transferSummary(group);
+  const {t, done, size, pct, state, active} = taskSummary(group);
   const many = !detail && t.Batch && (t.Total > 1 || group.length > 1);
   const name = t.Name + (many ? ` 等 ${Math.max(t.Total || 0, group.length)} 个文件` : '');
   const key = rowID(group);
   const select = page ? `<input type="checkbox" data-task="${esc(key)}" aria-label="选择 ${esc(name)}" ${selected.has(key) ? 'checked' : ''} ${active.length ? '' : 'disabled'}>` : '';
-  const pause = t.State === 'paused' ? command('resume', t.ID, '继续', 'play') : command('pause', t.ID, '暂停', 'pause');
+  const pause = canControl(t, 'resume', false) ? command('resume', t.ID, t.RemotePaused ? '解除本机暂停' : '继续', 'play') :
+    canControl(t, 'pause', false) ? command('pause', t.ID, '暂停', 'pause') : '';
   const controls = many ? command('detail', t.Batch, '详情') : !isLive(t) ? '' :
-    (t.Pausable && !t.RemotePaused ? pause : '') + (t.Cancellable ? command('cancel', t.ID, '取消传输', 'close') : '');
+    pause + (t.Cancellable ? command('cancel', t.ID, '取消传输', 'close') : '');
   return `<article class="task">
     <div class="row">${select}${documentIcon(t.Name)}<div class="grow">
       <h3 class="cut" title="${esc(name)}">${esc(name)}</h3>
@@ -67,7 +81,8 @@ function taskRow(group) {
 }
 function recordRow(r, mini = false) {
   const {time, peer} = recordDetails(r, !mini);
-  const result = r.State === 'failed' ? '<strong class="danger">失败</strong>' :
+  const channel = r.Route ? route(r.Route) : r.State === 'success' ? '未知通道' : '未连接';
+  const result = r.ClipboardFailed ? '<strong class="warn">已接收，复制失败</strong>' : r.State === 'failed' ? '<strong class="danger">失败</strong>' :
     r.State === 'cancelled' ? '已取消' : '已完成';
   const action = (op, label, key) => command(op, r.ID, label, mini ? key : '');
   const controls = (r.CanOpen && !mini ? action('openFile', '打开文件') : '') +
@@ -77,7 +92,7 @@ function recordRow(r, mini = false) {
     (r.State === 'failed' && !mini ? action('dismiss', '移除') : '');
   return `<article class="row record" ${!mini && highlighted === r.ID ? 'aria-current="true"' : ''}>${documentIcon(r.Name)}<div class="grow">
     <h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)}</h3><p class="cut">${peer} · ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p>
-    ${mini ? '' : `<p>${time} · ${esc(route(r.Route))} · ${result}</p>${r.Note ? `<p>${esc(r.Note)}</p>` : ''}`}</div>
+    ${mini ? '' : `<p>${time} · ${esc(channel)} · ${result}</p>${r.Note ? `<p>${esc(r.Note)}</p>` : ''}`}</div>
     ${mini ? time : ''}${controls ? `<div class="actions">${controls}</div>` : ''}</article>`;
 }
 function liveTasks() {
@@ -92,14 +107,15 @@ function connection(device) {
   const name = device ? nameOf(device) : s.devices.length ? '选择目标设备' : '尚未配对设备';
   const presence = !s.ready ? (s.error ? '服务已停止' : '正在启动') : !s.lanReady ? '局域网不可用' :
     online ? '局域网在线' : device ? '设备离线' : s.devices.length ? '待选择' : '待配对';
-  const hint = !device ? (s.devices.length ? '点击选择接收设备' : '首次使用可扫码配对，已有设备组请导入') :
+  const blocked = device?.mask === 0 && s.ready && s.lanReady;
+  const hint = blocked ? `${esc(device.blockedReason)} · ${esc(device.id.slice(-6))}` : !device ? (s.devices.length ? '点击选择接收设备' : '首次使用可扫码配对，已有设备组请导入') :
     (online ? `${s.defaultTarget === device.id ? '默认发送目标' : '本次发送目标'} · ${esc(device.id.slice(-6))}` :
       s.lanReady && s.ready ? `仅等待此设备上线 · 最多 15 秒 · ${esc(device.id.slice(-6))}` : '请检查局域网连接');
   return `<div class="connection">
-    <div class="bar"><span class="presence ${online ? 'good' : 'sub'}"><i class="dot"></i>${presence}</span>${btn('refresh', '探测', 'radar')}</div>
+    <div class="bar"><span class="presence ${blocked ? 'warn' : online ? 'good' : 'sub'}"><i class="dot"></i>${presence}</span>${btn('refresh', '探测', 'radar')}</div>
     <button class="target" data-action="target"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
     <p>${hint}</p>
-    <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>局域网直连</small></div>
+    <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${blocked ? '无可用通道' : '局域网直连'}</small></div>
   </div>`;
 }
 function home() {
@@ -152,8 +168,7 @@ function activePanel() {
 }
 function bulkControl(op) {
   const ids = taskRows().filter(g => selected.has(rowID(g)) || (!selected.size && op === 'resume'))
-    .flat().filter(t => isLive(t) && (op === 'cancel' ? t.Cancellable :
-      t.Pausable && !t.RemotePaused && t.State === (op === 'pause' ? 'running' : 'paused'))).map(t => t.ID);
+    .flat().filter(t => canControl(t, op, !detail)).map(t => t.ID);
   if (!ids.length) return toast(!selected.size && op !== 'resume' ? '请先选择任务' : '没有可执行该操作的任务');
   const payload = JSON.stringify({ids, whole: !detail});
   if (op === 'cancel') return modal('取消选中的传输？', '<p>保留发送原件和已完成的文件。</p>', 'cancel',
@@ -180,7 +195,7 @@ function deviceList(manage = false) {
       (manage ? command('manageDevice', d.id, '管理', 'settings') : '');
     return `<div class="row peer">${tile(deviceIcon(d), d.available ? 'good' : 'sub')}
       <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3>
-      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${d.hidden ? '已隐藏' : d.available ? '局域网在线' : d.keep ? '离线 · 已保留' : '离线'}</p></div>
+      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${d.hidden ? '已隐藏' : d.available ? (d.mask === 0 ? '在线 · 无可用通道' : '局域网在线') : d.keep ? '离线 · 已保留' : '离线'}</p></div>
       <div class="actions">${actions}</div></div>`;
   };
   const entries = s.devices.filter(candidate), archived = s.devices.filter(d => !candidate(d));
@@ -250,8 +265,7 @@ function settings() {
     heading('通用') + list(
       toggleItem('autostart', 'startup', 'blue', '登录时启动', s.autostart, '登录 Mac 后自动运行 AirClip') +
       (s.approval ? settingItem('loginSettings', 'settings', 'warn', '批准登录项', '前往系统设置允许 AirClip 登录时启动') : '') +
-      toggleItem('auto', 'clip', 'purple', '自动写入剪贴板', s.auto, '收到内容后替换当前剪贴板') +
-      toggleItem('pullPermission', 'file', 'warn', '允许同组设备取走已复制文件', s.allowFilePull, '仅普通文件，包括多选。请只对可信设备开启。')) +
+      toggleItem('auto', 'clip', 'purple', '自动写入剪贴板', s.auto, '仅控制本机收件。同组设备可按通道策略拉取文本、截图和已复制的普通文件（含多选）。')) +
     heading('单张图片写入方式') + modeButtons('singleImageMode', s.singleImageMode || 'bitmap', [['bitmap','图片'],['file','文件引用']]) +
     heading('批量接收写入方式') + modeButtons('batchMode', s.batchMode || 'atomic', [['atomic','整批写入'],['immediate','逐项写入']]) +
     heading('接收与存储') + list(`<div class="row reception">${tile('folder','accent')}<div class="grow"><h3>接收位置</h3><p class="cut">${esc(s.dir)}</p></div>
@@ -342,7 +356,7 @@ function editKeys() {
 }
 function enableControls(root) {
   if (!s.ready) root.querySelectorAll('[data-action=rename],[data-action=pairURI],[data-action=manageDevice],[data-action=restore],[data-action=select],[data-action=default]').forEach(b => b.disabled = true);
-  if (!s.ready) root.querySelectorAll('[data-action=refresh],[data-action=directory],[data-action=open],[data-action=import],[data-action=retry],[data-toggle=auto],[data-toggle=pullPermission],[data-action=clean],[data-action=limits],[data-action=batchMode],[data-action=singleImageMode]').forEach(button => button.disabled = true);
+  if (!s.ready) root.querySelectorAll('[data-action=refresh],[data-action=directory],[data-action=open],[data-action=import],[data-action=retry],[data-toggle=auto],[data-action=clean],[data-action=limits],[data-action=batchMode],[data-action=singleImageMode]').forEach(button => button.disabled = true);
 }
 function render() {
   const failed = !s.ready && s.error;
@@ -440,7 +454,6 @@ function action({action: op, id, value}) {
       return modal('取消这次传输？', '<p>发送原件和已完成的文件会保留。</p>', 'cancel',
         `<div class="actions">${btn('close', '继续传输')}${command('confirmCancel', id, '取消传输', '', 'danger')}</div>`);
     case 'confirmCancel': dialog.close(); return post('cancel', id);
-    case 'confirmPull': dialog.close(); return post('allowFilePull', '', true);
     case 'limits': return editLimits();
     case 'saveLimits': {
       const data = {};
@@ -484,11 +497,7 @@ document.addEventListener('change', ({target}) => {
     return render();
   }
   if (target.dataset.toggle) {
-    if (target.dataset.toggle === 'pullPermission') {
-      if (target.checked) modal('允许请求已复制的文件？', '<p>同组设备可主动取走你在访达中复制的普通文件，无需逐次确认。你可随时关闭此权限。</p>', 'pull',
-        `<div class="actions">${btn('close','取消')}${btn('confirmPull','允许','','primary')}</div>`);
-      else post('allowFilePull', '', false);
-    } else post(target.dataset.toggle, '', target.checked);
+    post(target.dataset.toggle, '', target.checked);
     // The host owns the setting, including approval and permission failures.
     target.checked = !target.checked;
   }
@@ -553,7 +562,7 @@ window.airclipUpdate = snapshot => {
   if (!$('#live') || sameData(previous.tasks, s.tasks)) return;
   const rows = taskRows();
   all('#live .task').forEach((node, i) => {
-    const {done, size, pct, state} = transferSummary(rows[i]);
+    const {done, size, pct, state} = taskSummary(rows[i]);
     const bar = node.querySelector('.track');
     bar.setAttribute('aria-valuenow', pct);
     bar.firstElementChild.style.width = pct + '%';

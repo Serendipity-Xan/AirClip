@@ -163,6 +163,12 @@ func FriendlyError(err error) string {
 	if err == nil {
 		return ""
 	}
+	switch {
+	case errors.Is(err, ErrDeliveryUnconfirmed):
+		return ErrDeliveryUnconfirmed.Error()
+	case errors.Is(err, ErrNoAllowedRoute):
+		return ErrNoAllowedRoute.Error()
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
@@ -605,15 +611,17 @@ type uploadItem struct {
 	openRange  func(offset, length int64) (io.ReadCloser, error)
 }
 
+var ErrNoAllowedRoute = errors.New("已断开服务器，所选通道不可用")
 var ErrLANProbe = errors.New("局域网安全连接失败，未上传公网。请检查手机是否在前台、两端是否允许互访")
 
 func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
-	if target.DeviceID == s.getConfig().DeviceID {
+	localID := s.getConfig().DeviceID
+	if target.DeviceID == localID {
 		return PushResult{}, errors.New("不能发送给本机")
 	}
 	for i := range items {
 		it := &items[i]
-		it.task = transfer.Begin(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true)
+		it.task = transfer.BeginForPeer(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true, target.DeviceID, localID)
 		if s.OnTask != nil {
 			s.OnTask(it.task, it.kind, it.sourcePath)
 		}
@@ -670,7 +678,7 @@ func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, bat
 	policy := cfg.Routes[target.DeviceID]
 	allowed := cfg.Allowed(target.DeviceID)
 	if allowed == 0 {
-		return PushResult{}, errors.New("已断开服务器，所选通道不可用")
+		return PushResult{}, ErrNoAllowedRoute
 	}
 	target.LANOnly = allowed == config.Local || (policy.Effective() == 0 && target.LANOnly)
 	if allowed&config.Local == 0 {
@@ -688,7 +696,7 @@ func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, bat
 		}
 		var apiErr *APIError
 		var pathErr *os.PathError
-		if errors.Is(err, transfer.ErrCancelled) || errors.As(err, &apiErr) || errors.As(err, &pathErr) || ctx.Err() != nil {
+		if errors.Is(err, ErrDeliveryUnconfirmed) || errors.Is(err, transfer.ErrCancelled) || errors.As(err, &apiErr) || errors.As(err, &pathErr) || ctx.Err() != nil {
 			return PushResult{}, err
 		}
 		if target.LANOnly {
@@ -777,6 +785,14 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 				TargetName: displayTargetName(target),
 			}, nil
 		}
+		if errors.Is(err, p2p.ErrDeliveryUnconfirmed) {
+			// Count is the index of the file whose FILE_END was not confirmed.
+			// Disable retry only for that item, leaving unsent siblings retryable.
+			if p2pRes.Count < len(items) {
+				items[p2pRes.Count].task.Fail(FriendlyError(ErrDeliveryUnconfirmed), nil)
+			}
+			return PushResult{}, ErrDeliveryUnconfirmed
+		}
 		if ctx.Err() != nil {
 			return PushResult{}, ctx.Err()
 		}
@@ -858,7 +874,8 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 					res, err := s.pushLANItem(batchCtx, cfg, target, lanAddr, lanClient, items[idx])
 					stateMu.Lock()
 					if err != nil {
-						if firstErr == nil {
+						// An ambiguous delivery prevents a retry even if another worker failed first.
+						if firstErr == nil || errors.Is(err, ErrDeliveryUnconfirmed) {
 							firstErr = err
 							cancelBatch()
 						}
@@ -954,6 +971,8 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 	}
 	if err == nil {
 		t.Finish(true)
+	} else if errors.Is(err, ErrDeliveryUnconfirmed) {
+		t.Fail(FriendlyError(err), nil)
 	}
 	return res, err
 }
@@ -1099,27 +1118,7 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 	}
 	compReq.Header.Set("Authorization", "Bearer "+cfg.Token)
 
-	compResp, err := client.Do(compReq)
-	if err != nil {
-		return PushResult{}, fmt.Errorf("LAN multipart complete: %w", err)
-	}
-	defer compResp.Body.Close()
-
-	if compResp.StatusCode != http.StatusOK {
-		return PushResult{}, parseAPIError(compResp)
-	}
-
-	var compParsed protocol.RelayPushResponse
-	_ = json.NewDecoder(io.LimitReader(compResp.Body, 64*1024)).Decode(&compParsed)
-	written := compParsed.Bytes
-	if written <= 0 {
-		written = item.size
-	}
-	return PushResult{
-		Mode:       protocol.ModeLAN,
-		TransferID: transferID,
-		Bytes:      written,
-	}, nil
+	return doDelivery(client, compReq, item.size, true, transferID)
 }
 
 func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
@@ -1176,6 +1175,11 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return PushResult{}, err
+	}
+	for _, r := range results {
+		if errors.Is(r.err, ErrDeliveryUnconfirmed) {
+			return PushResult{}, r.err
+		}
 	}
 	var rejected error
 	for _, r := range results {
@@ -1364,39 +1368,7 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 	}
 	compReq.Header.Set("Authorization", "Bearer "+cfg.Token)
 
-	compResp, err := s.relayClient.Do(compReq)
-	if err != nil {
-		return PushResult{}, fmt.Errorf("multipart complete: %w", err)
-	}
-	defer compResp.Body.Close()
-
-	if compResp.StatusCode != http.StatusOK && compResp.StatusCode != http.StatusAccepted {
-		return PushResult{}, parseAPIError(compResp)
-	}
-
-	var compParsed protocol.RelayPushResponse
-	_ = json.NewDecoder(io.LimitReader(compResp.Body, 64*1024)).Decode(&compParsed)
-
-	mode := compParsed.Mode
-	if mode == "" {
-		mode = initParsed.Mode
-	}
-	if mode == "" {
-		if compResp.StatusCode == http.StatusAccepted {
-			mode = protocol.ModeOffline
-		} else {
-			mode = protocol.ModeStream
-		}
-	}
-	written := compParsed.Bytes
-	if written <= 0 {
-		written = item.size
-	}
-	return PushResult{
-		Mode:       mode,
-		TransferID: transferID,
-		Bytes:      written,
-	}, nil
+	return doDelivery(s.relayClient, compReq, item.size, false, transferID)
 }
 
 func (s *Sender) uploadMultipartChunk(ctx context.Context, token, chunkURL string, item uploadItem, offset, length int64) error {
@@ -1440,13 +1412,13 @@ func applyAirClipHeaders(h http.Header, cfg config.Config, target protocol.Devic
 	h.Set("Authorization", "Bearer "+cfg.Token)
 	h.Set("Content-Type", item.mimeType)
 	h.Set(protocol.HeaderFromID, cfg.DeviceID)
-	h.Set(protocol.HeaderFromName, url.PathEscape(cfg.DeviceName))
+	h.Set(protocol.HeaderFromName, protocol.EncodeHeaderValue(cfg.DeviceName))
 	h.Set(protocol.HeaderToID, target.DeviceID)
 	h.Set(protocol.HeaderBatchID, item.batchID)
 	h.Set(protocol.HeaderBatchIndex, strconv.Itoa(item.batchIndex))
 	h.Set(protocol.HeaderBatchTotal, strconv.Itoa(item.batchTotal))
 	h.Set(protocol.HeaderKind, item.kind)
-	h.Set(protocol.HeaderFilename, url.PathEscape(item.filename))
+	h.Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(item.filename))
 	h.Set(protocol.HeaderMime, item.mimeType)
 	h.Set(protocol.HeaderSize, strconv.FormatInt(item.size, 10))
 	h.Set(protocol.HeaderSyncSource, item.syncSource)
@@ -1463,43 +1435,13 @@ func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.
 	if err != nil {
 		return PushResult{}, fmt.Errorf("build push request: %w", err)
 	}
-	if item.size >= 0 {
+	if item.size == 0 {
+		req.Body = http.NoBody // send explicit Content-Length: 0 to LAN peers
+	} else if item.size > 0 {
 		req.ContentLength = item.size
 	}
 	applyAirClipHeaders(req.Header, cfg, target, item)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return PushResult{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		return PushResult{}, parseAPIError(resp)
-	}
-
-	var parsed protocol.RelayPushResponse
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed)
-
-	mode := parsed.Mode
-	if mode == "" {
-		if isLAN {
-			mode = protocol.ModeLAN
-		} else if resp.StatusCode == http.StatusAccepted {
-			mode = protocol.ModeOffline
-		} else {
-			mode = protocol.ModeStream
-		}
-	}
-	written := parsed.Bytes
-	if written <= 0 && item.size > 0 {
-		written = item.size
-	}
-	return PushResult{
-		Mode:       mode,
-		TransferID: parsed.TransferID,
-		Bytes:      written,
-	}, nil
+	return doDelivery(client, req, item.size, isLAN, "")
 }
 
 // LANReachable checks the authenticated, certificate-pinned endpoint without uploading data.

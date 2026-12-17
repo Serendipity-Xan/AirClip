@@ -169,7 +169,7 @@ func listen(t *testing.T, a *engine) (protocol.DeviceInfo, *http.Client) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { a.stopTransfers(); _ = srv.Close(context.Background()) })
-	srv.SetClipboardProvider(a.snapshot)
+	srv.SetAuthenticatedClipboardProvider(a.authenticatedSnapshot)
 	a.server = srv
 	a.state()
 	cfg := a.store.Get()
@@ -223,6 +223,18 @@ func (ch events) completed(t *testing.T, direction string, count int) (event, []
 				}
 			default:
 				t.Fatalf("unexpected event %v", ev)
+			}
+		}
+	}
+	if direction == "receive" && publish != nil {
+		ids, ok := publish["ids"].([]any)
+		if !ok || len(ids) != count {
+			t.Fatalf("unbound publication: %v", ids)
+		}
+		for _, ev := range done {
+			index := int(ev["index"].(float64))
+			if index < 0 || index >= len(ids) || ids[index] != ev["id"] || ev["auto"] != true {
+				t.Fatal("clipboard outcome would attach to the wrong history record")
 			}
 		}
 	}

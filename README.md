@@ -32,6 +32,8 @@
 | Android | `AirClip-arm64-v8a.apk` 或 `AirClip-armeabi-v7a.apk` | 现代手机优先使用 ARM64 |
 | Linux 服务端 | `airclip-server-linux-amd64` 或 `airclip-server-linux-arm64` | 按 CPU 架构选择 |
 
+**开发分支升级提示**　从 v1.6.0 升级到此分支后，原 Mac 文件拉取开关停止生效，包括曾经关闭的配置。未隐藏且通道策略允许的同组设备可在局域网按需拉取文本、截图和已复制的普通文件（含多选）。目录、链接、受保护内容及 AirClip 私有文件不会作为复制文件回传。关闭自动写入只影响本机收件。请只与可信设备共享设备组密钥。
+
 **Mac 安装和配对**　打开 DMG，把 AirClip 拖至“应用程序”。此版本采用 Ad-hoc 签名，未经 Apple 公证。请核对来源与校验值，按 macOS 的安全提示操作。让手机和 Mac 连入同一局域网。手机已与 Windows 配对时，在 Mac 的“设备”页导入原配对链接，手机无需重新扫码。配对链接含密钥，请勿公开分享。
 
 下文的公网直连、中转和离线暂存功能适用于 Windows 与 Android。Windows 和 Android 已移除 USB 专用通道。

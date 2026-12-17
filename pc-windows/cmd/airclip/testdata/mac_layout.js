@@ -36,7 +36,7 @@
   const model = {
     ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
     name: '我的 MacBook', dir: '~/Downloads/AirClip', theme: 'light', version: '1.0',
-    auto: true, allowFilePull: false, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
+    auto: true, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
     devices: [device, {...device, id: 'two', name: '平板'}], tasks: [task],
     records: [...records, {...records[0], ID: 'sent', Name: '待重试.zip', State: 'failed', Sending: true, CanRetry: true}],
   };
@@ -77,9 +77,9 @@
       assert(document.documentElement.classList.contains('dark') === (state.theme === 'dark'), 'theme mismatch');
       checkFocus(selector);
     }
-    activate('[data-toggle=pullPermission]');
-    await closeTo('[data-toggle=pullPermission]');
-    assert(!requests.length && !find('[data-toggle=pullPermission]').checked, 'permission granted on cancel');
+    activate('[data-action=limits]');
+    await closeTo('[data-action=limits]');
+    assert(!requests.length && !find('[data-toggle=pullPermission]'), 'obsolete pull permission or command');
     const choose = (id, value) => {
       const node = find('#' + id);
       node.focus(); node.value = value;
@@ -148,6 +148,12 @@
     update({theme: 'dark'});
     assert(document.documentElement.classList.contains('dark'), 'dark mode');
     await shot('mac-dark');
+    const reason = '通道策略未启用局域网，请在对方设备上启用局域网直连';
+    update({devices:[{...device,mask:0,blockedReason:reason}]});
+    assert(find('.connection').innerText.includes(reason) && find('.channel').innerText.includes('无可用通道'), 'masked LAN advertised as usable');
+    click('nav2'); assert(find('.peer').innerText.includes('无可用通道'), 'device policy hidden'); click('nav0');
+    update({devices:[{...device,mask:1,blockedReason:''}]});
+    assert(find('.channel').innerText.includes('局域网直连') && !find('.connection').innerText.includes(reason), 'restored policy not rendered');
     update();
     for (const action of ['pair','refresh','open','directory','dropzone','push','picker']) {
       click(action); expect(action, ['push','picker'].includes(action) ? device.id : '');
@@ -173,6 +179,19 @@
     const first = {...task, ID:'first', Batch:'set', Total:3, Size:100, Bytes:20};
     const second = {...first, ID:'second', Bytes:30};
     const remote = {...task, ID:'remote', State:'paused', RemotePaused:true, Pausable:false};
+    const both = {...remote, LocalPaused:true, Pausable:true};
+    update({tasks:[both]});
+    assert(find('.task').innerText.includes('双方已暂停') && button('resume').title === '解除本机暂停', 'local pause obscured');
+    update({tasks:[{...both, Bytes:1}]});
+    assert(find('.task').innerText.includes('双方已暂停'), 'pause state lost on progress tick');
+    click('resume'); expect('resume','remote');
+    click('bulkResume'); expect('resume','',JSON.stringify({ids:['remote'],whole:true}));
+    update({tasks:[remote]}); click('bulkResume');
+    assert(!requests.length && !button('resume'), 'remote pause released locally');
+    const carrier = {...first, Sending:false, WholePaused:true};
+    update({tasks:[carrier]}); click('detail'); click('bulkResume');
+    assert(!requests.length, 'detail released whole batch');
+    click('back'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['first'],whole:true}));
     const batch = [finished, first, second, remote];
     const expectGroup = (op, ids, whole) => expect(op, '', JSON.stringify({ids, whole}));
     update({tasks:batch});
@@ -202,6 +221,11 @@
     assert(button('tab0').ariaPressed === 'true' && !find('.record[aria-current]'), 'deleted notification target');
     click('nav0'); update({page:'transfers'}); assert(button('tab0').ariaPressed === 'true', 'transfers navigation');
     click('tab1'); click('retry'); expect('retry', 'sent');
+    update({records:[{...model.records[3], Route:''}]});
+    assert(find('.record').innerText.includes('未连接') && !find('.record').innerText.includes('局域网'), 'invented route for a timeout');
+    update({records:[{...records[0],Route:'',CanCopy:false,ClipboardFailed:true,Note:'请对方重发'}]}); click('tab2');
+    assert(find('.record').innerText.includes('未知通道') && find('.record').innerText.includes('请对方重发') && !button('copy'), 'unrecoverable text offered a copy action');
+    update();
     click('tab2');
     assert(document.querySelectorAll('.record').length === 3 && !button('retry'), 'wrong record filter');
     for (const action of ['copy','openFile','reveal']) { click(action); expect(action, 'received0'); }
@@ -266,11 +290,11 @@
       find('#'+key).value=max;
     }
     click('saveLimits');expect('limits','',JSON.stringify({lanPort:65535,cacheDays:365,cacheMB:102400}));
-    assert(!find('[data-toggle=pullPermission]').disabled, 'pull preference unavailable');
-    find('[data-toggle=pullPermission]').click();assert(find('dialog[open] [data-action=confirmPull]'), 'missing pull consent');
-    click('close');assert(!requests.length && !find('[data-toggle=pullPermission]').checked,'enabled without consent');
-    find('[data-toggle=pullPermission]').click();click('confirmPull');expect('allowFilePull','','true');
-    update({allowFilePull:true});find('[data-toggle=pullPermission]').click();expect('allowFilePull','','false');
+    for (const legacy of [undefined, false, true]) {
+      update({allowFilePull:legacy, auto:false});
+      assert(!find('[data-toggle=pullPermission]') && !button('confirmPull') && !find('dialog[open]') && !requests.length, 'legacy pull permission restored');
+      assert(!find('[data-toggle=auto]').checked && find('main').innerText.includes('普通文件'), 'sharing scope missing with auto-copy off');
+    }
     click('batchMode','[data-value=immediate]');expect('batchMode','','immediate');
     click('singleImageMode','[data-value=file]');expect('singleImageMode','','file');
     const status = () => ['--ok','--warn','--danger'].map(k => getComputedStyle(document.documentElement).getPropertyValue(k)).join();

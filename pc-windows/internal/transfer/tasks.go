@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,15 +34,18 @@ type View struct {
 	Index, Total                        int
 	Size, Bytes, Speed                  int64
 	IdleSeconds                         int64
-	Sending, RemotePaused               bool
+	Sending, RemotePaused, WholePaused  bool
 	Started, Finished                   time.Time
 	Note, Fallback                      string
 	Retryable                           bool
 }
 type Task struct {
 	v                      View
-	groupCommand           string
+	peerID, localID        string
+	groupCommand           string // receiver's latest command, repeated on each poll
 	lastGroup              int64
+	inheritedPause         bool // sender waiting on a sibling's batch control
+	groupSource            bool // sender has seen this batch pause on its own control stream
 	local, remote          string
 	changed                chan struct{}
 	lastProgress, timeSeen time.Time
@@ -54,23 +58,29 @@ type Task struct {
 
 var registry = struct {
 	sync.Mutex
-	sent  func(View)
-	tasks map[string]*Task
-}{tasks: map[string]*Task{}}
+	sent        func(View)
+	tasks       taskIndex
+	lastCommand int64
+}{tasks: taskIndex{}}
 
 func Key(batch string, index int) string { return fmt.Sprintf("%s:%d", batch, index) }
 func Begin(batch string, index, total int, name, peer string, size int64, sending bool) *Task {
+	return BeginForPeer(batch, index, total, name, peer, size, sending, peer, "")
+}
+
+// BeginForPeer separates the device identity used for batch controls from its display name.
+func BeginForPeer(batch string, index, total int, name, peer string, size int64, sending bool, peerID, localID string) *Task {
 	registry.Lock()
 	defer registry.Unlock()
 	active := false
-	for _, t := range registry.tasks {
+	for t := range registry.tasks.all {
 		if t.live() {
 			active = true
 			break
 		}
 	}
 	if !active {
-		for _, t := range registry.tasks {
+		for t := range registry.tasks.all {
 			if t.v.Batch == batch {
 				active = true
 				break
@@ -78,20 +88,24 @@ func Begin(batch string, index, total int, name, peer string, size int64, sendin
 		}
 	}
 	if !active {
-		for id, old := range registry.tasks {
-			if old.local != Failed {
+		for id, rows := range registry.tasks {
+			rows = slices.DeleteFunc(rows, func(old *Task) bool { return old.local != Failed })
+			if len(rows) == 0 {
 				delete(registry.tasks, id)
+			} else {
+				registry.tasks[id] = rows
 			}
 		}
 	}
 	id := Key(batch, index)
 	now := time.Now()
 	t := &Task{v: View{ID: id, Batch: batch, Index: index, Total: total, Name: name, Peer: peer, Size: size, Sending: sending, Started: now}, changed: make(chan struct{}), local: Running, remote: Running, lastProgress: now, timeSeen: now}
-	registry.tasks[id] = t
+	t.peerID, t.localID = peerID, localID
+	registry.tasks.add(t)
 	return t
 }
 func Incoming(m protocol.TransferMeta) *Task {
-	t := Begin(m.BatchID, m.BatchIndex, m.BatchTotal, m.Filename, m.FromDeviceName, m.Size, false)
+	t := BeginForPeer(m.BatchID, m.BatchIndex, m.BatchTotal, m.Filename, m.FromDeviceName, m.Size, false, m.FromDeviceID, m.ToDeviceID)
 	t.Route(m.Mode)
 	return t
 }
@@ -110,7 +124,7 @@ func (t *Task) State() string { registry.Lock(); defer registry.Unlock(); return
 func (t *Task) Held() bool {
 	registry.Lock()
 	defer registry.Unlock()
-	return (t.local == Paused || t.remote == Paused) && time.Since(t.timeSeen) < 90*time.Second
+	return (t.local == Paused || t.remotePaused()) && time.Since(t.timeSeen) < 90*time.Second
 }
 func (t *Task) Add(n int64) {
 	if t == nil {
@@ -165,6 +179,7 @@ func (t *Task) Finish(ok bool) {
 	}
 	t.cleanup = nil
 	t.local = Done
+	t.releaseGroup()
 	t.v.Finished = time.Now()
 	t.v.Bytes = max(t.v.Bytes, t.v.Size)
 	if t.v.Sending && registry.sent != nil {
@@ -190,15 +205,15 @@ func (t *Task) Wait(ctx context.Context) error {
 	}
 	for {
 		registry.Lock()
-		state, remote, changed := t.local, t.remote, t.changed
+		state, held, changed := t.local, t.remotePaused(), t.changed
 		registry.Unlock()
 		if state == Failed {
 			return errors.New("传输已中断")
 		}
-		if state == Cancelled || remote == Cancelled {
+		if state == Cancelled {
 			return ErrCancelled
 		}
-		if state != Paused && remote != Paused {
+		if state != Paused && !held {
 			return ctx.Err()
 		}
 		select {
@@ -231,17 +246,27 @@ func (t *Task) change(state string, remote bool) {
 	t.timeSeen = time.Now()
 	if state == Cancelled {
 		t.local = Cancelled
+		t.releaseGroup()
 		if t.cancel != nil {
 			t.cancel()
 		}
 	} else if state == Paused || state == Running {
 		if remote {
-			if t.remote == state {
+			// A relay may answer running before a queued file even has a
+			// receiver. Only a file carrying this group's command can be
+			// resumed individually while the rest of the queue is held.
+			if t.remote == state && !(t.inheritedPause && t.groupSource) {
 				return
 			}
 			t.remote = state
+			if t.groupSource {
+				t.inheritedPause = false
+			}
 		} else {
 			t.local = state
+			if state == Running {
+				t.releaseGroup()
+			}
 		}
 	}
 	t.signal()
@@ -250,20 +275,17 @@ func Control(ids []string, state string) { Apply(ids, state, false) }
 func Apply(ids []string, state string, whole bool) {
 	registry.Lock()
 	defer registry.Unlock()
-	stamp := strconv.FormatInt(time.Now().UnixMilli(), 10) + "/" + state
+	var stamp int64
 	for _, id := range ids {
-		if t := registry.tasks[id]; t != nil {
-			if whole && !t.v.Sending {
-				t.groupCommand = stamp
-			}
-			t.change(state, false)
+		if t := registry.tasks.unique(id); t != nil {
+			t.apply(state, whole, &stamp)
 		}
 	}
 }
 func LastSuccessful() bool {
 	registry.Lock()
 	defer registry.Unlock()
-	for _, t := range registry.tasks {
+	for t := range registry.tasks.all {
 		if t.local == Failed || t.local == Cancelled {
 			return false
 		}
@@ -282,7 +304,8 @@ func (t *Task) View() View {
 func (t *Task) view() View {
 	v := t.v
 	v.State = t.local
-	v.RemotePaused = t.remote == Paused && t.live()
+	v.RemotePaused = t.remotePaused() && t.live()
+	v.WholePaused = t.wholePaused() && t.live()
 	v.Retryable = t.retry != nil && !t.retrying
 	last := t.lastChange
 	if last.IsZero() {
@@ -307,8 +330,8 @@ func (t *Task) Control(state string) {
 func (t *Task) Release() {
 	registry.Lock()
 	defer registry.Unlock()
-	if !t.live() && t.local != Cancelled && registry.tasks[t.v.ID] == t {
-		delete(registry.tasks, t.v.ID)
+	if !t.live() && t.local != Cancelled {
+		registry.tasks.remove(t)
 	}
 }
 
@@ -317,7 +340,7 @@ func Snapshot() []View {
 	defer registry.Unlock()
 	var views []View
 	active := false
-	for _, t := range registry.tasks {
+	for t := range registry.tasks.all {
 		if t.local == Cancelled {
 			continue
 		}
@@ -335,7 +358,7 @@ func Snapshot() []View {
 
 // Requests run over the same pinned TLS client or authenticated relay as data.
 func (t *Task) remoteGroup(command string) {
-	if !t.v.Sending {
+	if !t.v.Sending || !t.live() || !t.current() {
 		return
 	}
 	stamp, value, ok := strings.Cut(command, "/")
@@ -343,21 +366,34 @@ func (t *Task) remoteGroup(command string) {
 		return
 	}
 	ver, e := strconv.ParseInt(stamp, 10, 64)
-	if e != nil || ver <= t.lastGroup {
+	if e != nil || ver <= 0 || ver < t.lastGroup || (value != Paused && value != Running && value != Cancelled) {
 		return
 	}
-	for _, other := range registry.tasks {
-		if other.v.Sending && other.v.Batch == t.v.Batch && other.lastGroup < ver {
-			other.lastGroup = ver
-			other.change(value, true)
+	if ver == t.lastGroup {
+		t.groupSource = value == Paused
+		return
+	}
+	for other := range registry.tasks.all {
+		if !t.sameBatch(other) || !other.live() || other.lastGroup >= ver {
+			continue
+		}
+		other.lastGroup = ver
+		other.groupSource = other == t && value == Paused
+		if value == Cancelled {
+			other.change(Cancelled, true)
+		} else {
+			// A batch resume only releases the inherited hold. A file
+			// paused in its own reply must wait for its own resume.
+			other.inheritedPause = value == Paused
+			other.signal()
 		}
 	}
 }
 func LANControl(w http.ResponseWriter, r *http.Request) {
 	registry.Lock()
 	defer registry.Unlock()
-	t := registry.tasks[r.Header.Get("X-AirClip-Task")]
-	if t == nil || t.v.Sending {
+	t := registry.tasks.receiver(r.Header.Get("X-AirClip-Task"), r.Header.Get(protocol.HeaderFromID))
+	if t == nil {
 		w.WriteHeader(404)
 		return
 	}
@@ -382,7 +418,7 @@ func (t *Task) Sync(ctx context.Context, client *http.Client, endpoint, token st
 			case <-stop:
 			}
 			registry.Lock()
-			state, group := t.local, t.groupCommand
+			state, group, route := t.local, t.groupCommand, t.v.Route
 			registry.Unlock()
 			if state == Done || state == Failed {
 				return
@@ -409,6 +445,9 @@ func (t *Task) Sync(ctx context.Context, client *http.Client, endpoint, token st
 			}
 			req.Header.Set("X-AirClip-State", state)
 			if t.v.Sending {
+				if t.localID != "" && route == protocol.ModeLAN {
+					req.Header.Set(protocol.HeaderFromID, t.localID)
+				}
 				req.Header.Set("X-AirClip-Side", "send")
 			} else {
 				req.Header.Set("X-AirClip-Side", "receive")

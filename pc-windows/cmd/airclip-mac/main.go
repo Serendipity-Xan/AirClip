@@ -40,7 +40,7 @@ type command struct {
 	LegacyTarget                         string
 	LegacyDevices                        []legacyDevice
 	LANPort, CacheDays, CacheMB          int
-	AllowFilePull                        *bool
+	Reason                               string
 	SingleImageMode, BatchMode           string
 	PNG                                  []byte
 	Auto                                 *bool
@@ -145,13 +145,10 @@ func run(home string, input io.Reader, b *bridge) error {
 		return errors.New("局域网接收服务启动失败")
 	}
 	app.server = srv
-	srv.SetClipboardProvider(app.snapshot)
+	srv.SetAuthenticatedClipboardProvider(app.authenticatedSnapshot)
 	responder, err := lan.StartDiscoveryResponder(fmt.Sprintf(":%d", lan.DefaultDiscoveryPort), store.Get, srv.Port, cert.Fingerprint)
 	app.state()
-	if err != nil {
-		b.notice("error", "局域网发现端口被占用，请退出其他 AirClip 实例后重试")
-	}
-	go app.discover()
+	app.startDiscovery(err, app.discover)
 	defer func() {
 		cancel() // unblock pending clipboard reads before closing HTTP
 		app.peerMu.Lock()
@@ -245,10 +242,13 @@ type macReceiver struct {
 }
 
 func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
-	return &macReceiver{receiver.NewAggregator(receiver.AggregatorOptions{
+	agg := receiver.NewAggregator(receiver.AggregatorOptions{
+		GroupLock: a.store.GroupLock.RLocker(), ClipboardForDelivery: a.clipboardForDelivery,
 		Cache: cache, Clipboard: a, EchoGuard: clipboard.NewEchoGuard(clipboard.DefaultEchoTTL),
-		GetConfig: a.store.Get, OnDelivered: a.delivered, OnPublished: a.published, BatchActive: a.batchActive,
-	}), a}
+		GetConfig: a.store.Get, OnDelivered: a.delivered, OnPublished: a.published, OnDuplicate: a.duplicate, BatchActive: a.batchActive,
+	})
+	a.store.OnChange(agg.GroupChanged)
+	return &macReceiver{agg, a}
 }
 
 func (a *engine) state() {
@@ -261,7 +261,7 @@ func (a *engine) state() {
 	}
 	_ = a.emit(event{"event": "state", "name": c.DeviceName, "dir": c.ReceiveDir, "auto": !c.DisableClipboardWrite, "qr": png, "joined": c.JoinedGroup, "version": version, "lanReady": ready,
 		"lanPort": c.LANPort, "activePort": a.server.Port(), "cacheDays": c.CacheRetentionDays, "cacheMB": c.CacheMaxMB,
-		"allowFilePull": c.AllowFilePull, "batchMode": c.BatchMode, "singleImageMode": c.SingleImageMode})
+		"batchMode": c.BatchMode, "singleImageMode": c.SingleImageMode})
 }
 
 // Import only the group secret. The Windows identity, relay and default peer
@@ -284,14 +284,22 @@ func pairingToken(raw string) (string, error) {
 }
 
 func (a *engine) configure(req command) error {
+	if req.Op == "clipboardSettings" || req.Op == "settings" {
+		// Like device edits, a delayed native preference must stay in its group.
+		a.peerMu.Lock()
+		defer a.peerMu.Unlock()
+		if req.GroupEpoch != a.groupEpoch {
+			return errors.New("设备组已重新导入，请重新设置")
+		}
+	}
 	if req.Op == "clipboardSettings" {
+		if req.BatchMode == "" && req.SingleImageMode == "" {
+			return errors.New("未指定剪贴板写入方式")
+		}
 		if req.BatchMode != "" && req.BatchMode != config.BatchModeAtomic && req.BatchMode != config.BatchModeImmediate || req.SingleImageMode != "" && req.SingleImageMode != config.SingleImageBitmap && req.SingleImageMode != config.SingleImageFile {
 			return errors.New("剪贴板写入方式无效")
 		}
 		if _, err := a.store.Update(func(c *config.Config) {
-			if req.AllowFilePull != nil {
-				c.AllowFilePull = *req.AllowFilePull
-			}
 			if req.BatchMode != "" {
 				c.BatchMode = req.BatchMode
 			}
@@ -345,7 +353,6 @@ func (a *engine) configure(req command) error {
 	if _, err = a.store.Update(func(c *config.Config) {
 		if changed {
 			clearGroupDevices(c)
-			c.AllowFilePull = false
 		}
 		c.DefaultTargetID = ""
 		c.Token = token
@@ -409,6 +416,7 @@ func retryTypeMatches(req command) bool {
 }
 
 func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
+	initiallyBlocked := a.store.Get().Allowed(p.DeviceID) == 0
 	a.sending = true
 	a.workers.Add(1)
 	go func() {
@@ -468,6 +476,10 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 		a.report(false)
 		a.peerMu.Lock()
 		a.sending = false
+		// A send can learn a new policy even if the data route was blocked.
+		if errors.Is(err, sender.ErrNoAllowedRoute) || initiallyBlocked {
+			a.publishDevices(a.store.Get())
+		}
 		a.peerMu.Unlock()
 		switch {
 		case errors.Is(err, transfer.ErrCancelled), errors.Is(err, context.Canceled):
@@ -481,6 +493,10 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 				msg = errSelectionChanged.Error()
 			}
 			a.rejected(req, p.DisplayName(), msg)
+		case errors.Is(err, sender.ErrNoAllowedRoute):
+			a.notice("error", blockedRoute)
+		case errors.Is(err, sender.ErrDeliveryUnconfirmed):
+			a.notice("error", sender.ErrDeliveryUnconfirmed.Error())
 		case err != nil:
 			a.notice("error", sendFailure)
 		case res.Count < count:

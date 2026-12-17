@@ -71,7 +71,7 @@ func newRelayPull(parent context.Context, c *Client, cfg config.Config, m protoc
 }
 
 func (p *relayPull) allowed(cfg config.Config) bool {
-	return cfg.ServerURL == p.server && cfg.Token == p.token && cfg.DeviceID == p.meta.ToDeviceID &&
+	return cfg.GroupGeneration == *p.meta.GroupGeneration && cfg.ServerURL == p.server && cfg.Token == p.token && cfg.DeviceID == p.meta.ToDeviceID &&
 		cfg.Accept(p.meta.FromDeviceID, p.meta.BatchID, p.meta.BatchTotal, config.Relay)
 }
 
@@ -271,7 +271,19 @@ func (p *relayPull) publish(ctx context.Context) error {
 		if err := f.Close(); err != nil {
 			return err
 		}
-		if err := dst.IngestRelayFile(p.meta, p.path); err != nil {
+		if verified, ok := dst.(protocol.VerifiedFileIngestor); ok {
+			var sum [sha256.Size]byte
+			digest.Sum(sum[:0])
+			err = verified.IngestVerifiedFile(p.meta, p.path, p.meta.Size, sum, func() error {
+				if p.task != nil && p.task.State() == transfer.Cancelled {
+					return transfer.ErrCancelled
+				}
+				return ctx.Err()
+			})
+		} else {
+			err = dst.IngestRelayFile(p.meta, p.path)
+		}
+		if err != nil {
 			return err
 		}
 		p.path = "" // ownership transferred to the receiver

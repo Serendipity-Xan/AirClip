@@ -503,7 +503,7 @@ func (s *Server) handleClipboardPullRespond(w http.ResponseWriter, r *http.Reque
 		kind = "empty"
 	}
 	mimeType := strings.TrimSpace(r.Header.Get(protocol.HeaderMime))
-	filename := protocol.DecodeHeaderValue(strings.TrimSpace(r.Header.Get(protocol.HeaderFilename)))
+	filename := protocol.DecodeFilename(strings.TrimSpace(r.Header.Get(protocol.HeaderFilename)))
 	msg := protocol.DecodeHeaderValue(strings.TrimSpace(r.Header.Get(protocol.HeaderMessage)))
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxClipboardPullBodyBytes+1))
@@ -1031,7 +1031,7 @@ func parsePushHeaders(r *http.Request) (protocol.TransferMeta, error) {
 		return protocol.TransferMeta{}, fmt.Errorf("invalid X-AirClip-Kind %q", kind)
 	}
 
-	filename := protocol.DecodeHeaderValue(strings.TrimSpace(h.Get(protocol.HeaderFilename)))
+	filename := protocol.DecodeFilename(strings.TrimSpace(h.Get(protocol.HeaderFilename)))
 	if filename == "" {
 		if kind == protocol.KindText {
 			filename = "clipboard.txt"

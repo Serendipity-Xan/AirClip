@@ -2,7 +2,7 @@ name: macOS Build
 
 on:
   push:
-    branches: [feature/macos-lan, release/v1.6.0]
+    branches: [feature/macos-lan, release/v1.6.0, feature/macos-v1.7-align]
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
 
       - name: Check helper and transfer races
         working-directory: pc-windows
-        run: go test -race -count=1 ./cmd/airclip-mac ./internal/transfer
+        run: go test -race -shuffle=on -count=1 ./cmd/airclip-mac ./internal/transfer ./internal/config ./internal/lan ./internal/receiver ./internal/sender
 
       - name: Verify native clipboard formats
         working-directory: pc-macos
@@ -140,6 +140,7 @@ jobs:
           bash ../Tests/desktop.sh "$app"
 
       - name: Upload disk image and checksum
+        if: github.ref != 'refs/heads/feature/macos-v1.7-align'
         uses: actions/upload-artifact@v6
         with:
           name: ${{ env.PREVIEW }}-${{ matrix.host }}

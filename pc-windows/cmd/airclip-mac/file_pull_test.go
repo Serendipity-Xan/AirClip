@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 	"net/http"
 	"os"
@@ -63,7 +64,7 @@ func TestFilePullOnlyToRequester(t *testing.T) {
 	otherEvents.next(t, "state")
 	a.updatePeers([]protocol.DeviceInfo{phone, def})
 	out.next(t, "devices")
-	if _, err := a.store.Update(func(c *config.Config) { c.DefaultTargetID = def.DeviceID; c.AllowFilePull = true }); err != nil {
+	if _, err := a.store.Update(func(c *config.Config) { c.DefaultTargetID = def.DeviceID; c.DisableClipboardWrite = true }); err != nil {
 		t.Fatal(err)
 	}
 	paths := []string{filepath.Join(t.TempDir(), "中文 + #.bin"), filepath.Join(t.TempDir(), "中文 + #.bin")}
@@ -91,7 +92,7 @@ func TestFilePullOnlyToRequester(t *testing.T) {
 	go func() { resp, _ := client.Do(req); response <- resp }()
 	read := out.next(t, "read")
 	if read["allowFiles"] != true {
-		t.Fatal("missing opt-in")
+		t.Fatal("verified LAN requester was refused")
 	}
 	reply := command{ID: read["id"].(string), Kind: "files", Paths: paths, Target: def.DeviceID}
 	a.reply(reply)
@@ -106,15 +107,23 @@ func TestFilePullOnlyToRequester(t *testing.T) {
 		t.Fatal("expected path-free queued response")
 	}
 	_, sent := out.completed(t, "send", 2)
-	published, _ := in.completed(t, "receive", 2)
+	published, received := in.completed(t, "receive", 2)
+	if resp.Header.Get("X-AirClip-Mode") != protocol.ModeLAN || a.store.Get().DefaultTargetID != def.DeviceID {
+		t.Fatal("wrong response channel or default target changed")
+	}
+	if files, err := os.ReadDir(b.store.Get().ReceiveDir); err != nil || len(files) != len(paths) {
+		t.Fatal("wrong number of copies delivered to requester")
+	}
 	if len(published["paths"].([]any)) != len(paths) {
 		t.Fatal("incomplete file list")
 	}
 	for i, path := range published["paths"].([]any) {
 		got, err := os.ReadFile(path.(string))
-		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{0x6a}, i*3123)) || sent[i]["target"] != phone.DeviceID {
-			t.Fatal("wrong target, order or content")
+		want := bytes.Repeat([]byte{0x6a}, i*3123)
+		if err != nil || !bytes.Equal(got, want) || sha256.Sum256(got) != sha256.Sum256(want) || sent[i]["target"] != phone.DeviceID || received[i]["target"] != self.DeviceID || sent[i]["route"] != protocol.ModeLAN || received[i]["route"] != protocol.ModeLAN {
+			t.Fatal("wrong target, route, order or content")
 		}
+		t.Logf("requester=A default=B copies=1 size=%d SHA256=%x sent=%v received=%v", len(got), sha256.Sum256(got), sent[i]["route"], received[i]["route"])
 	}
 	if files, err := os.ReadDir(other.store.Get().ReceiveDir); err != nil || len(files) != 0 || len(otherEvents) != 0 {
 		t.Fatal("default peer received requester's files")
@@ -126,12 +135,16 @@ func TestFilePullRefusals(t *testing.T) {
 	p := protocol.DeviceInfo{DeviceID: "phone", LANAddrs: []string{"127.0.0.1:1"}, LANCertFP: "pinned"}
 	a.updatePeers([]protocol.DeviceInfo{p})
 	out.next(t, "devices")
-	enable := func(value bool) {
-		if _, err := a.store.Update(func(c *config.Config) { c.AllowFilePull = value }); err != nil {
+	hide := func(value bool) {
+		if _, err := a.store.Update(func(c *config.Config) {
+			c.HiddenDeviceIDs = nil
+			if value {
+				c.HiddenDeviceIDs = []string{p.DeviceID}
+			}
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	enable(true)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.bin")
 	if err := os.WriteFile(path, []byte("bytes"), 0600); err != nil {
@@ -144,7 +157,8 @@ func TestFilePullRefusals(t *testing.T) {
 			t.Fatal("unsafe file selection or stale request accepted")
 		}
 	}
-	for _, files := range [][]string{nil, {path, dir}, {path, path + ".absent"}, {"relative"}} {
+	a.stage = filepath.Join(filepath.Dir(a.store.Path()), "staging", "session")
+	for _, files := range [][]string{nil, {path, dir}, {path, path + ".absent"}, {"relative"}, {path, a.store.Path()}} {
 		check(t, files, nil)
 	}
 	t.Run("symlink", func(t *testing.T) {
@@ -154,8 +168,16 @@ func TestFilePullRefusals(t *testing.T) {
 		}
 		check(t, []string{path, link}, nil)
 	})
-	check(t, []string{path}, func() { enable(false) })
-	enable(true)
+	check(t, []string{path}, func() { hide(true) })
+	hide(false)
+	check(t, []string{path}, func() {
+		if _, err := a.store.Update(func(c *config.Config) { c.Routes[p.DeviceID] = config.Route{Mask: config.Relay} }); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := a.store.Update(func(c *config.Config) { delete(c.Routes, p.DeviceID) }); err != nil {
+		t.Fatal(err)
+	}
 	old := seenPeer{peer: p, seen: time.Now().Add(-presenceTTL)}
 	check(t, []string{path}, func() { a.recent = map[string]seenPeer{p.DeviceID: old} })
 	if s := askForClipboard(t, a, out, p.DeviceID, false, command{Kind: "files", Paths: []string{path}}, nil); s.Kind != "error" {
@@ -187,10 +209,6 @@ func TestFilePullDuplicateAndShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(a.ctx)
 	defer cancel()
 	a.ctx = ctx
-	on := true
-	if err := a.configure(command{Op: "clipboardSettings", AllowFilePull: &on}); err != nil {
-		t.Fatal(err)
-	}
 	path := filepath.Join(t.TempDir(), "sample.bin")
 	if err := os.WriteFile(path, []byte("sample"), 0600); err != nil {
 		t.Fatal(err)

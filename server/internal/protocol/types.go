@@ -289,6 +289,15 @@ func NewID(prefix string) string {
 	return prefix + hex.EncodeToString(b[:])
 }
 
+// DecodeFilename preserves literal '+' from legacy desktop PathEscape senders.
+// Android and newer desktop senders encode '+' as %2B and spaces as %20.
+func DecodeFilename(raw string) string {
+	if v, err := url.PathUnescape(raw); err == nil {
+		return v
+	}
+	return raw
+}
+
 // DecodeHeaderValue decodes UTF-8 URL-encoded header values produced by either
 // QueryEscape (spaces as '+') or PathEscape (spaces as '%20').
 func DecodeHeaderValue(raw string) string {

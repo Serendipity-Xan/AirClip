@@ -356,7 +356,7 @@ func TestOnlineLiveStreamingRelay(t *testing.T) {
 	wantHash := sha256.Sum256(payload)
 
 	fromName := "小米 14 Pro"
-	filename := "测试 截图+2026.png"
+	filename := "截图+100%中文%20.png" // legacy desktop PathEscape leaves '+' intact
 
 	type pushResult struct {
 		status int

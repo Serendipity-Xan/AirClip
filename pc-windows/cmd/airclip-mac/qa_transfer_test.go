@@ -66,7 +66,7 @@ func qaSetup(t *testing.T) *qaPeer {
 			if q.brokenUpload.Load() {
 				panic(http.ErrAbortHandler)
 			}
-			json.NewEncoder(w).Encode(protocol.RelayPushResponse{Bytes: int64(len(b)), TransferID: "qa"})
+			json.NewEncoder(w).Encode(protocol.RelayPushResponse{OK: true, Bytes: int64(len(b)), TransferID: "qa"})
 		default:
 			http.NotFound(w, r)
 		}

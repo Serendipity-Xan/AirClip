@@ -33,20 +33,21 @@ func (t *Task) Fail(reason string, retry func()) {
 
 func (t *Task) fail(reason string, retry func()) {
 	t.local, t.v.Note, t.retry = Failed, reason, retry
+	t.releaseGroup()
 	t.signal()
 }
 
 func Resolve(id, action string) error {
 	registry.Lock()
 	defer registry.Unlock()
-	t := registry.tasks[id]
+	t := registry.tasks.unique(id)
 	stale := errors.New("任务状态已变化，请刷新后再试")
 	if t == nil || t.retrying || t.local != Failed {
 		return stale
 	}
 	switch action {
 	case "dismiss":
-		delete(registry.tasks, id)
+		registry.tasks.remove(t)
 		if t.cleanup != nil {
 			go t.cleanup()
 		}

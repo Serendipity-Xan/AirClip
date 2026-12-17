@@ -118,7 +118,6 @@ func main() {
 
 	history := openHistory(appDir)
 	transfer.OnSent(history.sent)
-	var relayPeers func() []protocol.DeviceInfo
 	var trayApp *tray.App
 	clip := clipboard.NewWinClipboard()
 	echoGuard := clipboard.NewEchoGuard(clipboard.DefaultEchoTTL)
@@ -126,6 +125,7 @@ func main() {
 
 	agg := receiver.NewAggregator(receiver.AggregatorOptions{
 		Cache:             cacheMgr,
+		GroupLock:         store.GroupLock.RLocker(),
 		Clipboard:         clip,
 		EchoGuard:         echoGuard,
 		GetConfig:         func() config.Config { c := store.Get(); c.ReceiveDir = receiveDir(appDir, c); return c },
@@ -145,6 +145,7 @@ func main() {
 		},
 	})
 
+	store.OnChange(agg.GroupChanged)
 	lanServer, err := lan.StartServer(store.Get().LANPort, certBundle, store.Get, agg, store)
 	if err != nil {
 		agg.Close()
@@ -152,61 +153,7 @@ func main() {
 	}
 	log.Printf("LAN HTTPS receiver listening on port %d", lanServer.Port())
 
-	var dispatchPull func(string, []string)
-	readClipboardSnapshot := func(peer string, local bool) protocol.ClipboardSnapshot {
-		c := store.Network()
-		allowed := c.Allowed(peer)
-		refuse := func(msg string) protocol.ClipboardSnapshot {
-			return protocol.ClipboardSnapshot{Kind: "error", Message: msg}
-		}
-		if peer == c.DeviceID || c.Hidden(peer) || (local && allowed&config.Local == 0) || (!local && allowed&(config.Direct|config.Relay) == 0) {
-			return refuse("当前通道未启用，无法拉取剪贴板")
-		}
-		content, err := clip.Read()
-		if err != nil {
-			return protocol.ClipboardSnapshot{
-				Kind:    "error",
-				Message: "读取电脑剪贴板失败: " + err.Error(),
-			}
-		}
-		if !local && allowed&config.Relay == 0 && (content.Kind == clipboard.ContentText || content.Kind == clipboard.ContentImage) {
-			if peer == "" || dispatchPull == nil {
-				return refuse("无法确认请求设备")
-			}
-			go sendDirectSnapshot(outSender, relayPeers(), peer, content)
-			return protocol.ClipboardSnapshot{Kind: "queued", Message: "正在通过 P2P 发送剪贴板"}
-		}
-		switch content.Kind {
-		case clipboard.ContentText:
-			return protocol.ClipboardSnapshot{
-				Kind:     protocol.KindText,
-				MimeType: "text/plain; charset=utf-8",
-				Filename: "clipboard.txt",
-				Body:     []byte(content.Text),
-			}
-		case clipboard.ContentImage:
-			return protocol.ClipboardSnapshot{
-				Kind:     protocol.KindImage,
-				MimeType: "image/png",
-				Filename: fmt.Sprintf("screenshot_%s.png", time.Now().Format("20060102_150405")),
-				Body:     content.PNGBytes,
-			}
-		case clipboard.ContentFiles:
-			if peer == "" || dispatchPull == nil {
-				return refuse("无法确认请求设备，请升级手机端")
-			}
-			if err := checkClipboardFiles(content.Files); err != nil {
-				return refuse(err.Error())
-			}
-			go dispatchPull(peer, content.Files)
-			return protocol.ClipboardSnapshot{Kind: "queued", Message: fmt.Sprintf("已请求传输 %d 个文件", len(content.Files))}
-		default:
-			return protocol.ClipboardSnapshot{
-				Kind:    "empty",
-				Message: "电脑剪贴板为空",
-			}
-		}
-	}
+	pull := &windowsPull{store: store, read: clip.Read}
 
 	discovery, err := lan.StartDiscoveryResponder(
 		fmt.Sprintf(":%d", lan.DefaultDiscoveryPort),
@@ -229,11 +176,15 @@ func main() {
 	var relayClient *relay.Client
 	var lanPeersMu sync.Mutex
 	lanPeers := make(map[string]protocol.DeviceInfo)
-	lanToken := store.Get().Token
+	lanGeneration := store.Get().GroupGeneration
 
 	snapshotLANPeers := func() []protocol.DeviceInfo {
 		lanPeersMu.Lock()
 		defer lanPeersMu.Unlock()
+		// A store commit is visible before its change listeners run.
+		if lanGeneration != store.Get().GroupGeneration {
+			return nil
+		}
 		out := make([]protocol.DeviceInfo, 0, len(lanPeers))
 		for id, d := range lanPeers {
 			if time.Now().Unix()-d.LastSeen > 15 {
@@ -254,7 +205,7 @@ func main() {
 			return nil
 		}
 		lanPeersMu.Lock()
-		if lanToken != cfg.Token {
+		if lanGeneration != cfg.GroupGeneration {
 			lanPeersMu.Unlock()
 			return nil
 		}
@@ -280,12 +231,12 @@ func main() {
 		GetLANAddrs:    getLANAddrs,
 		CertFP:         certBundle.Fingerprint,
 		Ingestor:       agg,
-		GetClipboard:   readClipboardSnapshot,
+		GetClipboard:   pull.authenticatedSnapshot,
 		Logf:           log.Printf,
 		OnStatusChange: refreshStatus,
 	})
 
-	relayPeers = func() []protocol.DeviceInfo { return relayClient.Status().Devices }
+	pull.relayPeers = func() []protocol.DeviceInfo { return relayClient.Status().Devices }
 	webUI.SetDevicesProvider(func() []protocol.DeviceInfo {
 		return peerList(store.Get(), relayClient.Status().Devices, snapshotLANPeers(), true)
 	})
@@ -308,12 +259,12 @@ func main() {
 		}
 		connCfgMu.Lock()
 		reconnect := cfg.ServerURL != lastServerURL || cfg.Token != lastToken || cfg.DeviceName != lastDeviceName
-		if cfg.Token != lastToken {
-			lanPeersMu.Lock()
-			lanToken = cfg.Token
+		lanPeersMu.Lock()
+		if cfg.GroupGeneration > lanGeneration {
+			lanGeneration = cfg.GroupGeneration
 			clear(lanPeers)
-			lanPeersMu.Unlock()
 		}
+		lanPeersMu.Unlock()
 		if reconnect {
 			lastServerURL = cfg.ServerURL
 			lastToken = cfg.Token
@@ -330,9 +281,8 @@ func main() {
 
 	const waitForPhoneTimeout = 15 * time.Second
 
-	resolveTargetByID := func(ctx context.Context, preferredID string, allowActiveDiscovery bool) (protocol.DeviceInfo, bool) {
-		cfg := store.Network()
-		if allowActiveDiscovery && (preferredID == "" || cfg.Allowed(preferredID)&config.Local != 0) {
+	resolveTargetByID := func(ctx context.Context, preferredID string, cfg config.Config, client *sender.Sender) (protocol.DeviceInfo, bool) {
+		if preferredID == "" || cfg.Allowed(preferredID)&config.Local != 0 {
 			fresh := discoverAndCacheLANPeers(ctx, cfg)
 			if d, ok := chooseTarget(cfg, relayClient.Status().Devices, fresh, preferredID); ok && d.LANFound {
 				return d, true
@@ -342,10 +292,10 @@ func main() {
 		if d, ok := chooseTarget(cfg, st.Devices, snapshotLANPeers(), preferredID); ok {
 			return d, true
 		}
-		if allowActiveDiscovery && !st.Connected && cfg.ServerURL != "" && cfg.Token != "" {
+		if !st.Connected && cfg.ServerURL != "" && cfg.Token != "" {
 			fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
-			if fetched, err := outSender.FetchDevices(fetchCtx); err == nil {
+			if fetched, err := client.FetchDevices(fetchCtx); err == nil {
 				return chooseTarget(cfg, fetched, snapshotLANPeers(), preferredID)
 			}
 		}
@@ -354,15 +304,18 @@ func main() {
 
 	// waitForPhoneAvailable polls LAN UDP discovery (and VPS WS status when configured)
 	// for up to 15 seconds until the user opens the AirClip Android homepage.
-	waitForPhoneAvailable := func(ctx context.Context, preferredID string, localOnly bool) (protocol.DeviceInfo, bool) {
+	waitForPhoneAvailable := func(ctx context.Context, preferredID string, network func() config.Config) (protocol.DeviceInfo, bool) {
 		deadline := time.Now().Add(waitForPhoneTimeout)
 		for time.Now().Before(deadline) {
 			if ctx.Err() != nil {
 				return protocol.DeviceInfo{}, false
 			}
-			cfg := store.Network()
+			cfg := network()
+			if cfg.Token == "" {
+				return protocol.DeviceInfo{}, false
+			}
 			discovered := discoverAndCacheLANPeers(ctx, cfg)
-			cfg.SendLANOnly = cfg.SendLANOnly || localOnly
+			cfg.SendLANOnly = true
 			if target, ok := chooseTarget(cfg, relayClient.Status().Devices, discovered, preferredID); ok && (target.LANFound || target.Online) {
 				return target, true
 			}
@@ -375,22 +328,36 @@ func main() {
 		return protocol.DeviceInfo{}, false
 	}
 
-	sendFilesSmart := func(preferredTargetID string, paths []string) {
-		cfg := store.Network()
+	sendFiles := func(preferredTargetID string, paths []string, pull *pullRequest, approved []os.FileInfo) {
+		network, client := store.Network, outSender
+		if pull != nil {
+			network = pull.network
+			client = sender.New(network, store)
+		}
+		cfg := network()
+		if pull != nil && cfg.Token == "" {
+			return
+		}
 		if strings.TrimSpace(cfg.Token) == "" {
 			trayApp.ShowNotification("AirClip 未配置", "请先右键打开「配置服务器与密钥...」完成配置")
 			return
 		}
 		hasServer := serverAllowed(cfg, preferredTargetID)
 
-		target, ok := resolveTargetByID(runCtx, preferredTargetID, true)
+		target, ok := resolveTargetByID(runCtx, preferredTargetID, cfg, client)
+		if pull != nil && network().Token == "" {
+			return
+		}
 		if !ok {
 			if !hasServer {
 				trayApp.ShowNotification(
 					"AirClip 等待手机端接收",
 					"未检测到在线手机，请在 15 秒内打开手机端 AirClip 首页，打开后将自动开始传输",
 				)
-				target, ok = waitForPhoneAvailable(runCtx, preferredTargetID, true)
+				target, ok = waitForPhoneAvailable(runCtx, preferredTargetID, network)
+				if pull != nil && network().Token == "" {
+					return
+				}
 				if !ok {
 					trayApp.ShowNotification("AirClip 等待超时", targetHint(cfg, preferredTargetID))
 					return
@@ -401,7 +368,13 @@ func main() {
 			}
 		}
 
-		res, err := outSender.SendFiles(runCtx, target, paths, protocol.SyncSourceShare)
+		var res sender.PushResult
+		var err error
+		if pull != nil {
+			res, err = pull.sendFiles(runCtx, client, target, paths, approved)
+		} else {
+			res, err = client.SendFiles(runCtx, target, paths, protocol.SyncSourceShare)
+		}
 		// The sender owns retries per item. Starting the whole batch again would
 		// lose checkpoints and risk delivering completed items twice.
 
@@ -425,8 +398,9 @@ func main() {
 		}
 	}
 
-	dispatchPull = sendFilesSmart
-	lanServer.SetClipboardProvider(readClipboardSnapshot)
+	sendFilesSmart := func(id string, paths []string) { sendFiles(id, paths, nil, nil) }
+	pull.dispatch = func(r pullRequest, paths []string, approved []os.FileInfo) { sendFiles(r.peer, paths, &r, approved) }
+	lanServer.SetAuthenticatedClipboardProvider(pull.authenticatedSnapshot)
 	handleManualPushClipboard := func(id string) {
 		cfg := store.Network()
 		if strings.TrimSpace(cfg.Token) == "" {
@@ -434,14 +408,14 @@ func main() {
 			return
 		}
 		hasServer := serverAllowed(cfg, id)
-		target, ok := resolveTargetByID(runCtx, id, true)
+		target, ok := resolveTargetByID(runCtx, id, cfg, outSender)
 		if !ok {
 			if !hasServer {
 				trayApp.ShowNotification(
 					"AirClip 等待手机端接收",
 					"纯局域网模式下请 15 秒内打开手机端 AirClip 首页，打开后将自动发送",
 				)
-				target, ok = waitForPhoneAvailable(runCtx, id, true)
+				target, ok = waitForPhoneAvailable(runCtx, id, store.Network)
 				if !ok {
 					trayApp.ShowNotification("AirClip 等待超时", targetHint(cfg, ""))
 					return

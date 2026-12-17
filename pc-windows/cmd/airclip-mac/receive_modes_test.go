@@ -29,15 +29,10 @@ func clipboardReceiver(t *testing.T, a *engine) *macReceiver {
 
 func TestClipboardPreferencesPersist(t *testing.T) {
 	a, _ := testEngine(t)
-	if a.store.Get().AllowFilePull {
-		t.Fatal("file pulls enabled by default")
-	}
-	on := true
-	if err := a.configure(command{Op: "clipboardSettings", AllowFilePull: &on, BatchMode: "immediate", SingleImageMode: "file"}); err != nil {
+	if err := a.configure(command{Op: "clipboardSettings", BatchMode: "immediate", SingleImageMode: "file"}); err != nil {
 		t.Fatal(err)
 	}
-	off := false
-	for _, cmd := range []command{{BatchMode: "incorrect", AllowFilePull: &off}, {SingleImageMode: "incorrect", AllowFilePull: &off}} {
+	for _, cmd := range []command{{BatchMode: "incorrect"}, {SingleImageMode: "incorrect"}} {
 		cmd.Op = "clipboardSettings"
 		if a.configure(cmd) == nil {
 			t.Fatal("invalid mode accepted")
@@ -47,11 +42,14 @@ func TestClipboardPreferencesPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := store.Get(); !c.AllowFilePull || c.BatchMode != "immediate" || c.SingleImageMode != "file" {
+	if c := store.Get(); c.BatchMode != "immediate" || c.SingleImageMode != "file" {
 		t.Fatal("settings not retained")
 	}
-	if err := a.configure(command{Op: "pair", URI: "airclip://pair?target_id=win&token=" + config.GenerateToken()}); err != nil || a.store.Get().AllowFilePull {
-		t.Fatal("consent crossed group boundary")
+	if err := a.configure(command{Op: "pair", URI: "airclip://pair?target_id=win&token=" + config.GenerateToken()}); err != nil {
+		t.Fatal(err)
+	}
+	if c := a.store.Get(); c.BatchMode != "immediate" || c.SingleImageMode != "file" || c.GroupGeneration == store.Get().GroupGeneration {
+		t.Fatal("group change lost local preferences or did not invalidate old requests")
 	}
 }
 
@@ -140,7 +138,7 @@ func TestClipboardPausedBatchAndPartialFailure(t *testing.T) {
 		agg := clipboardReceiver(t, a)
 		defer agg.Close()
 		id := transferID()
-		meta := protocol.TransferMeta{Kind: protocol.KindFile, Filename: "ready.bin", BatchID: id, BatchTotal: 2}
+		meta := protocol.TransferMeta{Kind: protocol.KindFile, Filename: "ready.bin", FromDeviceID: "phone", BatchID: id, BatchTotal: 2}
 		if _, err := agg.Ingest(meta, strings.NewReader("ready")); err != nil {
 			t.Fatal(err)
 		}

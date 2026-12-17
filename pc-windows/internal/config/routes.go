@@ -57,6 +57,7 @@ func (c Config) Allowed(peer string) int {
 // Remember the admitted transport for the rest of a multi-file batch.
 type batchKey struct {
 	device, peer, batch string
+	generation          uint64
 	via                 int
 }
 
@@ -74,7 +75,7 @@ func (c Config) Accept(peer, batch string, total, via int) bool {
 	if batch == "" || total <= 1 {
 		return ok
 	}
-	key := batchKey{c.DeviceID, peer, batch, via}
+	key := batchKey{device: c.DeviceID, peer: peer, batch: batch, generation: c.GroupGeneration, via: via}
 	incoming.Lock()
 	defer incoming.Unlock()
 	now := time.Now()

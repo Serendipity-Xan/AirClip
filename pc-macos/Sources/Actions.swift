@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 
 extension AppDelegate {
-    func handle(_ event: CoreEvent) {
+    func handle(_ event: CoreEvent, board: NSPasteboard? = nil) {
         switch event.event {
         case "state":
             guard event.dir != nil, event.auto != nil else { return }
@@ -48,34 +48,56 @@ extension AppDelegate {
             configureZone()
         case "status", "error":
             if let text = event.message, text.contains("忙碌") { waitPanel.showBusy() }
-            if event.event == "status", clipboardFailure, event.message?.hasPrefix("已收到") == true {
-                clipboardFailure = false
-                report("已收到内容，但写入剪贴板失败，请在传输记录中重试复制。", error: true)
-            } else { report(event.message ?? "", error: event.event == "error") }
+            // The helper's delivery status only confirms the IPC write. For a
+            // publish request, the local pasteboard result owns the message.
+            if let ids = event.ids, !ids.isEmpty {
+                if event.auto == false {
+                    // No pasteboard write was requested for this delivery.
+                    if let record = journal.published(ids: ids, success: true).first { announce(record) }
+                } else if event.event == "status" { return }
+            }
+            report(event.message ?? "", error: event.event == "error")
             return
         case "transfer":
-            journal.update(event, group: devices.group)
-            if event.id != nil {
-                notifications.transfer(phase: event.phase, direction: event.direction, message: event.message,
-                    recordID: journal.records.first?.id, background: inBackground)
+            if let record = journal.update(event, group: devices.group) {
+                announce(record)
             }
         case "read":
             guard let id = event.id else { return }
-            let value = Clipboard.read(allowFiles: event.allowFiles == true)
+            let value = Clipboard.read(allowFiles: event.allowFiles == true, board: board ?? .general)
             core.enqueue {
-                var reply = value.payload
+                var reply = value.pullPayload
                 reply["op"] = "clipboard"
                 reply["id"] = id
                 return reply
             }
             return
         case "publish":
-            clipboardFailure = !Clipboard.publish(event)
-            if clipboardFailure { report("无法写入剪贴板，请检查接收文件夹或系统权限。", error: true) }
+            let copied = Clipboard.publish(event, board: board ?? .general)
+            let ids = event.ids ?? []
+            let finished = journal.published(ids: ids, success: copied)
+            // One notification for an atomic delivery. Live items are handled
+            // when their terminal transfer events provide the actual paths/text.
+            if let record = finished.first { announce(record) }
+            if copied {
+                report(event.message ?? "已收到内容并写入剪贴板。")
+            } else if finished.isEmpty && !ids.contains(where: { journal.active[$0]?.direction == "receive" }) {
+                report("剪贴板写入失败，请检查接收文件夹或请对方重发。", error: true)
+            }
             return
         default: return
         }
         render()
+    }
+
+    private func announce(_ record: Record) {
+        let failed = record.clipboardFailed == true
+        notifications.transfer(phase: record.state, direction: record.sending ? "send" : "receive",
+            message: record.note, recordID: record.id, background: inBackground, clipboardFailed: failed)
+        if failed {
+            let canCopy = journal.text(record.id) != nil || record.hasFile
+            report(Record.copyWarning(canCopy: canCopy), error: true, notify: false)
+        }
     }
 
     @objc func displayQR() {
@@ -84,7 +106,7 @@ extension AppDelegate {
         guard let window = window, window.attachedSheet == nil else { return }
         let panel = NSAlert()
         panel.messageText = "仅限新手机 · 局域网配对"
-        panel.informativeText = "手机与 Mac 连到同一局域网，在手机 AirClip 中选择扫码配对。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入 Windows 配对链接。\n\n二维码含密钥，请勿分享。可信同组设备可按需读取本机剪贴板的文本和截图。"
+        panel.informativeText = "手机与 Mac 连到同一局域网，在手机 AirClip 中选择扫码配对。\n\n已配对的手机请勿重扫，否则会替换服务器、密钥和默认设备。请改在 Mac 导入 Windows 配对链接。\n\n二维码含密钥，请勿分享。通道策略允许且未隐藏的同组设备可按需获取剪贴板文本、截图和已复制的普通文件（含多选）。"
         let image = NSImageView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
         image.image = qr
         image.imageScaling = .scaleProportionallyUpOrDown
@@ -97,7 +119,7 @@ extension AppDelegate {
         guard let window = window, window.attachedSheet == nil else { return }
         let panel = NSAlert()
         panel.messageText = "加入已有设备组"
-        panel.informativeText = "在自己的 Windows 端选择「扫码配对 → 复制配对链接」，经私密渠道粘贴到下方。仅替换本机设备组并重置目标，手机无需重扫。可信同组设备可按需获取本机文本和截图。导入后请用普通文字替换剪贴板。"
+        panel.informativeText = "在自己的 Windows 端选择「扫码配对 → 复制配对链接」，经私密渠道粘贴到下方。仅替换本机设备组并重置目标，手机无需重扫。同组设备可按通道策略获取剪贴板文本、截图和已复制的普通文件（含多选）。导入后请用普通文字替换剪贴板。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 26))
         field.placeholderString = "粘贴 Windows 配对链接"
         panel.accessoryView = field
@@ -258,14 +280,20 @@ extension AppDelegate {
     }
 
     func clearHistory() {
-        guard let window = window else { return }
+        guard let window = window, window.attachedSheet == nil else { return }
+        let revision = journal.revision
         let panel = NSAlert()
         panel.messageText = "清空传输记录？"
         panel.informativeText = "仅清除已结束任务的本机记录。所有原文件、已接收文件和正在传输的任务都会保留。"
         panel.addButton(withTitle: "取消")
         panel.addButton(withTitle: "清空记录")
         panel.beginSheetModal(for: window) { [weak self] result in
-            if result == .alertSecondButtonReturn { self?.journal.clear(); self?.report("已清空记录，文件已保留。") }
+            guard result == .alertSecondButtonReturn, let self = self else { return }
+            guard self.journal.clear(ifUnchanged: revision) else {
+                self.report("传输记录已变化，未清空。请查看最新记录后重新确认。", error: true, notify: false)
+                return
+            }
+            self.report("已清空记录，文件已保留。")
         }
     }
 

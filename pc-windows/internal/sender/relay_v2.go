@@ -128,7 +128,7 @@ func (u relayUpload) send(parent context.Context) (PushResult, error) {
 		retry = func() {
 			copy := u
 			it := &copy.item
-			it.task = transfer.Begin(it.batchID, it.batchIndex, it.batchTotal, it.filename, copy.target.DisplayName(), it.size, true)
+			it.task = transfer.BeginForPeer(it.batchID, it.batchIndex, it.batchTotal, it.filename, copy.target.DisplayName(), it.size, true, copy.target.DeviceID, copy.cfg.DeviceID)
 			_, retryErr := copy.send(context.Background())
 			it.task.Finish(retryErr == nil)
 		}

@@ -100,22 +100,23 @@ func IDHint(id string) string {
 
 // TransferMeta matches PROTOCOL.md section 3.2.
 type TransferMeta struct {
-	TransferID     string `json:"transfer_id"`
-	BatchID        string `json:"batch_id"`
-	BatchIndex     int    `json:"batch_index"`
-	BatchTotal     int    `json:"batch_total"`
-	FromDeviceID   string `json:"from_device_id"`
-	FromDeviceName string `json:"from_device_name"`
-	ToDeviceID     string `json:"to_device_id"`
-	Kind           string `json:"kind"`
-	Filename       string `json:"filename"`
-	MimeType       string `json:"mime_type"`
-	Size           int64  `json:"size"`
-	Mode           string `json:"mode"`
-	SyncSource     string `json:"sync_source,omitempty"`
-	CreatedAt      int64  `json:"created_at"`
-	RelayV         int    `json:"relay_v,omitempty"`
-	ChunkSize      int    `json:"chunk_size,omitempty"`
+	TransferID      string  `json:"transfer_id"`
+	BatchID         string  `json:"batch_id"`
+	BatchIndex      int     `json:"batch_index"`
+	BatchTotal      int     `json:"batch_total"`
+	FromDeviceID    string  `json:"from_device_id"`
+	FromDeviceName  string  `json:"from_device_name"`
+	ToDeviceID      string  `json:"to_device_id"`
+	Kind            string  `json:"kind"`
+	Filename        string  `json:"filename"`
+	MimeType        string  `json:"mime_type"`
+	Size            int64   `json:"size"`
+	Mode            string  `json:"mode"`
+	SyncSource      string  `json:"sync_source,omitempty"`
+	CreatedAt       int64   `json:"created_at"`
+	RelayV          int     `json:"relay_v,omitempty"`
+	ChunkSize       int     `json:"chunk_size,omitempty"`
+	GroupGeneration *uint64 `json:"-"` // Local receive generation, never supplied by peers.
 }
 
 // WSHello is sent as the first WebSocket frame after connecting.
@@ -211,7 +212,7 @@ type MultipartInitResponse struct {
 // MultipartChunkResponse matches P2P_PROTOCOL.md section 4.3 PUT /api/v1/relay/multipart/{id}/{idx} response.
 type MultipartChunkResponse struct {
 	OK         bool   `json:"ok"`
-	ChunkIndex int    `json:"chunk_index,omitempty"`
+	ChunkIndex int    `json:"chunk_index"`
 	Bytes      int64  `json:"bytes,omitempty"`
 	Code       string `json:"code,omitempty"`
 	Error      string `json:"error,omitempty"`
@@ -243,7 +244,7 @@ type RelayPushResponse struct {
 	OK         bool   `json:"ok"`
 	TransferID string `json:"transfer_id,omitempty"`
 	Mode       string `json:"mode,omitempty"`
-	Bytes      int64  `json:"bytes,omitempty"`
+	Bytes      int64  `json:"bytes"`
 	Code       string `json:"code,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
@@ -370,7 +371,13 @@ func ParseTransferMetaFromHeaders(h http.Header, mode string) (TransferMeta, err
 		size = n
 	}
 
-	filename := DecodeHeaderValue(strings.TrimSpace(h.Get(HeaderFilename)))
+	// Older desktop senders used PathEscape, which leaves a literal + intact.
+	// Android and current desktop senders encode + as %2B and spaces as %20.
+	rawFilename := strings.TrimSpace(h.Get(HeaderFilename))
+	filename, err := url.PathUnescape(rawFilename)
+	if err != nil {
+		filename = rawFilename
+	}
 	if filename == "" {
 		if kind == KindText {
 			filename = "clipboard.txt"

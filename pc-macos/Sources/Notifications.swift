@@ -40,6 +40,7 @@ private struct SystemNotifications: NotificationDelivery {
 final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
     private enum Kind: String {
         case received = "已收到新内容"
+        case clipboard = "剪贴板写入失败"
         case failure = "操作失败"
         case timeout = "操作超时"
 
@@ -66,10 +67,11 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
         delivery.install(self)
     }
 
-    func transfer(phase: String?, direction: String?, message: String?, recordID: String?, background: Bool) {
+    func transfer(phase: String?, direction: String?, message: String?, recordID: String?,
+                  background: Bool, clipboardFailed: Bool = false) {
         guard background else { return }
         if phase == "success", direction == "receive" {
-            post(.received, recordID)
+            post(clipboardFailed ? .clipboard : .received, recordID)
         } else if phase == "failed" {
             post(.error(message), recordID)
         }
