@@ -30,12 +30,24 @@ extension AppDelegate {
         case "waiting":
             waitID = event.id ?? ""
             waitTarget = event.target ?? ""
-            if !waitID.isEmpty { report("正在等待指定设备上线，最多 15 秒。") }
+            if waitID.isEmpty {
+                waitPanel.hide()
+            } else if let deadline = event.deadlineMs {
+                let name = devices.peer(waitTarget)?.name ?? "设备"
+                waitPanel.show(target: "\(name) · \(waitTarget.suffix(6))", count: event.total ?? 0, deadlineMs: deadline)
+            }
         case "retried", "retryRejected":
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
         case "pairURI": copyPairURI(event.uri); return
-        case "paired": launchFiles = nil; zone.stop(); devices.reset(); journal.forgetText(); configureZone()
+        case "paired":
+            launchFiles = nil
+            zone.stop()
+            let changed = event.groupChanged != false
+            devices.reset(groupChanged: changed)
+            if changed { journal.forgetText() }
+            configureZone()
         case "status", "error":
+            if let text = event.message, text.contains("忙碌") { waitPanel.showBusy() }
             if event.event == "status", clipboardFailure, event.message?.hasPrefix("已收到") == true {
                 clipboardFailure = false
                 report("已收到内容，但写入剪贴板失败，请在传输记录中重试复制。", error: true)
@@ -142,17 +154,22 @@ extension AppDelegate {
 
     func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
-    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false) {
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, dropped: Bool = false) {
         guard state != nil, devices.peer(id) != nil else { offline(); return }
         // File inspection and folder streaming run in the helper, off AppKit's main thread.
         guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
         if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
-        core.send(["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths])
+        var command: Command = ["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths]
+        if dropped { command["startedAtMs"] = Int64(Date().timeIntervalSince1970 * 1000) }
+        core.send(command)
     }
 
     func saveSettings(dir: String? = nil, auto: Bool? = nil) {
-        guard let state = state, let path = dir ?? state.dir, let enabled = auto ?? state.auto else { return }
-        core.send(["op": "settings", "dir": path, "auto": enabled])
+        guard state != nil, dir != nil || auto != nil else { return }
+        var command: Command = ["op": "settings"]
+        if let dir = dir { command["dir"] = dir }
+        if let auto = auto { command["auto"] = auto }
+        core.send(command)
     }
 
     func chooseFolder() {

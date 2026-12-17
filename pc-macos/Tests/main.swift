@@ -54,6 +54,39 @@ struct PasteboardTests {
         precondition(Clipboard.read(allowFiles: true, board: board).payload["paths"] as? [String] == paths)
         precondition(Clipboard.read(allowFiles: false, board: board).payload["kind"] as? String == "empty")
         precondition(FileDropView.paths(from: board) == paths)
+        let drop = FileDropView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+        let point = NSPoint(x: 12, y: 12)
+        let first = FileDropView.Target(group: "home", id: "phone")
+        var destination: FileDropView.Target? = nil
+        var warnings = 0, delivered: [String] = [], highlights: [Bool] = []
+        drop.destination = { destination }
+        drop.onUnavailable = { warnings += 1 }
+        drop.onHover = { highlights.append($0) }
+        drop.onDrop = { id, files in precondition(files == paths); delivered.append(id) }
+        precondition(drop.beginDrag(from: board, mask: .copy).isEmpty)
+        precondition(drop.updateDrag(mask: .copy).isEmpty && warnings == 1 && highlights.isEmpty)
+        destination = first
+        precondition(!drop.performDrop(from: board, mask: .copy, at: point))
+        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+        destination = FileDropView.Target(group: first.group, id: "tablet")
+        precondition(drop.updateDrag(mask: .copy).isEmpty && highlights == [true, false])
+        precondition(!drop.performDrop(from: board, mask: .copy, at: point))
+        destination = first
+        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+        destination = FileDropView.Target(group: "work", id: first.id)
+        precondition(!drop.performDrop(from: board, mask: .copy, at: point))
+        destination = first
+        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+        destination = nil
+        precondition(!drop.performDrop(from: board, mask: .copy, at: point))
+        destination = first
+        precondition(drop.beginDrag(from: board, mask: .move).isEmpty)
+        precondition(drop.updateDrag(mask: .copy) == .copy)
+        drop.draggingExited(nil)
+        precondition(!drop.performDrop(from: board, mask: .copy, at: point) && delivered.isEmpty)
+        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+        precondition(drop.performDrop(from: board, mask: .copy, at: point))
+        precondition(delivered == [first.id] && highlights.last == false)
         precondition(DropZone.modifiers("ctrl+shift") == [.control, .shift])
         precondition(DropZone.modifiers("cmd+cmd") == nil && DropZone.modifiers("") == nil)
         precondition(Clipboard.publish(kind: "text", paths: [], text: "示例\nAirClip://pair?token=example", board: board))
@@ -75,9 +108,12 @@ struct PasteboardTests {
         precondition(Devices.legacySettings(defaults).isEmpty)
         precondition(peers.targets.map(\.name) == ["工作手机"] && peers.online.count == 1)
         precondition(peers.destination?.id == a.id && peers.destination?.name == "私人手机")
+        precondition(peers.dropTargets(waitingFor: a.id).map(\.id) == [a.id, b.id])
+        precondition(peers.dropTargets(waitingFor: "").map(\.id) == [b.id])
         a.keep = true
         peers.update([a, b], preferred: a.id)
         precondition(peers.targets.count == 2 && peers.online.count == 1)
+        precondition(peers.dropTargets(waitingFor: a.id).map(\.id) == [a.id, b.id])
         peers.select(b.id)
         peers.update([a, b], preferred: a.id)
         precondition(peers.selected == b.id && peers.preferred == a.id)
@@ -92,6 +128,7 @@ struct PasteboardTests {
         peers.update([b, a], preferred: "")
         peers.select(a.id)
         precondition(peers.destination == nil && peers.peer(a.id) == nil && peers.targets.count == 1)
+        precondition(peers.dropTargets(waitingFor: a.id).map(\.id) == [b.id])
         a.hidden = false; a.alias = ""
         peers.update([b, a], preferred: "")
         precondition(peers.destination == nil && peers.peer(a.id)?.name == a.name)
@@ -100,8 +137,11 @@ struct PasteboardTests {
         precondition(peers.destination == nil && peers.known.count == 1)
         peers.select(b.id)
         precondition(peers.destination?.id == b.id && peers.preferred.isEmpty)
+        let originalGroup = peers.group
+        peers.reset(groupChanged: false)
+        precondition(peers.selected.isEmpty && peers.preferred.isEmpty && peers.group == originalGroup)
         peers.reset()
-        precondition(peers.known.isEmpty && peers.preferred.isEmpty)
+        precondition(peers.known.isEmpty && peers.preferred.isEmpty && peers.group != originalGroup)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -129,11 +169,22 @@ struct PasteboardTests {
         history.update(try job("one", 0, "running"), group: peers.group)
         history.update(try job("one", 0, "success"), group: peers.group)
         precondition(history.tasks.isEmpty)
+        let textID = reloaded.records[0].id
+        precondition(history.text(textID) == "private-body")
+        history.clear() // A receiving batch can have a gap between files.
+        precondition(history.text(textID) == nil && history.records.isEmpty)
         history.update(try job("three", 2, "paused", remote: true), group: peers.group)
         history.update(try job("two", 1, "running"), group: peers.group)
         precondition(history.tasks.compactMap { $0["ID"] as? String } == ["one", "two", "three"])
         precondition(history.tasks[0]["State"] as? String == "done" && history.tasks[0]["Cancellable"] as? Bool == false)
         precondition(history.tasks[0]["path"] == nil && history.tasks[0]["Path"] == nil)
+        history.update(transfer, group: peers.group)
+        precondition(history.tasks.compactMap { $0["Bytes"] as? Int64 } == [100, 30, 30])
+        history.clear()
+        history.flush()
+        precondition(history.records.isEmpty && Journal(folder: folder).records.isEmpty)
+        precondition(history.tasks.compactMap { $0["ID"] as? String } == ["one", "two", "three"])
+        precondition(history.tasks.compactMap { $0["Bytes"] as? Int64 } == [100, 30, 30])
         let selectedJobs = #"{"ids":["one","two","two","three","stale"],"whole":true}"#
         let pauseCommand = history.control("pause", id: "", value: selectedJobs)
         precondition(pauseCommand?["ids"] as? [String] == ["two"] && pauseCommand?["whole"] as? Bool == true)

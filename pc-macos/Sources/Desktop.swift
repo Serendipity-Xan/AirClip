@@ -6,6 +6,7 @@ import ServiceManagement
 final class DesktopView: WKWebView {
     weak var owner: AppDelegate?
     private var target: String?
+    private var targetGroup: String?
     var modal = false
     private var highlighted = false
     private func highlight(_ flag: Bool) {
@@ -16,12 +17,14 @@ final class DesktopView: WKWebView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         target = owner?.devices.destination?.id
+        targetGroup = owner?.devices.group
         if target == nil && !modal { owner?.offline() }
         return draggingUpdated(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let allowed = !modal && target != nil && owner?.devices.destination?.id == target &&
+        let allowed = !modal && target != nil && owner?.devices.group == targetGroup &&
+            owner?.devices.destination?.id == target &&
             sender.draggingSourceOperationMask.contains(.copy) &&
             sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
         highlight(allowed)
@@ -30,6 +33,7 @@ final class DesktopView: WKWebView {
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         target = nil
+        targetGroup = nil
         highlight(false)
     }
 
@@ -41,7 +45,7 @@ final class DesktopView: WKWebView {
         guard let id = target, prepareForDragOperation(sender) else { return false }
         let paths = FileDropView.paths(from: sender.draggingPasteboard)
         guard !paths.isEmpty else { return false }
-        owner?.send(paths, to: id)
+        owner?.send(paths, to: id, dropped: true)
         return true
     }
 }
@@ -133,7 +137,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         return ["name": state?.name ?? "AirClip", "version": state?.version ?? "", "server": false,
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qr != nil,
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
-                "theme": theme, "accent": defaults.string(forKey: "accent") ?? "indigo",
+                "theme": theme, "accent": airClipAccentKey(),
                 "devices": devices.rows, "defaultTarget": devices.preferred,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
                 "waitID": waitID, "waitingFor": devices.peer(waitTarget)?.name ?? String(waitTarget.suffix(6)),
@@ -190,15 +194,13 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "cancelWait" where id == waitID: cancelWait()
         case "pause", "resume", "cancel": controlTransfers(op, id, value)
         case "copy", "openFile", "reveal", "retry", "dismiss": recordAction(op, id)
-        case "accent" where ["indigo", "violet", "teal", "green", "rose", "amber"].contains(value):
-            defaults.set(value, forKey: op); render()
-        case "keys":
-            guard let drag = request["address"] as? String, DropZone.modifiers(drag) != nil,
-                  let enabled = request["flag"] as? Bool, let clipboard = request["alias"] as? String,
-                  quickSend.save(files: value, clipboard: clipboard) else { return }
-            defaults.set(drag, forKey: "dragKey"); defaults.set(enabled, forKey: "dragEnabled")
-            configureZone(); render()
-        case "finderSettings": quickSend.openServiceSettings()
+        case "accent": setAirClipAccent(value); render()
+        case "sendKey":
+            guard let binding = QuickSend.Binding(rawValue: id), let key = request["value"] as? String else { return }
+            let error = quickSend.save(binding, key)
+            view.callAsyncJavaScript("window.airclipKeyResult(id, error)", arguments: ["id": id, "error": error],
+                                     in: nil, in: .page, completionHandler: nil)
+            render()
         case "allowFilePull" where state != nil:
             core.send(["op": "clipboardSettings", op: value == "true"])
         case "batchMode", "singleImageMode":

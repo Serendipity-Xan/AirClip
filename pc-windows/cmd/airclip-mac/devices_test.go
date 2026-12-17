@@ -33,7 +33,7 @@ func TestDeviceListUsesExactIdentity(t *testing.T) {
 
 func deviceEdit(t *testing.T, a *engine, out events, op, id, text string) event {
 	t.Helper()
-	if err := a.deviceCommand(command{Op: op, ID: id, Text: text}); err != nil {
+	if err := a.deviceCommand(command{Op: op, ID: id, Text: text, GroupEpoch: a.groupEpoch}); err != nil {
 		t.Fatalf("%s failed: %v", op, err)
 	}
 	return out.next(t, "devices")

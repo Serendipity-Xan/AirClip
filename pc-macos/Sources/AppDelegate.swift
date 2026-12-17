@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var restarts = 0
     var exiting = false
     var retrying = Set<String>()
+    lazy var waitPanel = SendWaitPanel { [weak self] in self?.cancelWait() }
     var waitID = ""
     var waitTarget = ""
     var receivedDevices = false
@@ -45,8 +46,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let network = NWPathMonitor()
     private var refreshWork: DispatchWorkItem?
     private let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    lazy var zone = DropZone(devices: { [weak self] in self?.devices.targets ?? [] },
-                             onDrop: { [weak self] id, paths in self?.send(paths, to: id) })
+    lazy var zone = DropZone(devices: { [weak self] in
+        guard let self = self else { return [] }
+        return self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
+    },
+                             onDrop: { [weak self] id, paths in self?.send(paths, to: id, dropped: true) })
     var theme: String { defaults.string(forKey: "theme") ?? "system" }
     var dragKey: String { defaults.string(forKey: "dragKey") ?? "ctrl+shift" }
     var dragEnabled: Bool { defaults.object(forKey: "dragEnabled") as? Bool ?? true }
@@ -127,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         qr = nil
         waitID = ""
         waitTarget = ""
+        waitPanel.hide()
         launchFiles = nil
         retrying.removeAll()
         devices.update([])
@@ -207,10 +212,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.image = icon
             } else { button.title = "AC" }
             let drop = FileDropView(frame: button.bounds)
-            drop.onDrop = { [weak self] paths in
-                guard let self = self else { return }
-                self.send(paths, to: self.devices.selected)
+            drop.destination = { [weak self] in
+                guard let self = self, self.state != nil, let id = self.devices.destination?.id else { return nil }
+                return FileDropView.Target(group: self.devices.group, id: id)
             }
+            drop.onUnavailable = { [weak self] in self?.offline() }
+            drop.onDrop = { [weak self] id, paths in self?.send(paths, to: id, dropped: true) }
             button.addSubview(drop)
         }
         let bar = NSMenu()
@@ -238,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("打开 AirClip", #selector(showWindow))
         item("\(devices.destination?.name ?? "请选择目标设备") · \(journal.active.count) 项传输中")
         if !message.isEmpty { item(String(message.prefix(55))) }
-        if !waitID.isEmpty { item("取消等待目标上线", #selector(cancelWait)) }
+        if !waitID.isEmpty { item("取消等待设备响应", #selector(cancelWait)) }
         if !devices.targets.isEmpty {
             let sub = NSMenu()
             for device in devices.targets {

@@ -51,6 +51,76 @@
     const info = `${innerWidth}x${innerHeight} @${devicePixelRatio}, scroll ${main.scrollHeight - main.clientHeight}`;
     await request('capture', {name, info});
   }
+  async function checkSettingsInteraction() {
+    const state = {theme:'light', accent:'indigo', batchMode:'atomic', filesKey:'Ctrl+Option+S', clipboardKey:'Ctrl+5'};
+    update(state);
+    const checkFocus = selector => assert(document.activeElement === find(selector),
+      `lost focus on ${selector} to ${document.activeElement.tagName} ${document.activeElement.dataset.action || ''}`);
+    const activate = selector => {
+      const element = find(selector);
+      element.focus();
+      checkFocus(selector);
+      element.click();
+    };
+    const closeTo = async selector => {
+      const closed = new Promise(resolve => find('dialog').addEventListener('close', resolve, {once:true}));
+      activate('dialog [data-action=close]');
+      await closed;
+      checkFocus(selector);
+    };
+    for (const [op,value] of [['accent','teal'],['theme','dark'],['batchMode','immediate']]) {
+      const selector = `[data-action=${op}][data-value=${value}]`;
+      activate(selector); expect(op,'',value);
+      state[op] = value;
+      update(state);
+      assert(find(selector).ariaPressed === 'true' && document.querySelectorAll(`[data-action=${op}][aria-pressed=true]`).length === 1, `selection ${op}`);
+      assert(document.documentElement.classList.contains('dark') === (state.theme === 'dark'), 'theme mismatch');
+      checkFocus(selector);
+    }
+    activate('[data-toggle=pullPermission]');
+    await closeTo('[data-toggle=pullPermission]');
+    assert(!requests.length && !find('[data-toggle=pullPermission]').checked, 'permission granted on cancel');
+    const choose = (id, value) => {
+      const node = find('#' + id);
+      node.focus(); node.value = value;
+      assert(node.value === value, `missing choice ${value}`);
+      node.dispatchEvent(new Event('change', {bubbles:true}));
+    };
+    activate('[data-action=editSendKeys]');
+    assert(find('#filesKeyModifiers').value === 'Ctrl+Option' && find('#filesKey').value === 'S', 'wrong Finder binding');
+    choose('clipboardKey', 'F8');
+    click('save-clipboardKey'); expect('sendKey','clipboardKey','Ctrl+F8');
+    choose('clipboardKey', 'F9');
+    window.airclipKeyResult('clipboardKey', '');
+    assert(find('#clipboardKeyStatus').innerText.includes('尚未保存'), 'late receipt overwrote edit feedback');
+    update({...state,tasks:[]});
+    checkFocus('#clipboardKey');
+    click('save-clipboardKey'); expect('sendKey','clipboardKey','Ctrl+F9');
+    window.airclipKeyResult('clipboardKey', '');
+    state.clipboardKey = 'Ctrl+F9'; update(state);
+    assert(find('#clipboardKeyStatus').innerText.includes('已保存'), 'missing save feedback');
+    await closeTo('[data-action=editSendKeys]');
+    const conflict = '访达选中项：Ctrl+Option+S 已被占用或系统不允许注册，请更换。';
+    update({...state,keysError:conflict});
+    click('editSendKeys');
+    assert(find('dialog').innerText.includes(conflict), 'missing initial registration error');
+    await shot('mac-settings-key-conflict');
+    choose('clipboardKeyModifiers','');
+    activate('dialog [data-action=save-clipboardKey]'); expect('sendKey','clipboardKey','');
+    window.airclipKeyResult('clipboardKey', '');
+    state.clipboardKey = '';
+    update({...state,keysError:conflict});
+    await shot('mac-settings-key-result');
+    assert(find('dialog[open]').innerText.includes(conflict) && find('#clipboardKeyStatus').innerText.includes('已保存'), 'missing Finder conflict or clipboard receipt');
+    click('close'); click('editSendKeys');
+    assert(find('dialog').innerText.includes(conflict) && !find('#clipboardKeyModifiers').value, 'reopening lost error or disable state');
+    choose('filesKeyModifiers','');
+    click('save-filesKey'); expect('sendKey','filesKey','');
+    window.airclipKeyResult('filesKey', '');
+    update({...state, filesKey:''});
+    assert(!find('dialog[open]').innerText.includes(conflict) && find('#filesKeyStatus').innerText.includes('已保存'), 'stale Finder conflict');
+    click('close'); update();
+  }
   async function exercise() {
     expect('ready');
     update();
@@ -186,7 +256,7 @@
     update({waitID:'w1', waitingFor:'<img id="unsafe">', activePort:1234, lanPort:4567, cacheDays:7, cacheMB:2048});
     assert(!find('#unsafe') && find('.wait').innerText.includes('15 秒'), 'unsafe wait panel');
     click('cancelWait'); expect('cancelWait','w1');
-    for (const op of ['open','directory','finderSettings','configuration','clean']) {click(op);expect(op);}
+    for (const op of ['open','directory','configuration','clean']) {click(op);expect(op);}
     click('limits');
     for (const [key,min,max] of [['lanPort',1,65535],['cacheDays',1,365],['cacheMB',64,102400]]) {
       for (const value of [min-1,max+1,1.2,'']) {
@@ -203,10 +273,16 @@
     update({allowFilePull:true});find('[data-toggle=pullPermission]').click();expect('allowFilePull','','false');
     click('batchMode','[data-value=immediate]');expect('batchMode','','immediate');
     click('singleImageMode','[data-value=file]');expect('singleImageMode','','file');
+    const status = () => ['--ok','--warn','--danger'].map(k => getComputedStyle(document.documentElement).getPropertyValue(k)).join();
     for (const theme of ['light','dark','system']) {
       const colors=new Set();
       for (const accent of ['indigo','violet','teal','green','rose','amber']) {
-        click('accent',`[data-value=${accent}]`);expect('accent','',accent);update({theme,accent});
+        const before = status();
+        click('accent',`[data-value=${accent}]`);expect('accent','',accent);
+        const active = document.querySelectorAll('[data-action=accent][aria-pressed=true]');
+        assert(active.length === 1 && active[0].dataset.value === accent && getComputedStyle(active[0].querySelector('svg')).visibility === 'visible', 'accent feedback before host reply');
+        assert(before === status(), 'accent changed status colors');
+        update({theme,accent});
         colors.add(getComputedStyle(document.documentElement).getPropertyValue('--accent'));
       }
       assert(colors.size===6,'missing accent');
@@ -218,6 +294,7 @@
     click('keys'); find('#ctrl').click(); find('#shift').click(); click('saveKeys');
     assert(find('dialog[open] #hint').innerText && !requests.length, 'empty modifier accepted');
     find('#cmd').click(); update({tasks: []}); click('saveKeys'); expect('dragKey', '', 'cmd');
+    await checkSettingsInteraction();
     update({approval: true, permission: true}); click('loginSettings'); expect('loginSettings');
     assert(!button('permission'), 'stale permission');
     click('nav0');

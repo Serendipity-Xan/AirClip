@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.host }}
     timeout-minutes: 20
     env:
-      PREVIEW: AirClip-macOS-arm64-v1.6.0-preview.3
+      PREVIEW: AirClip-macOS-arm64-v1.6.0-preview.4
     steps:
       - uses: actions/checkout@v6
         with:
@@ -76,7 +76,7 @@ jobs:
           test -s "$app/Contents/Resources/AirClip.icns"
           plutil -lint "$app/Contents/Info.plist"
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.6.0
-          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 3
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 4
           test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 13.0
           for binary in "$app/Contents/MacOS/AirClip" "$helper"; do
             test -x "$binary"

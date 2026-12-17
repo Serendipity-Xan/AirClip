@@ -56,9 +56,32 @@ struct DesktopSmoke {
         }
     }
 
+    static func exerciseWaiting(_ d: AppDelegate) async throws {
+        func update(_ count: Int) throws {
+            let event: Command = ["event": "waiting", "id": count == 0 ? "" : "pending",
+                                  "target": "test-456789", "total": count,
+                                  "deadlineMs": Int64(Date().timeIntervalSince1970 * 1000) + 15000]
+            let data = try JSONSerialization.data(withJSONObject: event)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data))
+        }
+        let visible = { NSApp.windows.filter { $0.isVisible && $0.title == "AirClip · 等待设备响应" } }
+        try update(1)
+        try update(0)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        precondition(visible().isEmpty)
+        try update(1)
+        try await wait("Native wait panel") { visible().count == 1 }
+        try update(2)
+        let labels = visible().first?.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+        precondition(labels.contains { $0.contains("456789") } && labels.contains { $0.contains("共 2 项") })
+        try update(0)
+        precondition(visible().isEmpty && d.waitID.isEmpty)
+    }
+
     static func exercise(_ d: AppDelegate) async throws {
         try await wait("Waiting for native state and JS ready") { d.loaded && d.state != nil && !d.rendering }
         precondition(d.window?.isVisible == true && d.qr != nil)
+        try await exerciseWaiting(d)
         let menu = NSMenu()
         d.menuNeedsUpdate(menu)
         precondition(menu.items.count >= 10)
@@ -98,9 +121,9 @@ struct DesktopSmoke {
         try await check(d, "document.documentElement.classList.contains('dark')")
         try await check(d, "window.webkit.messageHandlers.airclip.postMessage({op:'auto',value:'false'}); true")
         try await wait("Swift -> Go settings round trip") { d.state?.auto == false && !d.rendering }
-        try await check(d, "post('singleImageMode','','file'); post('batchMode','','immediate'); post('accent','','teal'); true")
+        try await check(d, "post('singleImageMode','','file'); post('batchMode','','immediate'); document.querySelector('[data-action=nav3]').click(); const swatch = document.querySelector('[data-action=accent][data-value=teal]'); swatch.click(); swatch.getAttribute('aria-pressed') === 'true'")
         try await wait("Clipboard delivery preferences") {
-            d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate" && !d.rendering
+            d.state?.singleImageMode == "file" && d.state?.batchMode == "immediate" && d.defaults.string(forKey: "accent") == "teal" && !d.rendering
         }
         try await check(d, "document.querySelector('[data-action=nav3]').click(); !!document.querySelector('.reception [data-action=directory]') && !!document.querySelector('.reception [data-action=open]') && !!document.querySelector('[data-action=accent][data-value=teal][aria-pressed=true]')")
         try await check(d, "document.querySelector('[data-action=nav0]').click(); true")

@@ -117,7 +117,7 @@ struct Journal {
     }
 
     mutating func clear() {
-        completed.removeAll()
+        // Batch progress belongs to the live transfer, even between received files.
         records.removeAll()
         recentText.removeAll()
         save()
@@ -224,6 +224,12 @@ struct Devices {
         known.filter { $0.hidden != true && ($0.online == true || $0.keep == true) }.map(display)
     }
 
+    // Keep the pending destination reachable for another drop, even if it just went offline.
+    func dropTargets(waitingFor id: String) -> [Device] {
+        guard let pending = peer(id) else { return targets }
+        return [pending] + targets.filter { $0.id != id }
+    }
+
     func peer(_ id: String) -> Device? {
         guard !id.isEmpty else { return nil }
         return known.first { $0.id == id && $0.hidden != true }.map(display)
@@ -253,9 +259,10 @@ struct Devices {
         selected = id
     }
 
-    mutating func reset() {
+    mutating func reset(groupChanged: Bool = true) {
         clearLegacy()
-        defaults.set(UUID().uuidString, forKey: "group")
+        // Re-importing this group clears selection without invalidating its retry records.
+        if groupChanged { defaults.set(UUID().uuidString, forKey: "group") }
         self = Devices(defaults)
     }
 

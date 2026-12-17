@@ -114,8 +114,16 @@ func TestPresenceAndWaitAtTenSeconds(t *testing.T) {
 			t.Fatal("lost peer after two misses")
 		}
 		time.Sleep(5 * time.Second)
-		a.send(command{Kind: "files", Target: "A", Paths: []string{"missing"}})
+		path := filepath.Join(t.TempDir(), "source")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		a.send(command{Kind: "files", Target: "A", Paths: []string{path}})
 		id := out.next(t, "waiting")["id"].(string)
+		// A lost source lets us observe the single resume without real network I/O.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 		a.cancelWait("stale")
 		if a.waiting == nil || a.waiting.id != id {
 			t.Fatal("cancelled wrong generation")
@@ -187,6 +195,102 @@ func TestRetryCannotExpandSelection(t *testing.T) {
 		t.Fatal("file type changed")
 	}
 }
+func TestDropDeadlineAndMerge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, out := testEngine(t)
+		base := t.TempDir()
+		one, two := filepath.Join(base, "one"), filepath.Join(base, "two")
+		for _, path := range []string{one, two} {
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := time.Now()
+		drop := func(id string, paths ...string) {
+			a.send(command{Op: "send", Target: id, Kind: "files", Paths: paths, StartedAtMs: time.Now().Add(-2 * time.Second).UnixMilli()})
+		}
+		drop("A", one, base+"/./one")
+		first := out.next(t, "waiting")
+		if first["total"] != float64(1) || first["deadlineMs"] != float64(start.Add(13*time.Second).UnixMilli()) {
+			t.Fatal(first)
+		}
+		time.Sleep(5 * time.Second)
+		drop("B", two)
+		if !strings.Contains(out.next(t, "error")["message"].(string), "忙碌") {
+			t.Fatal("accepted unrelated target")
+		}
+		drop("A", one, two, two)
+		merged := out.next(t, "waiting")
+		if merged["id"] != first["id"] || merged["total"] != float64(2) || merged["deadlineMs"] != float64(start.Add(18*time.Second).UnixMilli()) || strings.Join(a.waiting.req.Paths, ",") != one+","+two {
+			t.Fatal(merged)
+		}
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		drop("A", base+"/./two")
+		a.peerMu.Lock()
+		pending := a.waiting != nil
+		a.peerMu.Unlock()
+		if !pending || len(out) != 0 {
+			t.Fatal("old deadline fired or duplicate extended wait")
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if out.next(t, "waiting")["id"] != "" || out.next(t, "transfer")["phase"] != "failed" ||
+			out.next(t, "transfer")["phase"] != "failed" || out.next(t, "error")["message"] != waitTimeout {
+			t.Fatal("missing timeout")
+		}
+		a.updatePeers([]protocol.DeviceInfo{{DeviceID: "A", LANCertFP: "fp"}})
+		if a.waiting != nil || a.sending {
+			t.Fatal("sent after expiry")
+		}
+		a.send(command{Op: "send", Target: "A", Kind: "files", Paths: []string{one}, StartedAtMs: start.UnixMilli()})
+		out.next(t, "devices")
+		out.next(t, "transfer")
+		if out.next(t, "error")["message"] != waitTimeout {
+			t.Fatal("accepted stale drop")
+		}
+	})
+}
+
+func TestDropNeedsResponsiveEndpoint(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		t.Run(fmt.Sprint("cancel=", cancel), func(t *testing.T) {
+			a, receiver, out, in, _, phone := pairedEngines(t)
+			silent := phone
+			silent.LANCertFP = strings.Repeat("0", 64) // discovery without a matching HTTPS endpoint
+			a.updatePeers([]protocol.DeviceInfo{silent})
+			out.next(t, "devices")
+			path := filepath.Join(t.TempDir(), "one.txt")
+			if err := os.WriteFile(path, []byte("payload"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			a.send(command{Op: "send", Target: phone.DeviceID, Kind: "files", Paths: []string{path, path}, StartedAtMs: time.Now().UnixMilli()})
+			id := out.next(t, "waiting")["id"].(string)
+			a.workers.Wait()
+			if a.waiting == nil || a.sending || len(out) != 0 {
+				t.Fatal("sent despite failed ping")
+			}
+			a.peerMu.Lock()
+			a.updatePeers([]protocol.DeviceInfo{phone})
+			a.updatePeers([]protocol.DeviceInfo{phone})
+			if cancel {
+				a.cancelWaitLocked(id)
+			}
+			a.peerMu.Unlock()
+			a.workers.Wait()
+			want := 0
+			if !cancel {
+				in.completed(t, "receive", 1)
+				want = 1
+			}
+			files, err := os.ReadDir(receiver.store.Get().ReceiveDir)
+			if err != nil || len(files) != want || a.waiting != nil {
+				t.Fatalf("got %d files, want %d, err=%v", len(files), want, err)
+			}
+		})
+	}
+}
+
 func TestWaitDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, out := testEngine(t)

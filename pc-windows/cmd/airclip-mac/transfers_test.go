@@ -64,7 +64,7 @@ func TestMultipartAndSavedClipboard(t *testing.T) {
 		t.Fatal("multipart content changed")
 	}
 	dir := t.TempDir()
-	if err := left.configure(command{Op: "settings", Dir: dir, Auto: false}); err != nil {
+	if err := left.configure(command{Op: "settings", Dir: dir, Auto: new(bool)}); err != nil {
 		t.Fatal(err)
 	}
 	out.next(t, "status")

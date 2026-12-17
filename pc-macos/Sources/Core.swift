@@ -14,12 +14,13 @@ struct CoreEvent: Decodable {
     let name, dir, qr, version, message, id, kind, text: String?
     let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
     let direction, device, target, phase, path: String?
-    let size, done, speed: Int64?
+    let size, done, speed, deadlineMs: Int64?
     let paths: [String]?
     let devices: [Device]?
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
-    let allowFiles, allowFilePull: Bool?
+    let allowFiles, allowFilePull, groupChanged: Bool?
+    let groupEpoch: UInt64?
 }
 
 typealias Command = [String: Any]
@@ -33,6 +34,7 @@ final class Core {
     private let writer = DispatchQueue(label: "AirClip.commands")
     private let reader = DispatchQueue(label: "AirClip.events")
     private var stopped = false // main queue only
+    private var groupEpoch: UInt64 = 0 // captured when enqueuing, before asynchronous payload preparation
     private var afterExit: [() -> Void] = []
     var running: Bool { helper.isRunning }
 
@@ -83,8 +85,10 @@ final class Core {
 
     func enqueue(_ build: @escaping () -> Command?) {
         guard !stopped else { return }
+        let epoch = groupEpoch
         writer.async {
-            guard let command = build() else { return }
+            guard var command = build() else { return }
+            command["groupEpoch"] = epoch
             do {
                 var line = try JSONSerialization.data(withJSONObject: command, options: .withoutEscapingSlashes)
                 // Leave room for the helper's 128 MiB line limit. Always answer reads.
@@ -118,7 +122,10 @@ final class Core {
                 for end in chunk.indices where chunk[end] == 10 {
                     pending.append(chunk[start..<end])
                     if let event = try? decoder.decode(CoreEvent.self, from: pending) {
-                        DispatchQueue.main.async { self.onEvent?(event) }
+                        DispatchQueue.main.async {
+                            if event.event == "paired", let epoch = event.groupEpoch { self.groupEpoch = epoch }
+                            self.onEvent?(event)
+                        }
                     } else {
                         DispatchQueue.main.async { self.onWarning?("无法解析传输服务的消息。") }
                     }

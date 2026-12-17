@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
+	"path/filepath"
+	"slices"
 	"time"
+
+	"airclip/pc-windows/internal/sender"
 
 	"airclip/pc-windows/internal/protocol"
 )
@@ -56,10 +61,11 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 // One slot shares the existing discovery loop. No idle timer or queue of
 // clipboard contents. Resolution and cancellation linearize under peerMu.
 type pendingSend struct {
-	id       string
-	req      command
-	deadline time.Time
-	timer    *time.Timer
+	id          string
+	req         command
+	deadline    time.Time
+	timer       *time.Timer
+	cancelProbe context.CancelFunc
 }
 
 func (a *engine) expiredLocked(id string) bool {
@@ -74,28 +80,105 @@ func (a *engine) livePeerLocked(id string) (protocol.DeviceInfo, bool) {
 	return p, true
 }
 
+func (req command) isDrop() bool {
+	return req.Op == "send" && req.Kind == "files" && req.ID == "" && req.StartedAtMs > 0
+}
+
+// Preserve the first selection's order and spelling. Do not follow links or
+// collapse distinct files on case-sensitive volumes.
+func (req *command) mergeDrop(add command) {
+	seen := make(map[string]bool, len(req.Paths)+len(add.Paths))
+	for _, path := range req.Paths {
+		seen[filepath.Clean(path)] = true
+	}
+	for i, path := range add.Paths {
+		key := filepath.Clean(path)
+		if !seen[key] {
+			seen[key] = true
+			req.Paths = append(req.Paths, path)
+			req.approved = append(req.approved, add.approved[i])
+		}
+	}
+}
+
 func (a *engine) send(req command) {
+	// File metadata on a network volume can block. Keep it outside peerMu.
+	if req.Kind == "files" {
+		req.captureSelection(a.ctx)
+	}
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	c := a.store.Get()
+	if req.GroupEpoch != a.groupEpoch {
+		// Do not turn a stale command into a retryable record in the new group.
+		if req.ID != "" {
+			_ = a.emit(event{"event": "retryRejected", "id": req.ID})
+		}
+		a.notice("error", "设备组已重新导入，请重新选择接收设备")
+		return
+	}
 	if req.Target == "" || req.Target == c.DeviceID || c.Hidden(req.Target) || a.ctx.Err() != nil {
 		a.rejected(req, req.Target, "请选择可用的目标设备")
 		return
+	}
+	now := time.Now()
+	deadline := now.Add(offlineWait)
+	if w := a.waiting; w != nil && !now.Before(w.deadline) {
+		a.resolveWaitLocked()
+	}
+	if req.isDrop() {
+		// Convert pipe latency to a monotonic deadline once. A future timestamp
+		// must never extend the window beyond 15 seconds.
+		deadline = deadline.Add(min(time.UnixMilli(req.StartedAtMs).Sub(now), 0))
+		if !now.Before(deadline) {
+			a.rejected(req, req.Target, waitTimeout)
+			return
+		}
+	}
+	if req.Kind == "files" && len(req.approved) == 0 {
+		a.rejected(req, req.Target, "无法读取所选文件或文件夹，请重新选择")
+		return
+	}
+	if req.isDrop() {
+		if w := a.waiting; w != nil && w.req.isDrop() && w.req.Target == req.Target {
+			before := len(w.req.Paths)
+			w.req.mergeDrop(req)
+			if len(w.req.Paths) > before {
+				if deadline.After(w.deadline) {
+					w.deadline = deadline
+				}
+				w.timer.Stop()
+				a.armWaitLocked(w)
+			}
+			return
+		}
 	}
 	if a.sending || a.waiting != nil {
 		if req.ID != "" {
 			_ = a.emit(event{"event": "retryRejected", "id": req.ID})
 		}
-		a.notice("error", "请等待当前发送完成或先取消等待")
+		a.notice("error", "发送忙碌，请等待当前发送完成或先取消等待")
 		return
 	}
-	if p, ok := a.livePeerLocked(req.Target); ok {
+	if p, ok := a.livePeerLocked(req.Target); ok && !req.isDrop() {
 		a.startSendLocked(req, p)
 		return
 	}
-	w := &pendingSend{id: transferID(), req: req, deadline: time.Now().Add(offlineWait)}
+	w := &pendingSend{id: transferID(), req: req, deadline: deadline}
 	a.waiting = w
-	_ = a.emit(event{"event": "waiting", "id": w.id, "target": req.Target})
+	a.armWaitLocked(w)
+	a.resolveWaitLocked()
+	a.wake()
+}
+
+const waitTimeout = "等待目标设备上线超时（15 秒），未发送"
+
+func (a *engine) armWaitLocked(w *pendingSend) {
+	e := event{"event": "waiting", "id": w.id, "target": w.req.Target}
+	if w.req.isDrop() {
+		e["deadlineMs"], e["total"] = w.deadline.UnixMilli(), len(w.req.Paths)
+	}
+	_ = a.emit(e)
 	w.timer = time.AfterFunc(time.Until(w.deadline), func() {
 		a.peerMu.Lock()
 		defer a.peerMu.Unlock()
@@ -103,12 +186,14 @@ func (a *engine) send(req command) {
 			a.resolveWaitLocked()
 		}
 	})
-	a.wake()
 }
 func (a *engine) endWaitLocked() command {
 	w := a.waiting
 	a.waiting = nil
 	w.timer.Stop()
+	if w.cancelProbe != nil {
+		w.cancelProbe()
+	}
 	if a.ctx.Err() == nil {
 		_ = a.emit(event{"event": "waiting", "id": ""})
 	}
@@ -134,6 +219,35 @@ func (a *engine) cancelWaitLocked(id string) {
 		a.notice("status", "已取消等待，未发送")
 	}
 }
+
+// Discovery can keep a silent phone visible for the whole wait. Only retry
+// read-only pings on discovery ticks. Once handed to the sender, never replay.
+func (a *engine) probeDropLocked(w *pendingSend, p protocol.DeviceInfo) {
+	ctx, cancel := context.WithCancel(a.ctx)
+	w.cancelProbe = cancel
+	epoch := a.discoveryEpoch
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		defer cancel()
+		ready := sender.New(a.store.Network, a.store).LANReachable(ctx, p)
+		a.peerMu.Lock()
+		defer a.peerMu.Unlock()
+		if a.waiting != w {
+			return
+		}
+		w.cancelProbe = nil
+		if a.ctx.Err() != nil || !time.Now().Before(w.deadline) || a.store.Get().Hidden(w.req.Target) {
+			a.resolveWaitLocked()
+			return
+		}
+		current, live := a.livePeerLocked(p.DeviceID)
+		if ready && live && epoch == a.discoveryEpoch && current.LANCertFP == p.LANCertFP && slices.Equal(current.LANAddrs, p.LANAddrs) {
+			a.startSendLocked(a.endWaitLocked(), current)
+		}
+	}()
+}
+
 func (a *engine) resolveWaitLocked() {
 	w := a.waiting
 	if w == nil {
@@ -144,10 +258,14 @@ func (a *engine) resolveWaitLocked() {
 		return
 	}
 	if !time.Now().Before(w.deadline) {
-		a.rejected(a.endWaitLocked(), w.req.Target, "等待目标设备上线超时（15 秒），未发送")
+		a.rejected(a.endWaitLocked(), w.req.Target, waitTimeout)
 		return
 	}
 	if p, ok := a.livePeerLocked(w.req.Target); ok {
-		a.startSendLocked(a.endWaitLocked(), p)
+		if !w.req.isDrop() {
+			a.startSendLocked(a.endWaitLocked(), p)
+		} else if w.cancelProbe == nil {
+			a.probeDropLocked(w, p)
+		}
 	}
 }

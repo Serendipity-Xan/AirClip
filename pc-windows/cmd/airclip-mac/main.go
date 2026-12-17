@@ -28,20 +28,22 @@ import (
 	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0-preview.3"
+const version = "1.6.0-preview.4"
 
 type command struct {
 	approved                             []os.FileInfo // Local only. Never decoded from a pipe message.
 	Op, ID, Kind, Target, Text, Dir, URI string
 	Paths, IDs                           []string
+	StartedAtMs                          int64 `json:"startedAtMs,omitempty"`
 	Whole, RetryFolder                   bool
+	GroupEpoch                           uint64
 	LegacyTarget                         string
 	LegacyDevices                        []legacyDevice
 	LANPort, CacheDays, CacheMB          int
 	AllowFilePull                        *bool
 	SingleImageMode, BatchMode           string
 	PNG                                  []byte
-	Auto                                 bool
+	Auto                                 *bool
 }
 
 type event map[string]any
@@ -223,6 +225,7 @@ type engine struct {
 	peers, discovered map[string]protocol.DeviceInfo
 	recent            map[string]seenPeer
 	discoveryEpoch    uint64
+	groupEpoch        uint64 // local pipe session, changes only after successful imports
 	stage             string
 	workers           sync.WaitGroup
 	waiting           *pendingSend
@@ -301,13 +304,25 @@ func (a *engine) configure(req command) error {
 		return nil
 	}
 	if req.Op == "settings" {
-		if !filepath.IsAbs(req.Dir) || os.MkdirAll(req.Dir, 0700) != nil {
-			return errors.New("接收目录不可用，请重新选择")
+		if req.Dir == "" && req.Auto == nil {
+			return errors.New("未指定接收设置")
 		}
-		if err := checkReceiveDir(a.store.Path(), req.Dir); err != nil {
-			return err
+		if req.Dir != "" {
+			if !filepath.IsAbs(req.Dir) || os.MkdirAll(req.Dir, 0700) != nil {
+				return errors.New("接收目录不可用，请重新选择")
+			}
+			if err := checkReceiveDir(a.store.Path(), req.Dir); err != nil {
+				return err
+			}
 		}
-		if _, err := a.store.Update(func(c *config.Config) { c.ReceiveDir = req.Dir; c.DisableClipboardWrite = !req.Auto }); err != nil {
+		if _, err := a.store.Update(func(c *config.Config) {
+			if req.Dir != "" {
+				c.ReceiveDir = req.Dir
+			}
+			if req.Auto != nil {
+				c.DisableClipboardWrite = !*req.Auto
+			}
+		}); err != nil {
 			return errors.New("无法保存接收设置")
 		}
 		a.notice("status", "接收设置已保存")
@@ -326,11 +341,13 @@ func (a *engine) configure(req command) error {
 	if a.sending || busy {
 		return errors.New("请先完成或取消当前传输，再更换设备组")
 	}
+	changed := a.store.Get().Token != token
 	if _, err = a.store.Update(func(c *config.Config) {
-		if c.Token != token {
+		if changed {
 			clearGroupDevices(c)
 			c.AllowFilePull = false
 		}
+		c.DefaultTargetID = ""
 		c.Token = token
 		c.JoinedGroup = true
 	}); err != nil {
@@ -339,7 +356,8 @@ func (a *engine) configure(req command) error {
 	a.cancelWaitLocked("")
 	a.discoveryEpoch++
 	a.recent = nil
-	_ = a.emit(event{"event": "paired"})
+	a.groupEpoch++
+	_ = a.emit(event{"event": "paired", "groupEpoch": a.groupEpoch, "groupChanged": changed})
 	a.updatePeers(nil)
 	a.wake()
 	a.notice("status", "已导入设备组，请打开手机 AirClip 首页并选择这台 Mac")
@@ -424,7 +442,7 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 					err = errors.New("无法读取文件")
 				}
 			} else {
-				paths, cleanup, err = prepareFilesIn(a.ctx, req.Paths, a.stage)
+				paths, cleanup, err = prepareSelection(a.ctx, req.Paths, a.stage, req.approved)
 				for i, path := range paths {
 					if path != req.Paths[i] {
 						original[path] = req.Paths[i]
@@ -435,11 +453,7 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 				err = a.ctx.Err()
 			}
 			if err == nil {
-				if req.Op == "pull" {
-					res, err = s.SendSelectedFiles(a.ctx, p, paths, protocol.SyncSourceShare, req.approved)
-				} else {
-					res, err = s.SendRegularFiles(a.ctx, p, paths, protocol.SyncSourceShare)
-				}
+				res, err = s.SendSelectedFiles(a.ctx, p, paths, protocol.SyncSourceShare, req.approved)
 			}
 			if cleanup != nil && cleanup() != nil {
 				defer a.notice("error", "临时 ZIP 未能清除，请稍后在存储设置中清理旧缓存。")
@@ -462,6 +476,9 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 			msg := "无法读取发送内容，请检查源文件或剪贴板"
 			if req.Kind == "files" {
 				msg = "文件或文件夹准备失败，请检查读取权限、链接和临时磁盘空间"
+			}
+			if errors.Is(err, errSelectionChanged) {
+				msg = errSelectionChanged.Error()
 			}
 			a.rejected(req, p.DisplayName(), msg)
 		case err != nil:

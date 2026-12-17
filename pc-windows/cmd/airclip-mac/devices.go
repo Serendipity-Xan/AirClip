@@ -158,6 +158,9 @@ func (a *engine) deviceCommand(req command) error {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	c := a.store.Get()
+	if req.GroupEpoch != a.groupEpoch {
+		return errors.New("设备组已重新导入，请重新选择设备")
+	}
 	id, text := req.ID, strings.TrimSpace(req.Text)
 	if req.Op == "pairURI" {
 		uri, _ := a.pairURI(c)

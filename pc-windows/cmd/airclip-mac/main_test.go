@@ -112,7 +112,7 @@ func TestPullOnlyByRequest(t *testing.T) {
 func TestClipboardDisabledKeepsText(t *testing.T) {
 	a, ch := testEngine(t)
 	dir := t.TempDir()
-	if err := a.configure(command{Op: "settings", Dir: dir, Auto: false}); err != nil {
+	if err := a.configure(command{Op: "settings", Dir: dir, Auto: new(bool)}); err != nil {
 		t.Fatal(err)
 	}
 	ch.next(t, "status")

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -37,7 +38,71 @@ func publicSelection(session string, paths []string) bool {
 	return true
 }
 
-func prepareFilesIn(ctx context.Context, paths []string, session string) (files []string, cleanup func() error, err error) {
+// Capture only the selected roots. Folder contents are read at send time.
+func (req *command) captureSelection(ctx context.Context) {
+	var seen map[string]bool
+	if req.isDrop() {
+		seen = make(map[string]bool, len(req.Paths))
+	}
+	paths := make([]string, 0, len(req.Paths))
+	infos := make([]fs.FileInfo, 0, len(req.Paths))
+	for _, path := range req.Paths {
+		if ctx.Err() != nil {
+			return
+		}
+		if seen != nil {
+			key := filepath.Clean(path)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		entry, err := sourceEntry(path)
+		if err != nil {
+			return
+		}
+		paths = append(paths, path)
+		infos = append(infos, entry)
+	}
+	req.Paths, req.approved = paths, infos
+}
+
+func sourceEntry(src string) (fs.FileInfo, error) {
+	if !filepath.IsAbs(src) || strings.Contains(filepath.ToSlash(src)+"/", "/../") {
+		return nil, errors.New("无效的源路径")
+	}
+	info, err := os.Lstat(filepath.Clean(src))
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() && !(info.IsDir() && safeArchiveName(info.Name())) {
+		return nil, errors.New("请选择普通文件或文件夹，不支持符号链接")
+	}
+	// On Windows Lstat may look up the file ID lazily, after replacement.
+	// Stat an open handle there. On macOS Lstat already includes the inode.
+	if runtime.GOOS == "windows" {
+		f, err := os.Open(filepath.Clean(src))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		opened, err := f.Stat()
+		if err != nil || !os.SameFile(info, opened) {
+			return nil, errSelectionChanged
+		}
+		return opened, nil
+	}
+	return info, nil
+}
+
+func prepareFilesIn(ctx context.Context, paths []string, session string) ([]string, func() error, error) {
+	return prepareSelection(ctx, paths, session, nil)
+}
+
+var errSelectionChanged = errors.New("源文件或文件夹已改变，请重新选择")
+
+// On success, approved identifies the actual upload files, including fresh ZIPs.
+func prepareSelection(ctx context.Context, paths []string, session string, approved []fs.FileInfo) (files []string, cleanup func() error, err error) {
 	var stage string
 	cleanup = func() error {
 		if stage != "" {
@@ -53,6 +118,9 @@ func prepareFilesIn(ctx context.Context, paths []string, session string) (files 
 			err = errors.Join(err, cleanup())
 		}
 	}()
+	if approved != nil && len(approved) != len(paths) {
+		return nil, cleanup, errSelectionChanged
+	}
 	if !publicSelection(session, paths) {
 		return nil, cleanup, errors.New("不允许发送 AirClip 私有数据")
 	}
@@ -69,21 +137,22 @@ func prepareFilesIn(ctx context.Context, paths []string, session string) (files 
 		if err := ctx.Err(); err != nil {
 			return nil, cleanup, err
 		}
-		if !filepath.IsAbs(src) || strings.Contains(filepath.ToSlash(src)+"/", "/../") {
-			return nil, cleanup, errors.New("无效的源路径")
-		}
-		info, err := os.Lstat(filepath.Clean(src))
-		if err != nil {
+		info, err := sourceEntry(src)
+		if approved != nil {
+			orig := approved[i]
+			if err != nil || orig == nil || !os.SameFile(info, orig) || info.IsDir() != orig.IsDir() ||
+				(!orig.IsDir() && (info.Size() != orig.Size() || !info.ModTime().Equal(orig.ModTime()))) {
+				return nil, cleanup, errSelectionChanged
+			}
+			info = orig
+		} else if err != nil {
 			return nil, cleanup, err
 		}
-		switch {
-		case info.Mode().IsRegular():
+		if info.IsDir() {
+			dirs[i] = info
+		} else {
 			files[i] = src
 			used[strings.ToLower(filepath.Base(src))] = true
-		case info.IsDir() && safeArchiveName(info.Name()):
-			dirs[i] = info
-		default:
-			return nil, cleanup, errors.New("请选择普通文件或文件夹，不支持符号链接")
 		}
 	}
 
@@ -116,6 +185,12 @@ func prepareFilesIn(ctx context.Context, paths []string, session string) (files 
 		files[i] = filepath.Join(stage, name)
 		if err := archiveFolder(ctx, paths[i], files[i], dir, stageInfo); err != nil {
 			return nil, cleanup, err
+		}
+		if approved != nil {
+			approved[i], err = sourceEntry(files[i])
+			if err != nil {
+				return nil, cleanup, err
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/url"
 	"os"
@@ -93,6 +94,30 @@ func TestStorageLimitsValidateBeforeSaving(t *testing.T) {
 	ch.next(t, "status")
 	if b, err := os.ReadFile(saved); err != nil || string(b) != "ok" {
 		t.Fatal("clean removed published file")
+	}
+}
+
+func TestIndependentReceiveSettings(t *testing.T) {
+	a, _ := testEngine(t)
+	old := a.store.Get().ReceiveDir
+	// An unplugged destination must not block or be recreated by a clipboard toggle.
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		var req command
+		if err := json.Unmarshal([]byte(`{"op":"settings","auto":`+strconv.FormatBool(enabled)+`}`), &req); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.configure(req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(old); !os.IsNotExist(err) || a.store.Get().ReceiveDir != old || a.store.Get().DisableClipboardWrite == enabled {
+			t.Fatal("clipboard toggle changed the destination or was ignored")
+		}
+	}
+	if err := a.configure(command{Op: "settings", Dir: t.TempDir()}); err != nil || a.store.Get().DisableClipboardWrite {
+		t.Fatal("changing the destination overwrote the clipboard setting", err)
 	}
 }
 

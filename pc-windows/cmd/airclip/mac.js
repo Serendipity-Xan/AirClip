@@ -259,23 +259,40 @@ function settings() {
       settingItem('limits','settings','blue','端口与缓存', `监听 ${s.activePort || '—'}${s.lanPort && s.lanPort !== s.activePort ? ` · 设置 ${s.lanPort}` : ''} · ${s.cacheDays || 7} 天 · ${s.cacheMB || 2048} MiB`) +
       settingItem('clean','trash','warn','清理临时缓存','仅清理一小时前的旧会话，保留已接收文件') +
       settingItem('configuration','folder','sub','打开配置目录', `AirClip ${s.version || ''}`)) +
-    heading('快捷发送') + list(settingItem('editSendKeys','key','accent','全局快捷键', s.keysError || `访达选中项 ${s.filesKey || '未设置'} · 剪贴板 ${s.clipboardKey || '未设置'}`) +
-      settingItem('finderSettings','settings','blue','访达右键发送','在系统的服务设置中管理「通过 AirClip 发送」')) +
+    heading('快捷发送') + list(settingItem('editSendKeys','key','accent','全局快捷键', s.keysError || `访达选中项 ${s.filesKey || '未设置'} · 剪贴板 ${s.clipboardKey || '未设置'}`)) +
     heading('悬浮投递', btn('dropzone', '打开投递浮窗', 'window')) + list(
       toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '拖动时按下组合键，浮窗出现后松开按键。若先按 Control 弹出右键菜单，请先拖动。') +
       settingItem('keys', 'key', 'accent', '触发组合键', keyed) + access) +
     '<p class="note">输入监控用于在拖动期间检测组合键。无需此权限也能手动打开投递浮窗，或直接拖到主窗口、菜单栏图标。</p>' +
     heading('外观') + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>` +
-    heading('强调色') + modeButtons('accent', s.accent || 'indigo', Object.entries(macAccents).map(([id, [name]]) => [id,name]));
+    heading('强调色') + `<div class="tabs options swatches" role="group" aria-label="强调色">${Object.entries(macAccents).map(([key, [name, dark, light]]) =>
+      `<button data-action="accent" data-value="${key}" aria-pressed="${key === s.accent}" style="--light:${light};--dark:${dark}"><i aria-hidden="true">${svg('check')}</i>${name}</button>`).join('')}</div>`;
+}
+// A host update can replace the settings section, including the element
+// that showModal() would normally return focus to on close.
+function rememberSetting() {
+  if (page !== 3 || !section.contains(document.activeElement)) return;
+  const {action, toggle, value, id} = document.activeElement.dataset;
+  return () => {
+    if (page !== 3 || (document.activeElement !== document.body && !dialog.contains(document.activeElement))) return;
+    const control = [...section.querySelectorAll('[data-action],[data-toggle]')].find(({dataset: d}) =>
+      d.action === action && d.toggle === toggle && d.value === value && d.id === id);
+    control?.focus({preventScroll: true});
+  };
 }
 function modal(title, content, action, extra = '') {
+  const restore = rememberSetting();
+  dialog.onclose = () => {
+    if (dialog.open) return;
+    restore?.();
+    post('modal', '', false);
+  };
   dialog.innerHTML = `<div class="bar"><h2 id="title">${title}</h2>${tool('close', '关闭', 'close')}</div>${content}${extra}`;
   dialog.dataset.mode = action;
   enableControls(dialog);
   dialog.showModal();
   post('modal', '', true);
 }
-dialog.onclose = () => { if (!dialog.open) post('modal', '', false); };
 function editSendKeys() {
   const flags = ['Ctrl', 'Shift', 'Option', 'Cmd'];
   const combinations = Array.from({length: 15}, (_, i) =>
@@ -288,14 +305,36 @@ function editSendKeys() {
     const key = parts.pop() || suggested;
     return `<h3>${title}</h3><div class="row">
       <select id="${id}Modifiers" aria-label="${title}的修饰键">${options(['', ...combinations], parts.join('+'))}</select>
-      <select id="${id}" aria-label="${title}的主键">${options(keys, key)}</select></div>`;
+      <select id="${id}" aria-label="${title}的主键">${options(keys, key)}</select>
+      ${btn('save-' + id, '保存', '', 'primary')}</div><p role="status" id="${id}Status"></p>`;
   }
   modal('全局发送快捷键', '<p>关窗后仍有效，按下即发送到当前设备。按美式键盘键位选择，修饰键选「停用」即可关闭。</p>' +
     row('filesKey', '发送 Finder 选中的文件', s.filesKey, 'S') +
     '<p>首次使用请允许自动化访问 Finder。未选中文件时不会发送剪贴板。</p>' +
     row('clipboardKey', '发送剪贴板', s.clipboardKey, 'V'), 'sendKeys',
-    `<p role="alert" id="keyError">${esc(s.keysError || '')}</p>${btn('saveSendKeys', '保存快捷键', '', 'primary')}`);
+    `<p role="alert" id="keyError">${esc(s.keysError || '')}</p>`);
 }
+// The snapshot owns outstanding conflicts. A receipt only describes one row.
+function showKeyErrors() {
+  let summary = s.keysError || '';
+  for (const id of ['filesKey', 'clipboardKey']) {
+    const error = $('#' + id + 'Status').dataset.error;
+    if (error) summary = summary.replace(error, ''); // already shown inline
+  }
+  const alert = $('#keyError');
+  if (alert.textContent !== summary.trim()) alert.textContent = summary.trim();
+}
+function keyStatus(id, text, pending = false, error = '') {
+  const status = $('#' + id + 'Status');
+  status.dataset.pending = pending ? 'true' : '';
+  status.dataset.error = error;
+  status.textContent = text;
+  showKeyErrors();
+}
+window.airclipKeyResult = (id, error) => {
+  if (!dialog.open || dialog.dataset.mode !== 'sendKeys' || !$('#' + id + 'Status')?.dataset.pending) return;
+  keyStatus(id, error || '已保存，立即生效', false, error);
+};
 function editKeys() {
   const active = (s.dragKey || 'ctrl+shift').split('+');
   const checks = Object.entries(modifiers).map(([id, title]) => check(id, title, active.includes(id)));
@@ -310,9 +349,11 @@ function render() {
   const banner = failed ? `<div class="row error"><span class="grow">${esc(s.message || '服务未运行')}</span>${btn('restart', '重新启动', 'refresh')}</div>` : '';
   section.setAttribute('aria-busy', !s.ready && !s.error);
   section.classList.toggle('dashboard', page === 0);
-  const waiting = s.waitID ? `<div class="row wait" role="status"><span class="grow cut">等待 ${esc(s.waitingFor)} 上线 · 最多 15 秒</span>${command('cancelWait', s.waitID, '取消等待')}</div>` : '';
+  const waiting = s.waitID ? `<div class="row wait" role="status"><span class="grow cut">等待 ${esc(s.waitingFor)} 响应 · 最多 15 秒</span>${command('cancelWait', s.waitID, '取消等待')}</div>` : '';
+  const restore = rememberSetting();
   section.innerHTML = banner + waiting + [home, transfers, devices, settings][page]();
   enableControls(section);
+  restore?.();
   all('nav button').forEach((b, i) => {
     if (page === i) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
@@ -335,6 +376,12 @@ function action({action: op, id, value}) {
   if (/^nav[0-3]$/.test(op)) return navigate(Number(op[3]));
   if (/^tab[0-2]$/.test(op)) return navigate(1, Number(op[3]));
   switch (op) {
+    case 'accent':
+      if (!Object.hasOwn(macAccents, value)) return;
+      s.accent = value;
+      updateTheme();
+      all('[data-action=accent]').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === value));
+      return post('accent', '', value);
     case 'live': return navigate(1);
     case 'recent': return navigate(1, 2);
     case 'close': return dialog.close();
@@ -405,25 +452,13 @@ function action({action: op, id, value}) {
       dialog.close(); return post('limits', '', JSON.stringify(data));
     }
     case 'editSendKeys': return editSendKeys();
-    case 'saveSendKeys': {
-      const read = id => {
-        const prefix = $('#' + id + 'Modifiers').value;
-        return prefix ? prefix + '+' + $('#' + id).value : '';
-      };
-      const value = read('filesKey'), alias = read('clipboardKey');
-      if (value && value === alias) {
-        $('#keyError').textContent = '发送文件和剪贴板的快捷键不能相同。';
-        return;
-      }
-      // Match SendKey's reserved application shortcuts before dismissing the draft.
-      const conflict = [value, alias].find(key => /^Cmd\+[ACVXZWQHMSNOP]$/.test(key));
-      if (conflict) {
-        $('#keyError').textContent = `${conflict} 与常用操作冲突，请改用 Ctrl 或 Option 组合。`;
-        return;
-      }
-      dialog.close();
-      return window.webkit.messageHandlers.airclip.postMessage({op: 'keys', id: '', value, alias,
-        address: s.dragKey || 'ctrl+shift', flag: !!s.dragEnabled});
+    case 'save-filesKey':
+    case 'save-clipboardKey': {
+      const binding = op.slice(5);
+      const prefix = $('#' + binding + 'Modifiers').value;
+      const key = prefix ? prefix + '+' + $('#' + binding).value : '';
+      keyStatus(binding, '正在保存…', true);
+      return post('sendKey', binding, key);
     }
     case 'keys': return editKeys();
     case 'saveKeys': {
@@ -441,6 +476,8 @@ document.addEventListener('click', event => {
   if (button && !button.disabled) action(button.dataset);
 });
 document.addEventListener('change', ({target}) => {
+  const binding = /^(filesKey|clipboardKey)(?:Modifiers)?$/.exec(target.id);
+  if (binding) keyStatus(binding[1], '尚未保存');
   if (target.dataset.task) {
     if (target.checked) selected.add(target.dataset.task);
     else selected.delete(target.dataset.task);
@@ -491,6 +528,7 @@ function viewData(data) {
 window.airclipUpdate = snapshot => {
   const previous = s;
   s = {...snapshot, devices: snapshot.devices || [], tasks: snapshot.tasks || [], records: snapshot.records || []};
+  if (!Object.hasOwn(macAccents, s.accent)) s.accent = 'indigo';
   updateTheme();
   if (s.message && s.notice !== lastNotice) toast(s.message, s.error);
   lastNotice = s.notice;
@@ -505,6 +543,7 @@ window.airclipUpdate = snapshot => {
     navigate(1, record.Sending ? 1 : 2, record.ID);
     return $('.record[aria-current]')?.scrollIntoView({block: 'center'});
   }
+  if (dialog.open && dialog.dataset.mode === 'sendKeys' && previous?.keysError !== s.keysError) showKeyErrors();
   if (previous && dialog.open && dialog.dataset.mode === 'target' &&
       ['devices', 'target', 'defaultTarget', 'ready'].some(key => !sameData(previous[key], s[key]))) {
     $('#targets').innerHTML = deviceList();

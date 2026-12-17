@@ -41,13 +41,15 @@ struct QuickSendTests {
         service.start()
         precondition(keys.registered.isEmpty)
         for invalid in ["A", "Shift+S", "Ctrl++S", "Ctrl+F13", "Cmd+Cmd+F", "Ctrl+V+S", "Cmd+V"] {
-            precondition(!service.save(files: invalid, clipboard: ""))
+            precondition(!service.save(.filesKey, invalid).isEmpty)
         }
-        precondition(!service.save(files: "Ctrl+Alt+S", clipboard: "Option+Ctrl+S"))
-        precondition(service.save(files: "Ctrl+Alt+S", clipboard: "Cmd+Shift+F9"))
+        precondition(service.save(.filesKey, "Ctrl+Alt+S").isEmpty)
+        precondition(!service.save(.clipboardKey, "Option+Ctrl+S").isEmpty)
+        precondition(service.save(.clipboardKey, "Cmd+Shift+F9").isEmpty)
         let first = keys.registered
         keys.taken = "Ctrl+P"
-        precondition(!service.save(files: "Ctrl+5", clipboard: keys.taken))
+        precondition(!service.save(.clipboardKey, keys.taken).isEmpty)
+        precondition(service.clipboardKey == "Shift+Cmd+F9" && service.filesKey == "Ctrl+Option+S")
         precondition(keys.registered == first && !service.keysError.isEmpty)
         keys.hit("Shift+Cmd+F9"); keys.hit("Ctrl+Option+S")
         precondition(pushes == 1 && deliveries == 1)
@@ -61,28 +63,25 @@ struct QuickSendTests {
         }
         selection = .success([]); keys.hit("Ctrl+Option+S")
         precondition(pushes == 1 && deliveries == 1)
-        precondition(service.save(files: "Shift+Cmd+F9", clipboard: "Ctrl+Option+S"))
+        precondition(service.save(.filesKey, "").isEmpty)
+        precondition(keys.registered.count == 1 && keys.registered[service.clipboardKey] == first[service.clipboardKey])
+        precondition(service.save(.clipboardKey, "Ctrl+Option+S").isEmpty)
+        precondition(service.save(.filesKey, "Shift+Cmd+F9").isEmpty)
         keys.hit("Ctrl+Option+S"); precondition(pushes == 2)
         service.stop(); precondition(keys.registered.isEmpty)
         service.start(); precondition(service.filesKey == "Shift+Cmd+F9" && keys.registered.count == 2)
-        precondition(service.save(files: "", clipboard: ""))
+        service.stop(); keys.taken = service.filesKey; service.start()
+        precondition(keys.registered.count == 1 && !service.keysError.isEmpty)
+        precondition(service.save(.clipboardKey, "Ctrl+5").isEmpty)
+        precondition(service.filesKey == keys.taken && keys.registered["Ctrl+5"] != nil)
+        precondition(service.save(.filesKey, "").isEmpty)
+        precondition(service.save(.clipboardKey, "").isEmpty)
         service.stop(); service.start(); precondition(keys.registered.isEmpty)
         defer { service.stop() }
 
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        var error: NSString?
-        func invoke(_ items: [URL]) {
-            board.clearContents(); error = nil
-            precondition(board.writeObjects(items.map { $0 as NSURL }))
-            service.sendViaAirClip(board, userData: nil, error: &error)
-        }
-        invoke(files); precondition(error == nil && deliveries == 2)
-        invoke([files[0], dir]); precondition(error != nil && deliveries == 2)
-        target = ""; invoke(files); precondition(error != nil && deliveries == 2)
-        board.clearContents(); board.setString("text", forType: .string); error = nil
-        service.sendViaAirClip(board, userData: nil, error: &error)
-        precondition(error != nil && pushes == 2 && deliveries == 2)
+        precondition(service.save(.filesKey, "Ctrl+S").isEmpty)
+        selection = .success(paths + [dir.path]); keys.hit("Ctrl+S")
+        precondition(deliveries == 1 && pushes == 2)
 
         for keyFirst in [true, false] {
             var trigger = DragTrigger()
@@ -94,6 +93,6 @@ struct QuickSendTests {
             precondition(!trigger.match(count: 10, file: true, modifiers: true))
             trigger.end(); precondition(!trigger.match(count: 11, file: true, modifiers: true))
         }
-        print("Verified shortcut transactions, Finder service delivery, permission errors and drag ordering")
+        print("Verified independent shortcuts, Finder selection, permission errors and drag ordering")
     }
 }

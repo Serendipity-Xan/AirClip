@@ -4,11 +4,17 @@ import CoreGraphics
 /// The same Finder destination works over a status item and on each device card.
 @MainActor
 final class FileDropView: NSView {
-    var onDrop: (([String]) -> Void)?
+    struct Target: Equatable {
+        let group: String
+        let id: String
+    }
+    var destination: () -> Target? = { nil }
+    var onUnavailable: (() -> Void)?
+    var onDrop: ((String, [String]) -> Void)?
     var onHover: ((Bool) -> Void)?
     var onEnd: (() -> Void)?
     private var hovering = false
-    private var fileDrag = false
+    private var target: Target?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -45,39 +51,82 @@ final class FileDropView: NSView {
     override func mouseDown(with event: NSEvent) { superview?.mouseDown(with: event) }
     override func rightMouseDown(with event: NSEvent) { superview?.rightMouseDown(with: event) }
 
+    func enableCardAccent() {
+        NotificationCenter.default.addObserver(self, selector: #selector(accentChanged(_:)),
+                                               name: .airClipAccentChanged, object: nil)
+        paintCard()
+    }
+
+    @objc private func accentChanged(_ notification: Notification) { paintCard() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if onHover != nil { paintCard() }
+    }
+
+    private func paintCard() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let color = airClipAccent()
+            layer?.backgroundColor = color.withAlphaComponent(hovering ? 0.32 : 0.08).cgColor
+            layer?.borderColor = color.withAlphaComponent(hovering ? 1 : 0.35).cgColor
+        }
+    }
+
     private func highlight(_ active: Bool) {
         guard active != hovering else { return }
         hovering = active
         (superview as? NSStatusBarButton)?.highlight(active)
+        if onHover != nil { paintCard() }
         onHover?(active)
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        fileDrag = sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
-        return draggingUpdated(sender)
+        beginDrag(from: sender.draggingPasteboard, mask: sender.draggingSourceOperationMask)
+    }
+
+    func beginDrag(from board: NSPasteboard, mask: NSDragOperation) -> NSDragOperation {
+        let file = board.availableType(from: [.fileURL]) != nil
+        target = file ? destination() : nil
+        if file && target == nil { onUnavailable?() }
+        return updateDrag(mask: mask)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        // Never advertise a move. Finder may change the operation as modifiers change.
-        let allowed = fileDrag && onDrop != nil && sender.draggingSourceOperationMask.contains(.copy)
+        updateDrag(mask: sender.draggingSourceOperationMask)
+    }
+
+    func updateDrag(mask: NSDragOperation) -> NSDragOperation {
+        // Finder can change the operation as modifiers change. A different
+        // destination requires a fresh drag entry, even if the file is unchanged.
+        let allowed = target != nil && target == destination() && onDrop != nil && mask.contains(.copy)
         highlight(allowed)
         return allowed ? .copy : []
     }
 
-    override func draggingExited(_ sender: NSDraggingInfo?) { highlight(false) }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        target = nil
+        highlight(false)
+    }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        highlight(false)
+        draggingExited(sender)
         onEnd?()
     }
 
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !draggingUpdated(sender).isEmpty }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        highlight(false)
-        guard let onDrop = onDrop, sender.draggingSourceOperationMask.contains(.copy),
-              bounds.contains(convert(sender.draggingLocation, from: nil)) else { return false }
-        let paths = Self.paths(from: sender.draggingPasteboard)
-        guard !paths.isEmpty else { return false }
-        onDrop(paths)
+        performDrop(from: sender.draggingPasteboard, mask: sender.draggingSourceOperationMask,
+                    at: convert(sender.draggingLocation, from: nil))
+    }
+
+    func performDrop(from board: NSPasteboard, mask: NSDragOperation, at point: NSPoint) -> Bool {
+        defer { draggingExited(nil) }
+        guard let target = target, let onDrop = onDrop, bounds.contains(point),
+              !updateDrag(mask: mask).isEmpty else { return false }
+        let paths = Self.paths(from: board)
+        guard !paths.isEmpty, target == destination() else { return false }
+        onDrop(target.id, paths)
         return true
     }
 }
@@ -328,24 +377,22 @@ final class DropZone: NSObject {
             card.wantsLayer = true
             card.layer?.cornerRadius = 12
             card.layer?.borderWidth = 1
-            card.onHover = { [weak self, weak card] active in
+            card.onHover = { [weak self] active in
                 if let self = self, self.monitors.isEmpty {
                     self.dragging = active
                 }
-                let color: NSColor = active ? .systemIndigo : .secondaryLabelColor
-                card?.layer?.backgroundColor = color.withAlphaComponent(active ? 0.4 : 0.1).cgColor
-                card?.layer?.borderColor = color.withAlphaComponent(active ? 1 : 0.25).cgColor
             }
-            card.onHover?(false)
+            card.enableCardAccent()
             card.onEnd = { [weak self, weak card] in
                 guard let self = self, let card = card, card.window === self.panel else { return }
                 self.cancelled = true
                 self.hide()
             }
-            card.onDrop = { [weak self] paths in
+            card.destination = { FileDropView.Target(group: "", id: peer.id) }
+            card.onDrop = { [weak self] id, paths in
                 guard let self = self else { return }
                 self.hide()
-                self.onDrop(peer.id, paths)
+                self.onDrop(id, paths)
             }
             addLabel(peer.name, in: card, y: 39, size: 15, bold: true)
             let label = peer.online == false ? "离线 · 等待 15 秒" : peer.platform

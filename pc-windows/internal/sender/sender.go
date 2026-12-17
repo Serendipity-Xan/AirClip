@@ -1562,6 +1562,11 @@ func (s *Sender) doPush(ctx context.Context, cfg config.Config, target protocol.
 	}, nil
 }
 
+// LANReachable checks the authenticated, certificate-pinned endpoint without uploading data.
+func (s *Sender) LANReachable(ctx context.Context, target protocol.DeviceInfo) bool {
+	return s.probeLAN(ctx, target) != ""
+}
+
 func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
 	addr, _ := s.probeLANRoute(ctx, target)
 	return addr
