@@ -1,7 +1,6 @@
 package transfer
 
 import (
-	"context"
 	"testing"
 	"time"
 )
@@ -38,22 +37,10 @@ func TestFailureSurvivesAnotherBatch(t *testing.T) {
 	}
 }
 
-func TestWANDecisionAndDismiss(t *testing.T) {
-	task := Begin("wired", 0, 1, "video", "phone", 100, true)
-	answer := make(chan bool, 1)
-	go func() { answer <- task.ConfirmWAN(context.Background()) }()
-	deadline := time.Now().Add(time.Second)
-	for !Snapshot()[0].ConfirmWAN {
-		if time.Now().After(deadline) {
-			t.Fatal("no decision requested")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if err := Resolve(task.v.ID, "denyWAN"); err != nil {
-		t.Fatal(err)
-	}
-	if <-answer {
-		t.Fatal("sent without approval")
+func TestDismissFailedTaskCleansCheckpoint(t *testing.T) {
+	task := Begin("dismiss", 0, 1, "video", "phone", 100, true)
+	if err := Resolve(task.v.ID, "dismiss"); err == nil {
+		t.Fatal("dismissed a running transfer")
 	}
 	cleaned := make(chan struct{})
 	task.RetryCleanup(func() { close(cleaned) })

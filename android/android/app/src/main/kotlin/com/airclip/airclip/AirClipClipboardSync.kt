@@ -108,22 +108,9 @@ object AirClipClipboardSync {
         var pullRes: AirClipNet.ClipboardPullHttpResult? = null
 
         // 1. Tier 1: LAN direct live clipboard read (zero server hop, ~20ms)
-        val usb = resolved.usb
         if (useLan && allowed and LAN != 0 && lanAddr != null && target.lanCertFp.length == 64) {
             val lanTry = AirClipNet.pullClipboardLan(lanAddr, target.lanCertFp, config.token, fromId = config.deviceId)
-            if (lanTry.ok) {
-                pullRes = if (usb) lanTry.copy(mode = "usb") else lanTry
-            } else if (usb) {
-                val other = ordinaryLanAfterUsb(config, prefs, target, lanAddr)
-                if (other != null && prefs.loadConfig().allowsTransfer(config, target.deviceId, LAN)) {
-                    pullRes = AirClipNet.pullClipboardLan(other, target.lanCertFp, config.token, fromId = config.deviceId)
-                }
-            } else if (!useVps) {
-                pullRes = lanTry
-            }
-        }
-        if (usb && pullRes?.ok != true) {
-            return ClipboardActionOutcome(false, "pull", kind = "error", message = "USB 获取失败，未切换公网，请重新获取")
+            if (lanTry.ok || !useVps) pullRes = lanTry
         }
 
         // 2. Tier 2: WAN live clipboard pull via VPS WebSocket -> HTTP memory handoff
@@ -401,7 +388,7 @@ object AirClipClipboardSync {
             syncSource = "clipboard"
         )
 
-        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider, usb = resolved.usb)
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
 
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         val preview = if (text.length > 4000) text.substring(0, 4000) else text
@@ -516,7 +503,7 @@ object AirClipClipboardSync {
             )
         }
 
-        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider, usb = resolved.usb)
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
         val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         return if (res.ok) {
             prefs.appendHistory(
@@ -570,7 +557,6 @@ object AirClipClipboardSync {
     }
 
     private fun routeLabel(mode: String): String = when (mode) {
-        "usb" -> "USB 有线直连"
         "lan" -> "局域网直连"
         "p2p" -> "P2P 国内直连"
         "stream" -> "公网实时"
@@ -578,25 +564,11 @@ object AirClipClipboardSync {
         else -> "已完成"
     }
 
-    data class ResolvedTarget(val device: DeviceInfo, val address: String?, val vpsFresh: Boolean, val usb: Boolean)
+    data class ResolvedTarget(val device: DeviceInfo, val address: String?, val vpsFresh: Boolean)
 
     private fun addresses(c: AirClipConfig, peer: DeviceInfo) =
         (listOf(peer.bestLanAddr) + peer.lanAddrs + c.manual(peer.deviceId))
             .map { it.trim().removePrefix("https://").trimEnd('/') }.filter { it.isNotBlank() }.distinct()
-
-    internal fun ordinaryLanAfterUsb(c: AirClipConfig, prefs: AirClipPrefs, peer: DeviceInfo, failed: String): String? {
-        fun permitted() = prefs.loadConfig().allowsTransfer(c, peer.deviceId, LAN)
-        fun probe(candidates: List<String>): String? {
-            val ordinary = candidates.filter { it != failed && !UsbLink.isUsbPeer(it) }
-            return AirClipNet.probeLanAddresses(ordinary, peer.lanCertFp, c.token, peer.deviceId, c.lanProbeTimeoutMs)?.addr
-        }
-        if (!permitted()) return null
-        val other = probe(addresses(c, peer)) ?: probe(AirClipNet.discoverLanViaUdp(c.token, 350)
-            .firstOrNull { it.deviceId == peer.deviceId && it.lanCertFp == peer.lanCertFp }?.lanAddrs.orEmpty()) ?: return null
-        if (!permitted() || UsbLink.isUsbPeer(other)) return null
-        Routes.syncLan(prefs, peer, other)
-        return other.takeIf { permitted() }
-    }
 
     fun resolveTargetAndRoute(
         config: AirClipConfig,
@@ -626,29 +598,23 @@ object AirClipClipboardSync {
             if (peer == null || !valid()) return null
             val address = AirClipNet.probeLanAddresses(addresses(config, peer), peer.lanCertFp, config.token,
                 peer.deviceId, config.lanProbeTimeoutMs)?.addr ?: return null
-            // Remember the actual route before syncing. A cable may be removed while the handshake runs.
-            val usb = UsbLink.isUsbPeer(address)
-            note(if (usb) "正在核对 USB 有线通道设置" else "正在核对局域网通道设置")
+            note("正在核对局域网通道设置")
             Routes.syncLan(prefs, peer, address)
             if (!valid() || prefs.loadConfig().allowed(peer.deviceId) and LAN == 0) return null
-            return ResolvedTarget(peer, address, fresh, usb)
+            return ResolvedTarget(peer, address, fresh)
         }
 
-        note("正在探测 USB 和局域网直连")
+        note("正在探测局域网直连")
         val cached = target()
-        val checkUsb = runCatching {
-            java.net.NetworkInterface.getNetworkInterfaces().asSequence().any { UsbLink.isTetherInterface(it.name) && it.isUp }
-        }.getOrDefault(false)
-        // A newly connected cable need not be in the cached Wi-Fi list yet.
-        if (!checkUsb || (cached != null && addresses(config, cached).any(UsbLink::isUsbPeer))) {
-            probe(cached, false)?.let { if (!checkUsb || it.usb) return it }
-        }
+        probe(cached, false)?.let { return it }
         val discovered = if (cached != null && config.allowed(cached.deviceId) and LAN == 0 && config.effectiveVpsEnabled)
             emptyList() else AirClipNet.discoverLanViaUdp(config.token, if (cached == null) 450 else 260)
-        if (discovered.isNotEmpty()) merge(discovered, false)
-        if (checkUsb || discovered.isNotEmpty()) probe(target(), false)?.let { return it }
+        if (discovered.isNotEmpty()) {
+            merge(discovered, false)
+            probe(target(), false)?.let { return it }
+        }
         if (!valid()) return null
-        if (!config.effectiveVpsEnabled) return target()?.let { ResolvedTarget(it, null, false, false) }
+        if (!config.effectiveVpsEnabled) return target()?.let { ResolvedTarget(it, null, false) }
 
         note("正在更新设备在线状态和传输通道设置")
         val policy = java.util.concurrent.FutureTask { Routes.syncServer(prefs) }
@@ -663,7 +629,7 @@ object AirClipClipboardSync {
             addresses(config, chosen) != addresses(config, cached)) {
             probe(chosen, fresh)?.let { return it }
         }
-        return ResolvedTarget(chosen, null, fresh, false)
+        return ResolvedTarget(chosen, null, fresh)
     }
 
     private fun pickTarget(

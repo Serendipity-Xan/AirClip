@@ -61,7 +61,6 @@ class _TransferBannerCard extends StatelessWidget {
   final TransferProgress progress;
 
   String? _routeLabel(String route) => switch (route) {
-        'usb' => 'USB 有线',
         'lan' => '局域网',
         'p2p' => 'P2P',
         'stream' => '公网流式',

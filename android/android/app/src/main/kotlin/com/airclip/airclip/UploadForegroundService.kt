@@ -287,7 +287,6 @@ class UploadForegroundService : Service() {
         }
 
         val routeLabel = when {
-            resolved.usb -> "USB 有线直连"
             lanAddr != null -> "局域网直连"
             config.allowed(target.deviceId) and DIRECT != 0 -> "P2P 直连"
             else -> "公网中转"
@@ -300,7 +299,7 @@ class UploadForegroundService : Service() {
             indeterminate = true
         )
 
-        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider, usb = resolved.usb)
+        val res = Routes.sendSingle(prefs, target, lanAddr, req, streamProvider)
 
         val durationMs = System.currentTimeMillis() - startMs
         if (res.ok) {
@@ -387,8 +386,8 @@ class UploadForegroundService : Service() {
                     sendBatch(metas, tasks, fresh, resolved, startMs)
                     return
                 } catch (e: RouteRejected) {
-                    // Only a refusal before delivery is unambiguous. Never re-plan past USB consent.
-                    if (attempt > 0 || resolved.usb || tasks.any { !it.active }) throw e
+                    // Only a refusal before delivery is unambiguous.
+                    if (attempt > 0 || tasks.any { !it.active }) throw e
                     note("对方通道已更改，正在重新核对设置")
                 }
             }
@@ -416,7 +415,7 @@ class UploadForegroundService : Service() {
         metas: List<UriMeta>, tasks: List<TransferTasks.Job>, config: AirClipConfig,
         resolved: AirClipClipboardSync.ResolvedTarget, startMs: Long
     ) {
-        val (target, initialLanAddr, vpsFresh, usb) = resolved
+        val (target, lanAddr, vpsFresh) = resolved
         tasks.forEach { it.peer = target.name }
         val batchId = tasks.first().batch
         val fileTotal = metas.size
@@ -602,16 +601,17 @@ class UploadForegroundService : Service() {
             notifyBatchProgress(route, routeDisplayName(route), i + 1, job.name)
         }
         val transferredTotal = AtomicLong(0L)
-        var finalMode = if (usb) "usb" else "lan"
+        var finalMode = "lan"
         fun done(i: Int, bytes: Long) {
             tasks[i].finish(true)
             if (tasks[i].state != "done") return
             perItemProgress[i] = bytes
             transferredTotal.addAndGet(bytes)
         }
-        fun sendLocal(address: String, mode: String): Boolean {
+        fun sendLocal(address: String) {
+            val mode = "lan"
             val indices = pending()
-            if (indices.isEmpty()) return true
+            if (indices.isEmpty()) return
             val first = indices.first()
             indices.forEach {
                 tasks[it].route = mode
@@ -636,36 +636,17 @@ class UploadForegroundService : Service() {
             // A parallel request may still complete after another request has failed. Join before falling back.
             runFileWorkers(small, AirClipNet.LAN_BATCH_FILE_CONCURRENCY, ::send)
             large.forEach(::send)
-            if (indices.any { tasks[it].state == "done" }) finalMode = mode
             for ((i, res) in results) {
                 if (!tasks[i].active || res.networkFailure) continue
                 if (res.errorCode == "ROUTE_DISABLED") throw RouteRejected()
                 throw IOException(res.errorMessage ?: "第 ${i + 1} 个文件发送失败")
             }
-            return pending().isEmpty()
         }
 
-        if (initialLanAddr != null && permitted(LAN)) {
-            val finished = sendLocal(initialLanAddr, if (usb) "usb" else "lan")
-            if (!finished && usb) {
-                pending().forEach { tasks[it].note("USB 连接中断，正在查找其他局域网地址") }
-                val other = AirClipClipboardSync.ordinaryLanAfterUsb(config, prefs, target, initialLanAddr)
-                if (other != null && permitted(LAN)) {
-                    resetSpeedWindow()
-                    sendLocal(other, "lan")
-                }
-            }
-        }
+        if (lanAddr != null && permitted(LAN)) sendLocal(lanAddr)
         if (pending().isNotEmpty()) {
             if (!permitted(DIRECT) && !permitted(RELAY)) {
-                throw IOException(if (usb) "USB 连接中断，无可用局域网连接，未启用公网通道" else "局域网不可用，未启用公网通道")
-            }
-            if (usb) {
-                updateProgressNotification("USB 连接已中断", "请在传输任务中确认是否使用公网", 0, 100, true)
-                val first = pending().firstOrNull() ?: return
-                if (!tasks[first].confirmWAN() || !(permitted(DIRECT) || permitted(RELAY))) {
-                    throw IOException("未同意切换公网，已停止本次传输")
-                }
+                throw IOException("局域网不可用，未启用公网通道")
             }
             resetSpeedWindow()
         }
@@ -1081,7 +1062,6 @@ class UploadForegroundService : Service() {
     }
 
     private fun routeDisplayName(route: String): String = when (route) {
-        "usb" -> "USB 有线直连"
         "lan" -> "局域网直连"
         "p2p" -> "P2P 国内直连"
         "stream" -> "公网流式"

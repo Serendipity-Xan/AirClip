@@ -75,6 +75,37 @@ func TestResolveTargetSelectionOrder(t *testing.T) {
 	}
 }
 
+func TestProbeLANReturnsFirstValidReply(t *testing.T) {
+	started := make(chan struct{})
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer slow.Close()
+	fast := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Both requests must be in flight before the valid response is sent.
+		select {
+		case <-started:
+		case <-r.Context().Done():
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.LANPingResponse{OK: true, DeviceID: "phone"})
+	}))
+	defer fast.Close()
+
+	s := New(func() config.Config { return config.Config{Token: "test"} })
+	s.lanProbeTimeout = 3 * time.Second
+	want := fast.Listener.Addr().String()
+	target := protocol.DeviceInfo{
+		DeviceID:  "phone",
+		LANAddrs:  []string{slow.Listener.Addr().String(), want},
+		LANCertFP: lan.CertFingerprintDER(fast.Certificate().Raw),
+	}
+	if got := s.probeLAN(context.Background(), target); got != want {
+		t.Fatalf("probeLAN returned %q, want %q", got, want)
+	}
+}
+
 func TestSenderLANFirstAndSyncSourceHeader(t *testing.T) {
 	const token = "sender-test-token-0123456789abcdef"
 

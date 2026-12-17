@@ -1,5 +1,6 @@
 import 'package:airclip/models/airclip_models.dart';
 import 'package:airclip/pages/dashboard_page.dart';
+import 'package:airclip/widgets/fl_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -10,30 +11,35 @@ void main() {
     'lan_reachable': true,
     'best_lan_addr': '192.168.1.22:18443',
   };
-  const usb = {
-    'device_id': 'usb',
+  const offline = {
+    'device_id': 'offline',
     'name': 'Laptop',
-    'lan_reachable': true,
+    'lan_reachable': false,
     'best_lan_addr': '10.8.5.70:18443',
-    'usb_reachable': true,
   };
-  final stale = {...usb, 'device_id': 'old', 'lan_reachable': false};
 
-  test('Probe counts each reachable peer once and ignores stale USB flags', () {
+  test('Probe counts only reachable LAN peers', () {
     final summary = ProbeSummary.fromMap({
-      'devices': [usb, lan, stale],
+      'devices': [
+        lan,
+        {...lan, 'device_id': 'other'},
+        offline,
+      ],
     });
-    expect(summary.directProbeMessage, '直连探测成功 · USB 有线 1 台 · 局域网 1 台');
-    expect(summary.devices.last.usbReachable, isFalse);
-    final missing = DeviceInfo.fromMap({...usb, 'best_lan_addr': ''});
-    expect(missing.usbReachable, isFalse);
+    expect(summary.directProbeMessage, '直连探测成功 · 局域网 2 台');
+    expect(
+      ProbeSummary.fromMap({
+        'devices': [offline],
+      }).directProbeMessage,
+      isNull,
+    );
     expect(ProbeSummary.fromMap({}).directProbeMessage, isNull);
   });
 
-  testWidgets('Dashboard shows the selected peer’s last successful probe', (
+  testWidgets('Dashboard shows LAN status for the selected peer', (
     tester,
   ) async {
-    final devices = [DeviceInfo.fromMap(lan), DeviceInfo.fromMap(usb)];
+    final devices = [DeviceInfo.fromMap(lan), DeviceInfo.fromMap(offline)];
     Future<void> showPeer(String id) => tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -65,13 +71,12 @@ void main() {
         ),
       ),
     );
-    await showPeer('usb');
-    expect(find.text('USB 有线可用'), findsOneWidget);
-    expect(find.textContaining('USB 网络共享'), findsOneWidget);
-    expect(find.byIcon(Icons.usb_rounded), findsOneWidget);
-    expect(find.textContaining('同 Wi-Fi'), findsNothing);
+    await showPeer('offline');
+    expect(find.text('仅局域网'), findsOneWidget);
+    expect(find.textContaining('同一局域网'), findsOneWidget);
     await showPeer('lan');
-    expect(find.text('USB 有线可用'), findsNothing);
+    expect(find.widgetWithText(StatusPill, '局域网直连'), findsOneWidget);
+    expect(find.byIcon(Icons.lan_rounded), findsOneWidget);
     expect(find.textContaining('本机前台监听'), findsOneWidget);
   });
 }

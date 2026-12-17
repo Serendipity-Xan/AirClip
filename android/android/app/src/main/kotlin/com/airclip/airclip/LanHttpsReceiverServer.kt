@@ -269,7 +269,6 @@ class LanHttpsReceiverServer private constructor(
                 val rawIn = BufferedInputStream(s.inputStream, IO_BUFFER_BYTES)
                 val rawOut = s.outputStream
 
-                val peerAddress = "${s.inetAddress.hostAddress}:${s.port}"
                 // HTTP/1.1 Keep-Alive loop: reuse TLS socket across multiple chunks / requests
                 while (running.get()) {
                     s.soTimeout = 30_000
@@ -354,7 +353,7 @@ class LanHttpsReceiverServer private constructor(
                             onActivity()
                             onTransferStateChange?.invoke(true)
                             try {
-                                handleLanPush(headers, rawIn, rawOut, clientWantsKeepAlive, localRoute(peerAddress))
+                                handleLanPush(headers, rawIn, rawOut, clientWantsKeepAlive)
                             } finally {
                                 onTransferStateChange?.invoke(false)
                                 onActivity()
@@ -364,7 +363,7 @@ class LanHttpsReceiverServer private constructor(
                         method == "POST" && path == "/api/v1/lan/multipart/init" -> {
                             val drained = drainEmptyOrSmallBody(headers, rawIn)
                             onActivity()
-                            handleMultipartInit(headers, rawOut, clientWantsKeepAlive && drained, localRoute(peerAddress))
+                            handleMultipartInit(headers, rawOut, clientWantsKeepAlive && drained)
                         }
 
                         path.startsWith("/api/v1/lan/multipart/") -> {
@@ -416,8 +415,7 @@ class LanHttpsReceiverServer private constructor(
         headers: Map<String, String>,
         rawIn: BufferedInputStream,
         rawOut: OutputStream,
-        clientWantsKeepAlive: Boolean,
-        route: String
+        clientWantsKeepAlive: Boolean
     ): Boolean {
         val fromId = headers["x-airclip-from-id"].orEmpty()
         val fromName = AirClipNet.urlDecodeHeader(headers["x-airclip-from-name"].orEmpty())
@@ -465,7 +463,7 @@ class LanHttpsReceiverServer private constructor(
             filename = filename,
             mimeType = mime,
             size = contentLength ?: declaredSize,
-            mode = route,
+            mode = "lan",
             syncSource = syncSource
         )
 
@@ -476,7 +474,7 @@ class LanHttpsReceiverServer private constructor(
         if (outcome.ok) {
             val resp = JSONObject().apply {
                 put("ok", true)
-                put("mode", route)
+                put("mode", "lan")
                 put("bytes", outcome.bytesReceived)
             }.toString()
             sendJson(rawOut, 200, "OK", resp, keepAlive = canKeepAlive)
@@ -493,8 +491,7 @@ class LanHttpsReceiverServer private constructor(
     private fun handleMultipartInit(
         headers: Map<String, String>,
         rawOut: OutputStream,
-        canKeepAlive: Boolean,
-        route: String
+        canKeepAlive: Boolean
     ): Boolean {
         val kind = headers["x-airclip-kind"].orEmpty().ifBlank { "file" }.lowercase(Locale.ROOT)
         if (kind == "text") {
@@ -572,7 +569,7 @@ class LanHttpsReceiverServer private constructor(
             filename = filename,
             mimeType = mime,
             size = totalSize,
-            mode = route,
+            mode = "lan",
             syncSource = syncSource
         )
 
@@ -613,7 +610,7 @@ class LanHttpsReceiverServer private constructor(
         val resp = JSONObject().apply {
             put("ok", true)
             put("transfer_id", transferId)
-            put("mode", route)
+            put("mode", "lan")
             put("chunk_size", chunkSize)
             put("chunk_count", chunkCount)
         }.toString()

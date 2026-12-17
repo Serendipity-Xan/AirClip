@@ -369,15 +369,6 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// USB tethering is still LAN on the wire and for route admission. Only the
-// task label changes, based on the actual socket peer, never request headers.
-func incomingLANMode(remoteAddr string) string {
-	if IsUSBPeer(remoteAddr) {
-		return protocol.ModeUSB
-	}
-	return protocol.ModeLAN
-}
-
 func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorResponse{OK: false, Code: "METHOD_NOT_ALLOWED", Error: "POST required"})
@@ -399,7 +390,6 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta.Mode = incomingLANMode(r.RemoteAddr)
 	task := transfer.Incoming(meta)
 	written, err := s.ingestor.Ingest(meta, task.Reader(r.Context(), r.Body))
 	task.Finish(err == nil)
@@ -544,7 +534,6 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 
 	transferID := "lanmp_" + randomHex(8)
 	meta.TransferID = transferID
-	meta.Mode = incomingLANMode(r.RemoteAddr)
 	sess := &lanMultipartSession{
 		id:             transferID,
 		meta:           meta,

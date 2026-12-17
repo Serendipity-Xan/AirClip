@@ -36,7 +36,7 @@ type View struct {
 	Sending, RemotePaused               bool
 	Started                             time.Time
 	Note, Fallback                      string
-	Retryable, ConfirmWAN               bool
+	Retryable                           bool
 }
 type Task struct {
 	v                      View
@@ -49,7 +49,6 @@ type Task struct {
 	lastBytes              int64
 	cancel                 context.CancelFunc
 	retry, cleanup         func()
-	choice                 chan bool
 	retrying               bool
 }
 
@@ -279,7 +278,7 @@ func Snapshot() []View {
 		v := t.v
 		v.State = t.local
 		v.RemotePaused = t.remote == Paused && t.live()
-		v.Retryable, v.ConfirmWAN = t.retry != nil && !t.retrying, t.choice != nil && t.live()
+		v.Retryable = t.retry != nil && !t.retrying
 		if t.live() || t.local == Failed {
 			active = true
 		}

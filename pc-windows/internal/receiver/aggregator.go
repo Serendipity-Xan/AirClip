@@ -25,7 +25,7 @@ type DeliveryEvent struct {
 	BatchID        string
 	FromDeviceID   string
 	FromDeviceName string
-	Mode           string // "lan" | "usb" | "p2p" | "stream" | "offline"
+	Mode           string // "lan" | "p2p" | "stream" | "offline"
 	SyncSource     string // "share" | "clipboard"
 	Count          int
 	Kind           string // "text" | "image" | "video" | "file" | "mixed"
@@ -437,8 +437,6 @@ func FormatNotification(ev DeliveryEvent) (title, body string) {
 	switch ev.Mode {
 	case protocol.ModeLAN:
 		route = "局域网直连"
-	case protocol.ModeUSB:
-		route = "USB 有线"
 	case protocol.ModeP2P:
 		route = "P2P 国内直连"
 	case protocol.ModeOffline:

@@ -52,14 +52,6 @@ func desktopPeers(c config.Config, peers []protocol.DeviceInfo) []protocol.Devic
 	return peers
 }
 
-func markUSBDevices(rows []objectMap, peers []protocol.DeviceInfo, matches func(string) bool) {
-	for i, p := range peers {
-		if p.LANFound && slices.ContainsFunc(p.LANAddrs, matches) {
-			rows[i]["presence"] = "已发现 USB 地址"
-		}
-	}
-}
-
 func desktopDevices(c config.Config, peers []protocol.DeviceInfo) []objectMap {
 	rows := make([]objectMap, 0, len(peers))
 	for _, p := range desktopPeers(c, peers) {

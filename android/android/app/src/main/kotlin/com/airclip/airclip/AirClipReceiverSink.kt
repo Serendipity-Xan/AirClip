@@ -55,7 +55,7 @@ object AirClipReceiverSink {
         val filename: String,
         val mimeType: String,
         val size: Long,
-        val mode: String, // "lan" | "usb" | "p2p" | "stream" | "offline"
+        val mode: String, // "lan" | "p2p" | "stream" | "offline"
         val syncSource: String // "share" | "clipboard"
     )
 
@@ -806,7 +806,6 @@ object AirClipReceiverSink {
 
     private fun routeDisplayName(route: String): String = when (route) {
         "lan" -> "局域网直连"
-        "usb" -> "USB 有线"
         "p2p" -> "P2P 国内直连"
         "stream" -> "公网流式"
         "offline" -> "离线暂存"

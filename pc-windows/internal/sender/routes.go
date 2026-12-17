@@ -70,20 +70,19 @@ func (s *Sender) exchangeRoute(ctx context.Context, cfg config.Config, peer prot
 
 // Keep a successful ping even if an older peer doesn't implement route sync.
 // Limit the optional server round trip so an unavailable server cannot stall LAN.
-func (s *Sender) prepareRoute(ctx context.Context, cfg config.Config, target *protocol.DeviceInfo) (string, bool) {
+func (s *Sender) prepareRoute(ctx context.Context, cfg config.Config, target *protocol.DeviceInfo) string {
 	policy := cfg.Routes[target.DeviceID]
 	if target.LANCertFP == "" {
 		target.LANCertFP = policy.Fingerprint
 	}
 	var addr string
-	var usb bool
 	// Control-plane exchange can enable LAN even if a stale local mask forbids file traffic.
 	if s.store != nil || cfg.Allowed(target.DeviceID)&config.Local != 0 {
 		if policy.Address != "" {
 			// Probe saved and discovered addresses in the same timeout window.
 			target.LANAddrs = append(append([]string(nil), target.LANAddrs...), policy.Address)
 		}
-		addr, usb = s.probeLANRoute(ctx, *target)
+		addr = s.probeLAN(ctx, *target)
 	}
 	if s.store != nil && (addr == "" || !s.exchangeRoute(ctx, cfg, *target, addr)) && cfg.ServerURL != "" {
 		s.store.PeerPolicy(target.DeviceID)
@@ -91,7 +90,7 @@ func (s *Sender) prepareRoute(ctx context.Context, cfg config.Config, target *pr
 		defer cancel()
 		_ = s.store.SyncRoutes(syncCtx)
 	}
-	return addr, usb
+	return addr
 }
 
 func routeRejected(err error) bool {

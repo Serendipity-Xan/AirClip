@@ -35,7 +35,6 @@ const (
 	KindText  = "text"
 
 	ModeLAN     = "lan"
-	ModeUSB     = "usb"
 	ModeP2P     = "p2p"
 	ModeStream  = "stream"
 	ModeOffline = "offline"

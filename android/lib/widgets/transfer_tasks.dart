@@ -13,71 +13,6 @@ String _bytes(int n) => n >= 1048576
     : '$n B';
 
 bool _live(_Row row) => row['state'] == 'running' || row['state'] == 'paused';
-bool _needsConsent(_Row row) => (row['wanRequest'] as int? ?? 0) > 0;
-const _wanWarning = 'USB 有线连接已断开。改用公网可能消耗移动流量，也可能通过服务器中转。';
-
-Future<void> _answerWan(_Row row, bool allow) async {
-  try {
-    await _bridge.invokeMethod('controlTransfers', {
-      'ids': [row['id']],
-      'state': allow ? 'allowWan' : 'denyWan',
-      'wanRequest': row['wanRequest'],
-    });
-  } on PlatformException {
-    // A still-pending request is presented again after the next snapshot.
-  } on MissingPluginException {
-    // Native timeout defaults to rejection even if the bridge disconnects.
-  }
-}
-
-/// The app polls tasks even when the transfer page isn't open.
-class WanConfirmation {
-  DialogRoute<bool>? _dialog;
-  int? _request;
-
-  void update(NavigatorState? navigator, List<Map<Object?, Object?>> rows) {
-    if (navigator == null) return;
-    final pending = rows.where(_needsConsent);
-    final dialog = _dialog;
-    if (dialog != null) {
-      if (!pending.any((row) => row['wanRequest'] == _request) &&
-          dialog.isActive) {
-        navigator.removeRoute(dialog);
-      }
-      return;
-    }
-    final row = pending.firstOrNull;
-    if (row == null) return;
-    _request = row['wanRequest'] as int;
-    final route = DialogRoute<bool>(
-      context: navigator.context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('改用公网继续传输？'),
-        scrollable: true,
-        content: Text(
-          '${row['peer']} · ${row['name']}\n\n$_wanWarning\n两分钟内未确认将拒绝切换。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('拒绝'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('同意使用公网'),
-          ),
-        ],
-      ),
-    );
-    _dialog = route;
-    navigator.push(route).then((allow) async {
-      await _answerWan(row, allow == true);
-      _dialog = null;
-      _request = null;
-    });
-  }
-}
 
 class TransferTasks extends StatefulWidget {
   const TransferTasks({super.key, this.batch, this.sending});
@@ -318,8 +253,7 @@ class _TransferTasksState extends State<TransferTasks>
       final active = unfinished.where(_live).toList();
       final failed = unfinished.where((v) => v['state'] == 'failed').toList();
       final retryable = failed.any((v) => v['canRetry'] == true);
-      final pending = active.where(_needsConsent).firstOrNull;
-      final primary = pending ?? active.firstOrNull ?? unfinished.first;
+      final primary = active.firstOrNull ?? unfinished.first;
       final error = failed.firstOrNull?['error'] as String? ?? '';
       final fallback = primary['fallback'] as String? ?? '';
       final note = primary['note'] as String? ?? '';
@@ -336,9 +270,7 @@ class _TransferTasksState extends State<TransferTasks>
       final size = sum('size'), bytes = sum('bytes'), speed = sum('speed');
       final percent = size > 0 ? (bytes / size).clamp(0.0, 1.0) : null;
       final direction = first['sending'] == true ? '发往' : '来自';
-      final status = pending != null
-          ? '等待公网确认'
-          : active.isEmpty && failed.isNotEmpty
+      final status = active.isEmpty && failed.isNotEmpty
           ? '传输失败'
           : active.isEmpty
           ? '正在重试'
@@ -487,7 +419,6 @@ class _TransferTasksState extends State<TransferTasks>
                         const SizedBox(height: 8),
                         Text(
                           '$direction ${first['peer']} · ${switch (primary['route']) {
-                            'usb' => 'USB 有线',
                             'lan' => '局域网直连',
                             'p2p' => 'P2P 直连',
                             'stream' || 'relay' => '公网中转',
@@ -502,17 +433,12 @@ class _TransferTasksState extends State<TransferTasks>
                         LinearProgressIndicator(
                           value:
                               percent ??
-                              (active.isEmpty ||
-                                      pending != null ||
-                                      paused ||
-                                      remote
-                                  ? 0
-                                  : null),
+                              (active.isEmpty || paused || remote ? 0 : null),
                           borderRadius: BorderRadius.circular(8),
                           minHeight: 4,
                           color: active.isEmpty && failed.isNotEmpty
                               ? scheme.error
-                              : paused || remote || pending != null
+                              : paused || remote
                               ? Colors.orange
                               : scheme.primary,
                         ),
@@ -523,27 +449,6 @@ class _TransferTasksState extends State<TransferTasks>
                         ),
                         if (note.isNotEmpty && _live(primary)) Text(note),
                         if (fallback.isNotEmpty) Text('回退原因 · $fallback'),
-                        if (pending != null) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            batch
-                                ? '${pending['name']}\n$_wanWarning'
-                                : _wanWarning,
-                          ),
-                          Wrap(
-                            spacing: 8,
-                            children: [
-                              TextButton(
-                                onPressed: () => _answerWan(pending, false),
-                                child: const Text('拒绝'),
-                              ),
-                              FilledButton(
-                                onPressed: () => _answerWan(pending, true),
-                                child: const Text('同意使用公网'),
-                              ),
-                            ],
-                          ),
-                        ],
                         if (failed.isNotEmpty) ...[
                           const SizedBox(height: 8),
                           Text(

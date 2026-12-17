@@ -14,12 +14,8 @@ data class DeviceInfo(
     val lastSeen: Long,
     val lanReachable: Boolean = false,
     val lanLatencyMs: Long = -1L,
-    val bestLanAddr: String = "",
-    val bestLanUsb: Boolean = false
+    val bestLanAddr: String = ""
 ) {
-    // Snapshot of the successful probe only. Transfers select and verify their own route.
-    private val usbReachable get() = lanReachable && bestLanAddr.isNotBlank() && bestLanUsb
-
     fun toJson(): JSONObject = JSONObject().apply {
         put("device_id", deviceId)
         put("name", name)
@@ -31,7 +27,6 @@ data class DeviceInfo(
         put("lan_reachable", lanReachable)
         put("lan_latency_ms", lanLatencyMs)
         put("best_lan_addr", bestLanAddr)
-        put("usb_reachable", usbReachable)
     }
 
     fun toMap(): Map<String, Any?> = mapOf(
@@ -44,8 +39,7 @@ data class DeviceInfo(
         "last_seen" to lastSeen,
         "lan_reachable" to lanReachable,
         "lan_latency_ms" to lanLatencyMs,
-        "best_lan_addr" to bestLanAddr,
-        "usb_reachable" to usbReachable
+        "best_lan_addr" to bestLanAddr
     )
 
     companion object {
@@ -68,8 +62,7 @@ data class DeviceInfo(
                 lastSeen = obj.optLong("last_seen", 0L),
                 lanReachable = obj.optBoolean("lan_reachable", false),
                 lanLatencyMs = obj.optLong("lan_latency_ms", -1L),
-                bestLanAddr = obj.optString("best_lan_addr", "").trim(),
-                bestLanUsb = obj.optBoolean("usb_reachable", false)
+                bestLanAddr = obj.optString("best_lan_addr", "").trim()
             )
         }
     }

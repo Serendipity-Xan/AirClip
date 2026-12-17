@@ -58,8 +58,7 @@ data class LanProbeResult(
     val addr: String,
     val latencyMs: Long,
     val deviceId: String,
-    val name: String,
-    val usb: Boolean = false
+    val name: String
 )
 
 data class PushItemRequest(
@@ -357,7 +356,6 @@ object AirClipNet {
 
     fun collectLocalLanIpv4Addresses(): List<String> {
         val result = LinkedHashSet<String>()
-        val usb = mutableSetOf<String>()
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
             while (interfaces != null && interfaces.hasMoreElements()) {
@@ -374,7 +372,6 @@ object AirClipNet {
                         val ip = addr.hostAddress?.trim().orEmpty()
                         if (ip.isNotEmpty() && addr.isSiteLocalAddress) {
                             result.add(ip)
-                            if (UsbLink.isTetherInterface(name)) usb.add(ip)
                         }
                     }
                 }
@@ -382,8 +379,7 @@ object AirClipNet {
         } catch (_: Exception) {
         }
         return result.sortedWith(
-            compareByDescending<String> { it in usb }
-                .thenByDescending { it.startsWith("192.168.") }
+            compareByDescending<String> { it.startsWith("192.168.") }
                 .thenByDescending { it.startsWith("10.") }
                 .thenBy { it }
         )
@@ -597,33 +593,39 @@ object AirClipNet {
             return null
         }
 
-        val order = UsbLink.ProbeOrder<LanProbeResult>(uniqueAddrs)
+        return firstSuccessfulLanProbe(uniqueAddrs, timeoutMs) { addr ->
+            probeSingleLanAddress(addr, pinned, token, expectedDeviceId, timeoutMs)
+        }
+    }
+
+    internal fun firstSuccessfulLanProbe(
+        uniqueAddrs: List<String>,
+        timeoutMs: Int,
+        probe: (String) -> LanProbeResult?
+    ): LanProbeResult? {
+        if (uniqueAddrs.isEmpty()) return null
         val poolSize = uniqueAddrs.size.coerceAtMost(8)
         val executor = Executors.newFixedThreadPool(poolSize)
         val completion = ExecutorCompletionService<LanProbeResult?>(executor)
         try {
-            val futures = order.ordered.associateBy { addr ->
-                completion.submit(Callable {
-                    probeSingleLanAddress(addr, pinned, token, expectedDeviceId, timeoutMs)
-                })
-            }
+            val futures = uniqueAddrs.map { addr -> completion.submit(Callable { probe(addr) }) }
 
             val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong() + 180L)
             repeat(futures.size) {
                 val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
-                if (remainingMs <= 0L) return order.fallback
-                val done = completion.poll(remainingMs, TimeUnit.MILLISECONDS) ?: return order.fallback
+                if (remainingMs <= 0L) return null
+                val done = completion.poll(remainingMs, TimeUnit.MILLISECONDS) ?: return null
                 val result = try {
                     done.get()
                 } catch (_: Exception) {
                     null
                 }
-                order.completed(futures.getValue(done), result) { it.copy(usb = true) }?.let { selected ->
-                    futures.keys.forEach { it.cancel(true) }
-                    return selected
+                if (result != null) {
+                    futures.forEach { it.cancel(true) }
+                    return result
                 }
             }
-            return order.fallback
+            return null
         } finally {
             executor.shutdownNow()
         }
@@ -748,15 +750,11 @@ object AirClipNet {
         } finally {
             socket?.close()
         }
-        return discovered.values.map { device ->
-            val (usb, other) = device.lanAddrs.partition(UsbLink::isUsbPeer)
-            device.copy(lanAddrs = usb + other)
-        }
+        return discovered.values.toList()
     }
 
     private fun collectBroadcastAddresses(): List<InetAddress> {
         val result = LinkedHashSet<InetAddress>()
-        val usb = LinkedHashSet<InetAddress>()
         try {
             result.add(InetAddress.getByName("255.255.255.255"))
         } catch (_: Exception) {
@@ -769,13 +767,13 @@ object AirClipNet {
                 for (ia in iface.interfaceAddresses) {
                     val bcast = ia.broadcast
                     if (bcast is Inet4Address) {
-                        if (UsbLink.isTetherInterface(iface.name)) usb.add(bcast) else result.add(bcast)
+                        result.add(bcast)
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return (usb + result).toList()
+        return result.toList()
     }
 
     fun probeAndRefreshAll(prefs: AirClipPrefs): RefreshSummary {
@@ -855,8 +853,7 @@ object AirClipNet {
                 )
             } else {
                 val manual = config.manual(dev.deviceId)
-                val usbManual = UsbLink.isUsbPeer(manual)
-                val candidateAddrs = if (usbManual) (dev.lanAddrs + manual).distinct() else dev.lanAddrs - manual
+                val candidateAddrs = dev.lanAddrs - manual
 
                 val lanProbe = if (candidateAddrs.isNotEmpty() && dev.lanCertFp.length == 64 && config.token.isNotBlank()) {
                     probeLanAddresses(
@@ -870,7 +867,7 @@ object AirClipNet {
                     null
                 }
 
-                val result = if (lanProbe == null && !usbManual && manual.isNotBlank()) {
+                val result = if (lanProbe == null && manual.isNotBlank()) {
                     probeLanAddresses(listOf(manual), dev.lanCertFp, config.token, dev.deviceId, config.lanProbeTimeoutMs)
                 } else lanProbe
                 if (result != null) {
@@ -879,8 +876,7 @@ object AirClipNet {
                         lanReachable = true,
                         lanLatencyMs = result.latencyMs,
                         lanAddrs = dev.lanAddrs.sortedByDescending { it == result.addr },
-                        bestLanAddr = result.addr,
-                        bestLanUsb = result.usb
+                        bestLanAddr = result.addr
                     )
                 } else {
                     dev.copy(

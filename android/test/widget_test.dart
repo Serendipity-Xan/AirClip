@@ -320,12 +320,17 @@ void main() {
       );
       final width = tester.getSize(subpage).width;
       final initialX = tester.getTopLeft(subpage).dx;
-      expect(initialX, inExclusiveRange(0, width * 0.1));
-      // The short entrance keeps moving without a long tail at the left edge.
+      // At 80 ms more than half the slide should still be ahead of us.
+      expect(initialX, inExclusiveRange(width * 0.04, width * 0.08));
       await tester.pump(const Duration(milliseconds: 80));
       expect(tester.getTopLeft(subpage).dx, inExclusiveRange(0, initialX));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.getTopLeft(subpage).dx, inExclusiveRange(0, width * 0.02));
       expect(
-        find.ancestor(of: subpage, matching: find.byType(DecoratedBoxTransition)),
+        find.ancestor(
+          of: subpage,
+          matching: find.byType(DecoratedBoxTransition),
+        ),
         findsNothing,
       );
       await tester.pumpAndSettle();
@@ -460,9 +465,18 @@ void main() {
     expect(find.text('120'), findsOneWidget);
     expect(find.text('120'), findsOneWidget);
 
-    // Pop back smoothly with back button
+    // A button pop should glide back even after the old 220 ms cutoff.
+    final page = find.ancestor(
+      of: find.byType(BackButton),
+      matching: find.byType(Scaffold),
+    );
     await tester.tap(find.byType(BackButton));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    final width = tester.getSize(page).width;
+    expect(tester.getTopLeft(page).dx, inExclusiveRange(0, width * 0.08));
     await tester.pumpAndSettle();
+    expect(page, findsNothing);
     expect(find.text('设置'), findsOneWidget);
   });
 }

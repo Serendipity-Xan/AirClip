@@ -11,8 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -110,8 +108,7 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 		}
 	}()
 
-	initialUSB := currentUSBNetwork()
-	for _, target := range discoveryTargetAddrs(port, initialUSB) {
+	for _, target := range discoveryTargetAddrs(port) {
 		_, _ = conn.WriteTo(packet, target)
 	}
 
@@ -173,17 +170,9 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 		}
 	}
 
-	// Recheck after the receive window: the cable may have been unplugged.
 	out := make([]protocol.DeviceInfo, 0, len(peersByID))
-	var usb usbNetwork
-	if len(peersByID) > 0 {
-		usb = currentUSBNetwork()
-	}
 	for _, p := range peersByID {
-		p.LANAddrs = usb.preferPeers(p.LANAddrs, initialUSB)
-		if len(p.LANAddrs) != 0 {
-			out = append(out, *p)
-		}
+		out = append(out, *p)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].DeviceID < out[j].DeviceID
@@ -191,24 +180,7 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 	return out
 }
 
-func (usb usbNetwork) preferPeers(addrs []string, initial usbNetwork) []string {
-	if len(initial.peers) != 0 {
-		addrs = slices.DeleteFunc(addrs, func(addr string) bool {
-			ap, _ := netip.ParseAddrPort(addr)
-			return initial.peers[ap.Addr()] && !usb.peers[ap.Addr()]
-		})
-	}
-	if len(usb.peers) != 0 && len(addrs) > 1 {
-		sort.SliceStable(addrs, func(i, j int) bool {
-			a, _ := netip.ParseAddrPort(addrs[i])
-			b, _ := netip.ParseAddrPort(addrs[j])
-			return usb.peers[a.Addr()] && !usb.peers[b.Addr()]
-		})
-	}
-	return addrs
-}
-
-func discoveryTargetAddrs(port int, usb usbNetwork) []*net.UDPAddr {
+func discoveryTargetAddrs(port int) []*net.UDPAddr {
 	seen := make(map[string]struct{})
 	var out []*net.UDPAddr
 	addIP := func(ip net.IP) {
@@ -224,11 +196,6 @@ func discoveryTargetAddrs(port int, usb usbNetwork) []*net.UDPAddr {
 		out = append(out, &net.UDPAddr{IP: append(net.IP(nil), ip4...), Port: port})
 	}
 
-	// Some tethering stacks suppress broadcast. Probe only confirmed USB
-	// endpoints directly, keeping the same authenticated discovery exchange.
-	for peer := range usb.peers {
-		addIP(peer.AsSlice())
-	}
 	addIP(net.IPv4bcast)
 
 	if ifaces, err := net.Interfaces(); err == nil {
@@ -236,7 +203,7 @@ func discoveryTargetAddrs(port int, usb usbNetwork) []*net.UDPAddr {
 			if iface.Flags&net.FlagUp == 0 ||
 				iface.Flags&net.FlagLoopback != 0 ||
 				iface.Flags&net.FlagPointToPoint != 0 ||
-				(!usb.interfaces[iface.Index] && isVirtualAdapterName(iface.Name)) {
+				isVirtualAdapterName(iface.Name) {
 				continue
 			}
 			addrs, err := iface.Addrs()

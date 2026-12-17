@@ -645,8 +645,7 @@ object ForegroundReceiverManager {
                     lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() },
                     lanReachable = if (cfg.effectiveLanEnabled) (prev?.lanReachable ?: false) else false,
                     lanLatencyMs = if (cfg.effectiveLanEnabled) (prev?.lanLatencyMs ?: -1L) else -1L,
-                    bestLanAddr = if (cfg.effectiveLanEnabled) prev?.bestLanAddr.orEmpty() else "",
-                    bestLanUsb = cfg.effectiveLanEnabled && prev?.bestLanUsb == true
+                    bestLanAddr = if (cfg.effectiveLanEnabled) prev?.bestLanAddr.orEmpty() else ""
                 )
             )
         }

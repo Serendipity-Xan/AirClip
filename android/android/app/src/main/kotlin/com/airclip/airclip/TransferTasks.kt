@@ -17,9 +17,8 @@ import org.json.JSONObject
 object TransferTasks {
     private val rows = ConcurrentHashMap<String, Job>()
     private val workers = Executors.newScheduledThreadPool(3)
-    // A retry can block on I/O or consent. Keep control polling independent.
+    // A retry can block on I/O. Keep control polling independent.
     private val retries = Executors.newFixedThreadPool(3)
-    private val requests = java.util.concurrent.atomic.AtomicLong()
     private var receiverContext: Context? = null
     class Job(val batch:String, val index:Int, val total:Int, val name:String, @Volatile var peer:String, val size:Long, val sending:Boolean) {
         val id = "$batch:$index"
@@ -45,8 +44,6 @@ object TransferTasks {
         private var failure = ""
         private var retryAction: (() -> Unit)? = null
         private var cleanup: (() -> Unit)? = null
-        private var wanRequest = 0L
-        private var wanAnswer: Boolean? = null
 
         fun note(message: String) { this.message = message }
         fun fallback(reason: String) { fallbackReason = reason }
@@ -55,34 +52,6 @@ object TransferTasks {
             previous = bytes
             speed = 0L
             mark = System.currentTimeMillis()
-        }
-
-        /** Called on the transfer worker. Consent only applies to this specific request. */
-        fun confirmWAN(): Boolean = confirmWAN(120_000L)
-        internal fun confirmWAN(timeoutMs: Long): Boolean = synchronized(lock) {
-            if (!active || wanRequest != 0L) return false
-            wanRequest = requests.incrementAndGet()
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-            try {
-                while (active && wanAnswer == null) {
-                    val left = deadline - System.nanoTime()
-                    if (left <= 0L) return false
-                    TimeUnit.NANOSECONDS.timedWait(lock, left)
-                }
-                active && wanAnswer == true && System.nanoTime() < deadline
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            } finally {
-                wanRequest = 0L
-                wanAnswer = null
-            }
-        }
-        fun answerWAN(request: Long, allow: Boolean) = synchronized(lock) {
-            if (active && request > 0 && request == wanRequest && wanAnswer == null) {
-                wanAnswer = allow
-                lock.notifyAll()
-            }
         }
 
         fun retryCleanup(clean: () -> Unit) {
@@ -218,10 +187,9 @@ object TransferTasks {
                 "id" to id, "batch" to batch, "index" to index, "total" to total,
                 "name" to name, "peer" to peer, "sending" to sending, "size" to size,
                 "bytes" to bytes, "route" to route, "state" to state, "remote" to (remote == "paused"),
-                "speed" to if (state == "running" && remote != "paused" && wanRequest == 0L) speed else 0L,
+                "speed" to if (state == "running" && remote != "paused") speed else 0L,
                 "note" to message, "fallback" to fallbackReason, "error" to failure,
-                "canRetry" to (state == "failed" && retryAction != null),
-                "wanRequest" to if (active && wanAnswer == null) wanRequest else 0L
+                "canRetry" to (state == "failed" && retryAction != null)
             )
         }
     }
@@ -240,7 +208,7 @@ object TransferTasks {
         val job=add(Job(meta.batchId,meta.batchIndex,meta.batchTotal,meta.filename,meta.fromDeviceName,meta.size,false))
         job.route=meta.mode
         if(context!=null && meta.kind!="text") {
-            if(meta.mode!="lan" && meta.mode!="usb") {
+            if(meta.mode!="lan") {
                 val prefs = AirClipPrefs(context)
                 val cfg = prefs.loadConfig()
                 val server = cfg.normalizedServerUrl()
@@ -271,12 +239,11 @@ object TransferTasks {
             it.action(state,true)
         }
     }
-    fun action(ids: List<String>, state: String, whole: Boolean = false, request: Long = 0L) {
+    fun action(ids: List<String>, state: String, whole: Boolean = false) {
         val command = "${System.currentTimeMillis()}/$state"
         ids.forEach { id ->
             val job = rows[id] ?: return@forEach
             when (state) {
-                "allowWan", "denyWan" -> job.answerWAN(request, state == "allowWan")
                 "retry" -> job.retry()
                 "dismiss" -> job.dismiss()
                 "running", "paused", "cancelled" -> {

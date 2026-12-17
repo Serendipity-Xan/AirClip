@@ -19,7 +19,7 @@
     lan: true, online: true, available: true, presence: '局域网在线', source: 'pc-f882a1'};
   const snapshot = {
     name: '工作室电脑', id: 'pc-f882a1', target: phone.id, theme: 'dark', version: 1,
-    server: 'https://clip.example.invalid', online: true, disconnect: false, usbTethered: false,
+    server: 'https://clip.example.invalid', online: true, disconnect: false,
     dir: 'D:\\Downloads\\AirClip', configPath: 'D:\\AirClip\\config.json',
     filesKey: 'Ctrl+Alt+S', clipboardKey: 'Ctrl+Alt+V', dragKey: 'Alt+MouseLeft', dragEnabled: true,
     atomic: true, bitmap: false, lanOnly: false, lanPort: 18443, cacheDays: 7, cacheMB: 2048, relayThreads: 4,
@@ -33,16 +33,14 @@
   const history = Array.from({length: 16}, (_, i) => ({
     Name: names[i % names.length], Peer: i % 5 ? phone.name : '阅读平板', Size: (i + 1) * 395134,
     Sending: i % 2 === 0, At: new Date(start - (i < 10 ? 86400000 : 0) - (16 - i) * 243000).toISOString(),
-    Route: ['p2p', 'usb', 'lan', 'lan', 'usb', 'stream', 'stream', 'p2p'][i % 8],
+    Route: ['p2p', 'offline', 'lan', 'lan', 'relay', 'stream', 'stream', 'p2p'][i % 8],
     Fallback: i === 13 ? 'P2P 连接超时，已切换到公网中转' : '',
   }));
-  let rect, targetID, captionDark, deviceProbes = 0;
+  let rect, targetID, captionDark;
   window.airclip = async (key, q) => {
     check(key === 'test', 'unexpected bridge key');
     switch (q.action) {
-      case 'snapshot':
-        if (q.state === 'devices') deviceProbes++;
-        return structuredClone(snapshot);
+      case 'snapshot': return structuredClone(snapshot);
       case 'history': return {list: structuredClone(history), version: snapshot.version};
       case 'rect': rect = q.rect; targetID = q.id; return;
       case 'theme': captionDark = q.flag; return;
@@ -176,15 +174,15 @@
       await click('confirm', {action: 'device', state: 'sync', id: pad.id, mask: 2});
       check(!find('dialog[open]') && s.devices[1].mask === 2, 'channel choice not applied');
 
-      scene = 'WAN decisions and retry';
-      snapshot.tasks = [job('usbA', {ConfirmWAN: true}), job('usbB', {ConfirmWAN: true}),
-        job('interrupted', {State: 'failed', Retryable: true})];
+      scene = 'dismiss and retry';
+      snapshot.tasks = [job('stopped', {State: 'failed'}), job('interrupted', {State: 'failed', Retryable: true})];
       await poll();
       show(1, 0);
-      for (const [state, id] of [['allowWAN','usbA'], ['denyWAN','usbB'], ['retry','interrupted']]) {
-        await click(state, {action: 'resolve', state, id});
-        check(!find(`[data-job="${id}"]`), `stale decision ${id}`);
-      }
+      await click('dismiss');
+      await click('confirm', {action: 'resolve', state: 'dismiss', id: 'stopped'});
+      check(!find('[data-job="stopped"]'), 'dismissed task still visible');
+      await click('retry', {action: 'resolve', state: 'retry', id: 'interrupted'});
+      check(!find('[data-job="interrupted"]'), 'retried task still visible');
 
       scene = 'batch and individual controls';
       snapshot.tasks = [job('a:0',{Total: 3}), job('a:1'), job('a:2',{State: 'done'}), job('b:0')];
@@ -263,7 +261,6 @@
     await shot('06-pending', 1, '资料归档.zip');
     show(2);
     await poll();
-    check(deviceProbes > 0, 'device page did not request USB status');
     await shot('07-devices', 2, phone.name);
     show(3);
     await shot('08-settings', 3);

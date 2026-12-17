@@ -80,30 +80,6 @@ class TransferTasksTest {
         } finally { TransferTasks.action(listOf(task.id), "dismiss") }
     }
 
-    @Test fun wanRequiresCurrentExplicitConsent() {
-        val task = job("wan")
-        val pool = Executors.newSingleThreadExecutor()
-        fun request() = task.map()["wanRequest"] as Long
-        try {
-            assertFalse(task.confirmWAN(1))
-            val first = pool.submit<Boolean> { task.confirmWAN() }
-            waitUntil { request() > 0 }
-            val stale = request()
-            TransferTasks.action(listOf(task.id), "denyWan", request = stale)
-            assertFalse(first.get(2, TimeUnit.SECONDS))
-            val second = pool.submit<Boolean> { task.confirmWAN() }
-            waitUntil { request() > 0 }
-            TransferTasks.action(listOf(task.id), "allowWan", request = stale)
-            assertTrue(request() > stale)
-            TransferTasks.action(listOf(task.id), "allowWan", request = request())
-            assertTrue(second.get(2, TimeUnit.SECONDS))
-            val last = pool.submit<Boolean> { task.confirmWAN() }
-            waitUntil { request() > 0 }
-            task.action("cancelled")
-            assertFalse(last.get(2, TimeUnit.SECONDS))
-        } finally { task.finish(true); pool.shutdownNow() }
-    }
-
     @Test fun pauseExitsWhenServerBecomesUnavailable() {
         val task = job("disconnect")
         val pool = Executors.newSingleThreadExecutor()

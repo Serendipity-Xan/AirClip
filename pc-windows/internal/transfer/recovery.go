@@ -1,10 +1,6 @@
 package transfer
 
-import (
-	"context"
-	"errors"
-	"time"
-)
+import "errors"
 
 func (t *Task) Note(message string) {
 	registry.Lock()
@@ -40,56 +36,12 @@ func (t *Task) fail(reason string, retry func()) {
 	t.signal()
 }
 
-// ConfirmWAN is deliberately separate from remote pause/resume commands.
-// Only a decision made on the sending desktop can allow this transition.
-func (t *Task) ConfirmWAN(ctx context.Context) bool {
-	registry.Lock()
-	if !t.live() || t.choice != nil || !t.v.Sending {
-		registry.Unlock()
-		return false
-	}
-	choice := make(chan bool, 1)
-	t.choice = choice
-	registry.Unlock()
-	defer func() { registry.Lock(); t.choice = nil; registry.Unlock() }()
-	timer := time.NewTimer(2 * time.Minute)
-	defer timer.Stop()
-	for {
-		registry.Lock()
-		live, change := t.live(), t.changed
-		registry.Unlock()
-		if !live {
-			return false
-		}
-		select {
-		case yes := <-choice:
-			return yes && ctx.Err() == nil && t.State() != Cancelled
-		case <-timer.C:
-			return false
-		case <-ctx.Done():
-			return false
-		case <-change:
-		}
-	}
-}
-
 func Resolve(id, action string) error {
 	registry.Lock()
 	defer registry.Unlock()
 	t := registry.tasks[id]
 	stale := errors.New("任务状态已变化，请刷新后再试")
-	if t == nil || t.retrying {
-		return stale
-	}
-	if t.live() && t.choice != nil && (action == "allowWAN" || action == "denyWAN") {
-		select {
-		case t.choice <- action == "allowWAN":
-			return nil
-		default:
-			return stale
-		}
-	}
-	if t.local != Failed {
+	if t == nil || t.retrying || t.local != Failed {
 		return stale
 	}
 	switch action {

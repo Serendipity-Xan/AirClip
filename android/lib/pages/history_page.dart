@@ -198,23 +198,12 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 
   Widget _buildRouteSummaryBar(List<TransferRecord> items) {
-    final usbCount = items.where((r) => r.route == 'usb').length;
     final lanCount = items.where((r) => r.route == 'lan').length;
     final p2pCount = items.where((r) => r.route == 'p2p').length;
     final streamCount = items.where((r) => r.route == 'stream').length;
     final offlineCount = items.where((r) => r.route == 'offline').length;
 
     final pills = <Widget>[];
-    if (usbCount > 0) {
-      pills.add(
-        StatusPill(
-          label: 'USB 有线 $usbCount',
-          color: AirClipTheme.lanGreen,
-          icon: Icons.usb_rounded,
-          compact: true,
-        ),
-      );
-    }
     if (lanCount > 0) {
       pills.add(
         StatusPill(
@@ -361,13 +350,16 @@ class _HistoryItemCard extends StatelessWidget {
   final ValueChanged<String> onCopyText;
   final void Function(String uri, String kind, String filename) onOpenUri;
 
-  (String, Color, IconData) _routeMeta() => switch (record.route) {
-    'usb' => ('USB 有线', AirClipTheme.lanGreen, Icons.usb_rounded),
-    'lan' => ('局域网直连', AirClipTheme.lanGreen, Icons.wifi_rounded),
-    'p2p' => ('P2P 国内直连', AirClipTheme.p2pTeal, Icons.bolt_rounded),
-    'stream' => ('公网流式', AirClipTheme.relayBlue, Icons.cloud_done_rounded),
-    'offline' => ('离线暂存', AirClipTheme.offlineAmber, Icons.inventory_2_rounded),
-    _ => ('失败', AirClipTheme.errorRed, Icons.error_outline_rounded),
+  (Color, IconData) _routeMeta() => switch (record.route) {
+    'lan' => (AirClipTheme.lanGreen, Icons.wifi_rounded),
+    'p2p' => (AirClipTheme.p2pTeal, Icons.bolt_rounded),
+    'stream' => (AirClipTheme.relayBlue, Icons.cloud_done_rounded),
+    'offline' => (AirClipTheme.offlineAmber, Icons.inventory_2_rounded),
+    _ when record.route != 'failed' && record.error == null => (
+      AirClipTheme.lanGreen,
+      Icons.check_circle_outline,
+    ),
+    _ => (AirClipTheme.errorRed, Icons.error_outline_rounded),
   };
 
   IconData _kindIcon() => switch (record.primaryKind) {
@@ -381,7 +373,7 @@ class _HistoryItemCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final (routeText, routeColor, routeIcon) = _routeMeta();
+    final (routeColor, routeIcon) = _routeMeta();
 
     final isText = record.primaryKind == 'text';
     final copyableText = (record.textPreview ?? record.summary).trim();
@@ -445,7 +437,7 @@ class _HistoryItemCard extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         StatusPill(
-                          label: routeText,
+                          label: record.routeDisplayLabel,
                           color: routeColor,
                           icon: routeIcon,
                           compact: true,

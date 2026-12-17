@@ -1,3 +1,5 @@
+import 'package:airclip/models/airclip_models.dart';
+import 'package:airclip/pages/history_page.dart';
 import 'package:airclip/widgets/transfer_tasks.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,7 +15,7 @@ void main() {
     'sending': true,
     'size': 100,
     'bytes': 46,
-    'route': 'usb',
+    'route': 'stream',
     'state': 'running',
   };
   List<MethodCall> mockTasks(List<Map<String, Object>> tasks) {
@@ -48,7 +50,7 @@ void main() {
         const MaterialApp(home: Scaffold(body: TransferTasks())),
       );
       await tester.pump();
-      expect(find.textContaining('USB 有线'), findsOneWidget);
+      expect(find.textContaining('公网中转'), findsOneWidget);
       expect(find.textContaining('回退原因 · P2P 超时'), findsOneWidget);
       expect(find.text('连接中断'), findsOneWidget);
       await tester.tap(find.text('重试'));
@@ -67,11 +69,11 @@ void main() {
   );
 
   testWidgets(
-    'Pause and pending WAN decision are visible with scoped consent',
+    'Paused LAN task keeps progress and status next to an active P2P task',
     (tester) async {
       final commands = mockTasks([
-        {...task, 'state': 'paused', 'note': '等待连接'},
-        {...task, 'batch': 'other', 'id': 'other:0', 'wanRequest': 42},
+        {...task, 'state': 'paused', 'route': 'lan', 'note': '等待连接'},
+        {...task, 'batch': 'other', 'id': 'other:0', 'route': 'p2p'},
       ]);
       await tester.pumpWidget(
         const MaterialApp(home: Scaffold(body: TransferTasks())),
@@ -79,44 +81,43 @@ void main() {
       await tester.pump();
       expect(find.textContaining('已暂停'), findsOneWidget);
       expect(find.text('等待连接'), findsOneWidget);
-      expect(find.textContaining('移动流量'), findsOneWidget);
-      await tester.tap(find.text('同意使用公网'));
-      await tester.pump();
-      expect(commands.single.arguments['state'], 'allowWan');
-      expect(commands.single.arguments['ids'], ['other:0']);
-      expect(commands.single.arguments['wanRequest'], 42);
+      expect(find.textContaining('局域网直连'), findsOneWidget);
+      expect(find.textContaining('P2P 直连'), findsOneWidget);
+      expect(find.text('46%'), findsNWidgets(2));
+      expect(commands, isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
-  testWidgets('WAN dialog rejects dismissal and closes on native timeout', (
+  testWidgets('Saved file on a retired route can still be opened', (
     tester,
   ) async {
-    final commands = mockTasks([]);
-    final navigator = GlobalKey<NavigatorState>();
-    final consent = WanConfirmation();
+    final record = TransferRecord.fromMap({
+      'route': 'legacy',
+      'direction': 'received',
+      'summary': 'archive.zip',
+      'saved_uri': 'content://archive',
+      'legacy_flag': true,
+    });
+    String? opened;
     await tester.pumpWidget(
-      MaterialApp(navigatorKey: navigator, home: const Scaffold()),
+      MaterialApp(
+        home: HistoryPage(
+          records: [record],
+          onRefresh: () async {},
+          onClear: () {},
+          onCopyText: (_) {},
+          onOpenUri: (uri, kind, filename) => opened = uri,
+        ),
+      ),
     );
-    final rows = [
-      {...task, 'wanRequest': 1},
-    ];
-    consent.update(navigator.currentState, rows);
-    consent.update(navigator.currentState, rows);
+    await tester.tap(find.text('已接收'));
     await tester.pumpAndSettle();
-    expect(find.text('改用公网继续传输？'), findsOneWidget);
-    await tester.tap(find.text('拒绝'));
+    expect(find.text('已完成'), findsOneWidget);
+    expect(find.text('失败'), findsNothing);
+    await tester.tap(find.text('archive.zip'));
     await tester.pumpAndSettle();
-    expect(commands.single.arguments['state'], 'denyWan');
-    expect(commands.single.arguments['wanRequest'], 1);
-    consent.update(navigator.currentState, [
-      {...task, 'wanRequest': 2},
-    ]);
-    await tester.pumpAndSettle();
-    consent.update(navigator.currentState, []);
-    await tester.pumpAndSettle();
-    expect(find.text('改用公网继续传输？'), findsNothing);
-    expect(commands.last.arguments['state'], 'denyWan');
+    expect(opened, 'content://archive');
   });
 
   testWidgets(

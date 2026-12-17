@@ -3,15 +3,22 @@ import 'package:flutter/material.dart';
 
 /// Keeps the whole viewport opaque while the new page's contents move in.
 class AirClipPageRoute<T> extends MaterialPageRoute<T> {
-  AirClipPageRoute({required super.builder, this.backgroundColor});
+  AirClipPageRoute({required super.builder, this.backgroundColor})
+    : _settingsTransition = false;
+
+  AirClipPageRoute.settings({required super.builder, this.backgroundColor})
+    : _settingsTransition = true;
 
   final Color? backgroundColor;
+  final bool _settingsTransition;
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 260);
+  Duration get transitionDuration =>
+      Duration(milliseconds: _settingsTransition ? 380 : 260);
 
   @override
-  Duration get reverseTransitionDuration => const Duration(milliseconds: 220);
+  Duration get reverseTransitionDuration =>
+      Duration(milliseconds: _settingsTransition ? 300 : 220);
 
   // Leave the covered route still. Navigator keeps its state for back navigation
   // and takes it offstage when this opaque route finishes entering.
@@ -48,9 +55,16 @@ class AirClipPageRoute<T> extends MaterialPageRoute<T> {
     if (transition is! CupertinoPageTransition) return transition;
     final dragging = transition.linearTransition;
     final surface = backgroundColor ?? theme.scaffoldBackgroundColor;
+    // Let settings content become readable while the slide is still settling.
+    final slideCurve = _settingsTransition
+        ? const Cubic(0.32, 0.12, 0.38, 1)
+        : Curves.easeOutCubic;
     final progress = dragging
         ? animation
-        : animation.drive(CurveTween(curve: Curves.easeOutCubic));
+        : animation.drive(CurveTween(curve: slideCurve));
+    final opacity = _settingsTransition && !dragging
+        ? animation.drive(CurveTween(curve: Curves.easeOutQuad))
+        : progress;
     return ClipRect(
       child: AnimatedBuilder(
         animation: progress,
@@ -72,7 +86,7 @@ class AirClipPageRoute<T> extends MaterialPageRoute<T> {
               Tween(begin: Offset(dragging ? 1 : 0.08, 0), end: Offset.zero),
             ),
             child: FadeTransition(
-              opacity: dragging ? kAlwaysCompleteAnimation : progress,
+              opacity: dragging ? kAlwaysCompleteAnimation : opacity,
               child: transition.child,
             ),
           ),

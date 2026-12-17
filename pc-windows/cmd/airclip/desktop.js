@@ -7,7 +7,6 @@ const icons = {
   route: 'M7 21V9M3 12l4-4 4 4m-4 6c5 0 10-3 10-10V3m-4 4 4-4 4 4',
   bolt: 'M14 2 4 14h7l-1 8 10-12h-7Z',
   cloud: 'M7 19a5 5 0 0 1-1-10 6.5 6.5 0 0 1 12.4 1.2A4.5 4.5 0 0 1 18 19Zm2-6 2 2 4-4',
-  usb: 'M12 21V3m-3 3 3-4 3 4M6 11v3l6 4m6-9v3l-6 4M5 9h2v2H5zm12-2h2v2h-2z',
   sun: 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',
   palette: 'M12 2a10 10 0 1 0 0 20c4 0-2-6 4-6h2c7 0 5-14-6-14ZM7 10h.3M11 6.5h.3m4 1h.3M18 11h.3',
   movie: 'M3 5h18v14H3zM3 10h18M6 5l3 5m3-5 3 5',
@@ -50,13 +49,13 @@ function bytes(n = 0) {
   return `${n.toFixed(i ? 1 : 0)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 }
 const routes = new Map([
-  ['usb', ['USB 有线', 'good', 'usb']], ['lan', ['局域网直连', 'good', 'wifi']],
+  ['lan', ['局域网直连', 'good', 'wifi']],
   ['p2p', ['P2P 直连', 'teal', 'bolt']], ['stream', ['公网流式', 'blue', 'cloud']],
   ['relay', ['公网中转', 'blue', 'cloud']], ['offline', ['离线暂存', 'warn', 'inbox']],
 ]);
-const route = r => routes.get(r)?.[0] || r || '正在连接';
+const route = r => routes.get(r)?.[0] || (r ? '未知通道' : '正在连接');
 function routePill(key, count = '') {
-  const [title, color, icon] = routes.get(key) || [key || '未知通道', 'sub', 'route'];
+  const [title, color, icon] = routes.get(key) || ['未知通道', 'sub', 'route'];
   return pill(title + count, color, icon);
 }
 function fileIcon(item) {
@@ -200,15 +199,14 @@ function groups() {
   }
   return [...batches.values()].filter((g) => g.some((t) => t.State !== "done"));
 }
-const needsAction = t => t.State === "failed" || t.ConfirmWAN;
+const needsAction = t => t.State === "failed";
 function attention() {
   const tasks = (s.tasks || []).filter(needsAction);
   if (!tasks.length) return "";
   return heading("需要处理") + list(tasks.map(t => {
-    const why = t.ConfirmWAN ? "有线连接中断，未找到可用局域网。改走已允许的 P2P 或公网可能消耗流量。" : t.Note || "传输中断";
+    const why = t.Note || "传输中断";
     const cmd = (a, label, cls = "") => `<button class="small ${cls}" data-action="${a}" data-job="${esc(t.ID)}">${label}</button>`;
-    const buttons = t.ConfirmWAN ? cmd("denyWAN", "不切换") + cmd("allowWAN", "允许本次切换", "secondary") :
-      cmd("dismiss", "移除") + (t.Retryable ? cmd("retry", "重试", "secondary") : "");
+    const buttons = cmd("dismiss", "移除") + (t.Retryable ? cmd("retry", "重试", "secondary") : "");
     return `<div class="row attention"><div class="grow"><h3 class="cut">${esc(t.Name)} · ${esc(t.Peer)}</h3>
       <p class="warn">${esc(why)}</p><p>${bytes(t.Bytes)} / ${bytes(t.Size)}</p></div><div class="actions">${buttons}</div></div>`;
   }).join(""));
@@ -232,7 +230,7 @@ function progress(g, i, mini = false) {
   const size = sum("Size"), done = sum("Bytes"), pct = size ? Math.min(100, Math.floor(done * 100 / size)) : 0;
   const active = g.filter((x) => x.State !== "done");
   const note = active.find(x => x.Note)?.Note;
-  const state = !active.length ? "已完成" : active.some(x => x.ConfirmWAN) ? "等待确认" :
+  const state = !active.length ? "已完成" :
     active.some((x) => x.RemotePaused) ? "对方暂停" : active.every((x) => x.State === "paused") ? "已暂停" :
     transferStatus(active, note, sum("Speed"));
   const fallback = g.find(x => x.Fallback)?.Fallback;
@@ -379,10 +377,8 @@ function devices() {
     ${pill(d.presence || '离线', d.lan ? 'good' : d.online ? 'blue' : 'sub')}${svg('right')}</button>`;
   const rows = (hidden) => s.devices.map((d, i) => !!d.hidden === hidden ? row(d, i) : "").join("");
   const hidden = rows(true);
-  const usb = s.usbTethered == null ? "正在检查 USB 网络共享…" : s.usbTethered ?
-    "已识别 USB 共享网卡 · 实际通道请查看传输任务" : "未识别 USB 共享网卡 · 插线后请在手机开启 USB 网络共享";
   return heading("本机") + list(`<div class="row">${tile("computer")} <div class="grow"><h3 class="cut">${esc(s.name)}</h3>
-    <p class="cut selectable">${esc(s.id)}</p><p>${usb}</p></div><span class="value">${serverState()}</span></div>`) +
+    <p class="cut selectable">${esc(s.id)}</p></div><span class="value">${serverState()}</span></div>`) +
     heading("其他设备", btn("target", "默认发送目标", "", "small")) + list(rows(false) || empty("pair", "暂无设备，请使用手机 AirClip 扫码配对")) +
     (hidden ? heading("已隐藏") + list(hidden) : "");
 }
@@ -403,7 +399,7 @@ function editDevice(d) {
     `<div class="bar"><h3>双向传输通道</h3><small id="sync" class="${d.conflict ? "warn" : "accent"}">${esc(syncText(d))}</small></div>` +
     (d.conflict ? `<p>本机使用${maskName(d.mask)}，另一端使用${maskName(d.conflict)}。确认后将按下方选择同步。</p>
       <div class="actions">${btn("useLocal", "采用本机设置")}${btn("useRemote", "采用对方设置")}</div>` : "") +
-    channels.map((v, i) => check("opt" + i, v, d.mask & (1 << i), ["手动开启手机 USB 网络共享后优先走有线，拔线后切换公网需确认", "由服务器协助建立直连", "支持离线暂存。默认不使用 HTTP 代理，VPN 或 TUN 仍可能接管连接。"][i])).join("") +
+    channels.map((v, i) => check("opt" + i, v, d.mask & (1 << i), ["两台设备在同一局域网时直接传输，无需中转服务器", "由服务器协助建立直连", "支持离线暂存。默认不使用 HTTP 代理，VPN 或 TUN 仍可能接管连接。"][i])).join("") +
     (!s.server || s.disconnect ? '<p class="warn">未连接服务器时仅能使用局域网直连。</p>' : "") +
     field("addr", "对方的虚拟局域网 IP 和端口（可选）", d.address, 'placeholder="10.0.0.2:18443"') +
     field('alias', '本机备注', d.alias, 'maxlength="48" placeholder="留空跟随设备名称"') +
@@ -580,7 +576,7 @@ async function poll() {
   if (polling) { repoll = true; return; }
   polling = true;
   try {
-    const snapshot = await call("snapshot", { state: page === 2 ? "devices" : "" });
+    const snapshot = await call("snapshot");
     const historyChanged = version !== snapshot.version;
     if (historyChanged) {
       const h = await call("history");
@@ -628,7 +624,7 @@ section.onchange = async (e) => {
   } finally { box.removeAttribute('aria-busy'); }
 };
 async function action(a, job) {
-  if (job && ["retry", "dismiss", "allowWAN", "denyWAN"].includes(a)) {
+  if (job && ["retry", "dismiss"].includes(a)) {
     const apply = () => call("resolve", { id: job, state: a });
     if (a === "dismiss") return modal("移除失败任务？", "<p>将放弃此次重试并清理未完成的缓存，原文件和已完成的收件保留。</p>", "移除", apply, true);
     await apply();

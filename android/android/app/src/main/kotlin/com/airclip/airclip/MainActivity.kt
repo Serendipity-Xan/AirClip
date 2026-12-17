@@ -250,8 +250,7 @@ class MainActivity : FlutterActivity() {
                         TransferTasks.action(
                             call.argument<List<String>>("ids").orEmpty(),
                             call.argument<String>("state").orEmpty(),
-                            call.argument<Boolean>("whole") == true,
-                            call.argument<Number>("wanRequest")?.toLong() ?: 0L
+                            call.argument<Boolean>("whole") == true
                         )
                         result.success(true)
                     }

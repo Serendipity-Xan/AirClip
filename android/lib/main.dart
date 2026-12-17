@@ -14,7 +14,6 @@ import 'theme/airclip_page_route.dart';
 import 'theme/airclip_theme.dart';
 import 'widgets/fl_capsule_nav.dart';
 import 'widgets/route_panel.dart';
-import 'widgets/transfer_tasks.dart' show WanConfirmation;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -48,7 +47,6 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   String? _pendingInstallUri;
   String? _pendingInstallFilename;
   bool _installDialogOpen = false;
-  final _wanConfirmation = WanConfirmation();
   int _batches = 0;
   Timer? _monitor, _hideNotice;
   OverlayEntry? _notice;
@@ -72,7 +70,6 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
           ).invokeListMethod<Map<Object?, Object?>>('transferTasks') ??
           [];
       if (!mounted) return;
-      _wanConfirmation.update(_navKey.currentState, tasks);
       final count = tasks
           .where((r) => r['state'] != 'done')
           .map((r) => r['batch'])
@@ -155,7 +152,6 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                 e.value.name != _devices[e.key].name ||
                 e.value.online != _devices[e.key].online ||
                 e.value.lanReachable != _devices[e.key].lanReachable ||
-                e.value.usbReachable != _devices[e.key].usbReachable ||
                 e.value.bestLanAddr != _devices[e.key].bestLanAddr ||
                 e.value.lanLatencyMs != _devices[e.key].lanLatencyMs,
           );

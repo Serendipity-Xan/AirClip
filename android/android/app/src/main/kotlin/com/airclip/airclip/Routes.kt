@@ -11,8 +11,6 @@ const val LAN = 1
 const val DIRECT = 2
 const val RELAY = 4
 
-internal fun localRoute(address: String) = if (UsbLink.isUsbPeer(address)) "usb" else "lan"
-
 internal fun AirClipConfig.allowsTransfer(original: AirClipConfig, peer: String, via: Int): Boolean =
     deviceId == original.deviceId && token == original.token && isConfigured &&
         (via == LAN || (effectiveVpsEnabled && normalizedServerUrl() == original.normalizedServerUrl())) &&
@@ -191,30 +189,17 @@ object Routes {
     }
 
     fun sendSingle(prefs: AirClipPrefs, target: DeviceInfo, lanAddr: String?, req: PushItemRequest,
-                   source: () -> java.io.InputStream, retry: Boolean = true,
-                   usb: Boolean = lanAddr != null && UsbLink.isUsbPeer(lanAddr)): PushItemResult {
+                   source: () -> java.io.InputStream, retry: Boolean = true): PushItemResult {
         val c = prefs.loadConfig()
         val peer = target.deviceId
         val allowed = c.allowed(peer)
-        if (lanAddr != null && usb) {
-            // Clipboard actions have no interactive transfer row. Stay local until a new explicit action.
-            if (allowed and LAN != 0) {
-                val usb = AirClipNet.streamPushLan(lanAddr, target.lanCertFp, c.token, req, source) {}
-                if (usb.ok || !usb.networkFailure) return usb.copy(mode = "usb")
-                val other = AirClipClipboardSync.ordinaryLanAfterUsb(c, prefs, target, lanAddr)
-                if (other != null && prefs.loadConfig().allowsTransfer(c, peer, LAN)) {
-                    return AirClipNet.streamPushLan(other, target.lanCertFp, c.token, req, source) {}
-                }
-            }
-            return PushItemResult(false, 409, "failed", 0, errorMessage = "USB 有线连接不可用，未切换公网，请重新发送")
-        }
         val lan = if (lanAddr != null && allowed and LAN != 0)
             AirClipNet.streamPushLan(lanAddr, target.lanCertFp, c.token, req, source) {} else null
         val result = if (lan == null || (lan.networkFailure && allowed and (DIRECT or RELAY) != 0 && prefs.loadConfig().allowed(peer) == allowed))
             push(prefs, c, peer, req, source) else lan
         if (retry && result.errorCode == "ROUTE_DISABLED") {
             val fresh = AirClipClipboardSync.resolveTargetAndRoute(prefs.loadConfig(), prefs, peer) ?: return result
-            return sendSingle(prefs, fresh.device, fresh.address, req, source, retry = false, usb = fresh.usb)
+            return sendSingle(prefs, fresh.device, fresh.address, req, source, retry = false)
         }
         return result
     }
