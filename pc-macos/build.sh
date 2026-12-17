@@ -20,8 +20,7 @@ python3 bundle_web.py "$web/mac.html"
 cp Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
-build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
-dmg="AirClip-macOS-arm64-v$version-preview.$build.dmg"
+dmg="AirClip-macOS-arm64-v$version.dmg"
 
 export MACOSX_DEPLOYMENT_TARGET=13.0
 (

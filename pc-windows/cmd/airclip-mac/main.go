@@ -28,7 +28,7 @@ import (
 	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0-preview.4"
+const version = "1.6.0"
 
 type command struct {
 	approved                             []os.FileInfo // Local only. Never decoded from a pipe message.

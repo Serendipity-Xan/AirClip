@@ -170,8 +170,8 @@ func TestHealthAndAuthRejection(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode health: %v", err)
 	}
-	if protocol.Version != "1.5.1" {
-		t.Fatalf("protocol.Version = %q, want 1.5.1", protocol.Version)
+	if protocol.Version != "1.6.0" {
+		t.Fatalf("protocol.Version = %q, want 1.6.0", protocol.Version)
 	}
 	if !health.OK || health.Version != protocol.Version {
 		t.Fatalf("unexpected health response: %+v", health)

@@ -4,6 +4,6 @@ package version
 
 import "fmt"
 
-const Major, Minor, Patch = 1, 5, 1
+const Major, Minor, Patch = 1, 6, 0
 
 func String() string { return fmt.Sprintf("%d.%d.%d", Major, Minor, Patch) }

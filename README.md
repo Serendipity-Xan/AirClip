@@ -2,8 +2,9 @@
 
 # AirClip
 
-**轻量、高速、低功耗的跨端文件与剪贴板直传工具（Android ↔ Windows + 自建中转）**  
-**Lightweight, ultra-fast, low-power cross-device file & clipboard delivery (Android ↔ Windows + Self-hosted Relay)**
+**轻量、高速、低功耗的跨端文件与剪贴板直传工具（Android、Windows、macOS 与自建中转）**
+
+**Lightweight, ultra-fast, low-power cross-device file & clipboard delivery (Android, Windows, macOS and self-hosted relay)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -19,6 +20,21 @@
 ## 🇨🇳 中文文档
 
 **代理与 VPN**　从 1.5.0-preview.1+9 起，Windows 和 Android 客户端默认直连，不使用环境变量或系统 HTTP 代理。仅允许代理上网的网络可能无法连接中转服务。VPN 和 TUN 仍可接管系统流量。若要让 AirClip 单独直连，可在代理软件的规则模式下为 Windows 添加前置规则 `PROCESS-NAME,AirClip.exe,DIRECT`，或在 Android VPN 的分应用设置中排除 AirClip。重新启动客户端后，在代理软件中核对实际出口。
+
+### 下载与平台支持
+
+从 [v1.6.0 正式版](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.6.0) 选择对应文件，下载后可对照 `SHA256SUMS.txt` 校验。
+
+| 平台 | 下载文件 | 使用范围 |
+|---|---|---|
+| Windows x64 | `AirClip.exe` | 局域网、P2P 和自建中转 |
+| macOS 13+，Apple Silicon | `AirClip-macOS-arm64-v1.6.0.dmg` | 仅局域网，支持文件、剪贴板、拖放与独立快捷键 |
+| Android | `AirClip-arm64-v8a.apk` 或 `AirClip-armeabi-v7a.apk` | 现代手机优先使用 ARM64 |
+| Linux 服务端 | `airclip-server-linux-amd64` 或 `airclip-server-linux-arm64` | 按 CPU 架构选择 |
+
+**Mac 安装和配对**　打开 DMG，把 AirClip 拖至“应用程序”。此版本采用 Ad-hoc 签名，未经 Apple 公证。请核对来源与校验值，按 macOS 的安全提示操作。让手机和 Mac 连入同一局域网。手机已与 Windows 配对时，在 Mac 的“设备”页导入原配对链接，手机无需重新扫码。配对链接含密钥，请勿公开分享。
+
+下文的公网直连、中转和离线暂存功能适用于 Windows 与 Android。Windows 和 Android 已移除 USB 专用通道。
 
 ### 项目简介
 
@@ -43,7 +59,7 @@
 - **多端平等节点模型**：协议不写死角色，2 台设备时零弹窗静默直发，≥3 台设备时支持设为默认目标或每次分享弹出轻量设备选择器。
 - **极轻量 & 高颜值**：
   - **Go 服务端**：单二进制 ~6 MB，常驻内存仅 **~6 MB**；
-  - **Windows 托盘端**：纯 Go 零 CGO 单文件 `AirClip.exe`（~10 MB，无 Electron/WebView，无黑框常驻、支持开机自启与扫码配对页）；
+  - **Windows 托盘端**：纯 Go 零 CGO 单文件 `AirClip.exe`（~10 MB，桌面界面使用 WebView2，无黑框常驻、支持开机自启与扫码配对页）；
   - **Android 端**：**Flutter Material 3（FlClash 风格大圆角卡片 + 亮/暗/跟随系统 + 6 款强调色 + 隐藏后台任务 `excludeFromRecents`）** + **纯原生 Kotlin 分享与流式传输引擎**（点系统分享不唤醒 Flutter 引擎，`<30ms` 响应、64 KB 流式零拷贝、传完即退 0% 空闲耗电）。
 
 ### 架构概览
@@ -59,8 +75,8 @@ flowchart LR
 ### 快速开始
 
 #### 方式 A：纯局域网直连（无需自建服务器，2 步开箱即用）
-1. 前往 [Releases](https://github.com/Serendipity-Xan/AirClip/releases) 下载 `AirClip-windows-amd64.exe` 和 `AirClip-android-arm64-v8a.apk`。
-2. 电脑双击运行 `AirClip-windows-amd64.exe`（首次启动会自动生成 32 位局域网安全密钥），右键系统托盘 → **显示配对二维码**；手机打开 AirClip 点 **扫码配对电脑** 扫一下即可同一 Wi-Fi 满速互传！（支持 UDP `18444` 自动发现，换 IP 也能自动重连；电脑传文件时打开手机首页无需点其他按钮即自动开传）
+1. 前往 [Releases](https://github.com/Serendipity-Xan/AirClip/releases) 下载 `AirClip.exe` 和 `AirClip-arm64-v8a.apk`。
+2. 电脑双击运行 `AirClip.exe`（首次启动会自动生成 32 位局域网安全密钥），右键系统托盘 → **显示配对二维码**；手机打开 AirClip 点 **扫码配对电脑** 扫一下即可同一 Wi-Fi 满速互传！（支持 UDP `18444` 自动发现，换 IP 也能自动重连；电脑传文件时打开手机首页无需点其他按钮即自动开传）
 
 #### 方式 B：局域网 + 公网 P2P / 自建中转（跨网可用）
 1. 下载服务端 `airclip-server-linux-amd64`（或使用 [deploy/](deploy/) 中的 Docker Compose / Systemd / Nginx 模板，务必在 Nginx 中设置 `client_max_body_size 0; proxy_request_buffering off; proxy_buffering off;`，完整配置见 [deploy/nginx-airclip-location.conf](deploy/nginx-airclip-location.conf)）：
@@ -101,6 +117,10 @@ flutter build apk --release --split-per-abi
 
 **Proxies and VPNs**　Starting with 1.5.0-preview.1+9, Windows and Android clients ignore HTTP proxy settings and proxy environment variables. Proxy-only networks may block relay access. VPN and TUN routing still applies. For a direct route, use a high-priority `PROCESS-NAME,AirClip.exe,DIRECT` rule in compatible Windows proxies or exclude AirClip in your Android VPN. Restart AirClip and verify the route in your proxy client.
 
+### macOS support
+
+Download `AirClip-macOS-arm64-v1.6.0.dmg` from [v1.6.0](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.6.0) for Apple Silicon running macOS 13 or later. Verify the checksum and drag AirClip into Applications. The app is ad hoc signed and has no Apple notarization. This version supports LAN transfers only. If your phone is already paired with Windows, import the original private pairing link on the Mac. The WAN routes below apply to Windows and Android.
+
 ### Overview
 
 **AirClip** is a lightweight, high-speed, low-power cross-device file and clipboard delivery suite designed around zero-friction daily workflows: tap **Share → AirClip** on any Android screenshot, batch gallery selection, large video, or text snippet, and it lands straight in your Windows clipboard (`Ctrl+V` ready, fully compatible with clipboard managers like DeskBox). It also supports full bidirectional PC → Phone file delivery and echo-safe clipboard synchronization.
@@ -119,14 +139,14 @@ flutter build apk --release --split-per-abi
   - **Windows**: Customizable keyboard/mouse global hotkey (default **`Ctrl + Shift + Left Mouse Button`**) that pops up a floating topmost **"Send to AirClip"** multi-device drop-zone overlay while dragging files—drop onto any device card to send immediately. Automatically waits up to 15s for the Android app to open in pure-LAN mode or prompts when using VPS offline buffering.
 - **Ultra-Lightweight Footprint & FlClash-Inspired UI**
   - **Go Server**: ~6 MB static binary, ~6 MB RSS RAM.
-  - **Windows Client**: Pure Go (`CGO_ENABLED=0`) single-file tray binary (~10 MB, no Electron/WebView).
+  - **Windows Client**: Pure Go (`CGO_ENABLED=0`) single-file tray binary (~10 MB, WebView2 desktop UI).
   - **Android Client**: **Flutter Material 3 UI** inspired by FlClash (rounded tonal surfaces, Light/Dark/System themes, 6 accent seeds, **Hide from Recents** toggle) paired with a **pure native Kotlin share & streaming engine** that handles share intents in `<30ms` without waking the Flutter engine (0% idle battery drain).
 
 ### Quick Start
 
 - **Zero-Server Pure LAN (2 steps, no VPS needed)**:
-  1. Download `AirClip-windows-amd64.exe` and `AirClip-android-arm64-v8a.apk` from [GitHub Releases](https://github.com/Serendipity-Xan/AirClip/releases).
-  2. Launch `AirClip-windows-amd64.exe` (auto-generates a 32-char LAN secret on first run), right-click tray → **Show Pairing QR Code**, and scan with the Android app to connect directly over Wi-Fi (with TLS cert pinning & UDP `18444` auto-discovery).
+  1. Download `AirClip.exe` and `AirClip-arm64-v8a.apk` from [GitHub Releases](https://github.com/Serendipity-Xan/AirClip/releases).
+  2. Launch `AirClip.exe` (auto-generates a 32-char LAN secret on first run), right-click tray → **Show Pairing QR Code**, and scan with the Android app to connect directly over Wi-Fi (with TLS cert pinning & UDP `18444` auto-discovery).
 - **LAN + WAN P2P / Self-Hosted Relay**:
   1. Run `airclip-server-linux-amd64` behind Nginx or Caddy with HTTPS and unbuffered streaming (see [deploy/](deploy/)).
   2. Configure your server URL & shared token in the Windows tray settings, then scan the Pairing QR Code from Android.

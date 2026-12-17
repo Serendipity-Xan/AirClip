@@ -9,7 +9,7 @@ import '../widgets/fl_card.dart';
 import '../widgets/route_panel.dart';
 import 'devices_page.dart';
 
-const String kAirClipVersion = '1.5.1';
+const String kAirClipVersion = '1.6.0';
 
 class _SettingsSnapshot {
   const _SettingsSnapshot({
