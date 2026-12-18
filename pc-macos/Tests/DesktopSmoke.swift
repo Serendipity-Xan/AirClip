@@ -173,6 +173,10 @@ struct DesktopSmoke {
         defer { partialBoard.releaseGlobally() }
         let file = folder.appendingPathComponent("partial.bin")
         try Data([1]).write(to: file)
+        // The real helper always announces a receive before completion.
+        let start: Command = ["event": "transfer", "phase": "running", "id": "partial", "direction": "receive",
+                              "batch": "gap", "index": 0, "total": 2, "kind": "file"]
+        d.handle(try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: start)), board: partialBoard)
         try feed(["event": "transfer", "phase": "success", "id": "partial", "direction": "receive",
                   "batch": "gap", "index": 0, "total": 2, "kind": "file", "path": file.path, "awaitDelivery": true])
         precondition(d.journal.clear(ifUnchanged: d.journal.revision))

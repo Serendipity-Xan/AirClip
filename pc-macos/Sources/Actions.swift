@@ -80,7 +80,9 @@ extension AppDelegate {
             report(event.message ?? "", error: event.event == "error")
             return
         case "transfer":
-            if let record = journal.update(event, group: devices.group) {
+            if let record = journal.update(event, group: devices.group, boardRevision: {
+                (board ?? .general).changeCount
+            }) {
                 announce(record)
             }
         case "phoneClipboard":
@@ -98,16 +100,17 @@ extension AppDelegate {
             return
         case "publish":
             let ids = event.ids ?? []
-            guard ids.isEmpty || journal.canPublish(ids: ids) else { return }
-            let copied = Clipboard.publish(event, board: board ?? .general)
-            let finished = journal.published(ids: ids, success: copied)
+            guard journal.canPublish(ids: ids) else { return }
+            let result = Clipboard.publishReceived(event, journal: journal, board: board ?? .general)
+            let copied = result == .copied
+            let finished = journal.published(ids: ids, success: copied, preserved: result == .preserved)
             // One notification for an atomic delivery. Live items are handled
             // when their terminal transfer events provide the actual paths/text.
             if let record = finished.first { announce(record) }
             if copied {
                 report(event.message ?? "已收到内容并写入剪贴板。")
             } else if finished.isEmpty && !ids.contains(where: { journal.active[$0]?.direction == "receive" }) {
-                report("剪贴板写入失败，请检查接收文件夹或请对方重发。", error: true)
+                report(result == .preserved ? "已收到内容，已保留本机剪贴板。" : "剪贴板写入失败，请检查接收文件夹或请对方重发。", error: true)
             }
             return
         default: return
@@ -137,7 +140,7 @@ extension AppDelegate {
             message: record.note, recordID: record.id, background: inBackground, clipboardFailed: failed)
         if failed {
             let canCopy = journal.text(record.id) != nil || record.hasFile
-            report(Record.copyWarning(canCopy: canCopy), error: true, notify: false)
+            report(record.clipboardWarning(canCopy: canCopy), error: true, notify: false)
         }
     }
 
