@@ -9,7 +9,7 @@ struct Record: Codable {
     // Optional so history written by earlier previews still decodes.
     let bytes: Int64?
     let route: String?
-    var clipboardFailed, unconfirmed: Bool?
+    var clipboardFailed, clipboardPreserved, unconfirmed: Bool?
     var state, note: String
 
     init(_ e: CoreEvent, group: String) {
@@ -45,13 +45,19 @@ struct Record: Codable {
             : "已收到内容，但剪贴板写入失败，无法重新获取内容，请对方重发。"
     }
 
+    func clipboardWarning(canCopy: Bool) -> String {
+        guard clipboardPreserved == true else { return Self.copyWarning(canCopy: canCopy) }
+        return canCopy ? "已收到内容，已保留本机剪贴板。可在传输记录中重新复制。"
+                       : "已收到内容，已保留本机剪贴板。无法重新获取内容，请对方重发。"
+    }
+
     func row(group: String, canCopyText: Bool) -> Command {
         let file = hasFile
         let canCopy = file || canCopyText
         let warning = clipboardFailed == true
         return ["ID": id, "Name": name, "Peer": peer, "At": at, "Route": route ?? "", "Sending": sending,
                 "Bytes": bytes ?? 0,
-                "Size": size, "State": state, "Note": warning ? Self.copyWarning(canCopy: canCopy) : note,
+                "Size": size, "State": state, "Note": warning ? clipboardWarning(canCopy: canCopy) : note,
                 "ClipboardFailed": warning, "Unconfirmed": unconfirmed == true, "Kind": kind, "CanOpen": file,
                 "CanCopy": canCopy,
                 "CanRetry": canRetry(group: group)]
@@ -65,7 +71,9 @@ struct Journal {
     private var recentText: [String: String] = [:]
     // Publication may precede transfer completion (single item), or follow it
     // (atomic batch). Only local IDs and outcomes survive between these events.
-    private struct CopyResult { let success, notify: Bool }
+    private struct CopyResult { let success, notify, preserved: Bool }
+    // Local transfer IDs only. Never persist pasteboard revisions or read its contents.
+    private var receiveRevisions: [String: Int] = [:]
     private var earlyCopies: [String: CopyResult] = [:]
     // The helper serializes pipe frames. A high-water mark rejects replay even
     // after history eviction; recent IDs also guard legacy unsequenced frames.
@@ -98,7 +106,7 @@ struct Journal {
     // Return only records ready to notify. A receipt awaiting an automatic
     // clipboard write is already visible but must not announce success yet.
     @discardableResult
-    mutating func update(_ event: CoreEvent, group: String) -> Record? {
+    mutating func update(_ event: CoreEvent, group: String, boardRevision: () -> Int? = { nil }) -> Record? {
         guard let id = event.id, !id.isEmpty, let phase = event.phase,
               !settled.contains(id), !previous.contains(id), waitingForCopy[id] == nil else { return nil }
         if let number = event.transferSequence {
@@ -118,6 +126,10 @@ struct Journal {
                 completed = completed.filter { $0.key == event.batch || live.contains($0.key) }
                 lastBatch = event.batch
             }
+            // Do not re-arm on progress, resume or a late terminal event.
+            if active[id] == nil, event.direction == "receive", let value = boardRevision() {
+                receiveRevisions[id] = value
+            }
             active[id] = event
             // Keep the completed slot while a possible retry is being verified.
             // The active row shadows it until the receiver reports the result.
@@ -126,6 +138,7 @@ struct Journal {
             settle(id)
             active.removeValue(forKey: id)
             let copied = earlyCopies.removeValue(forKey: id)
+            defer { if waitingForCopy[id] == nil { receiveRevisions.removeValue(forKey: id) } }
             if phase == "duplicate" { return nil }
             if phase == "success", let batch = event.batch, !batch.isEmpty, (event.total ?? 1) > 1 {
                 completed[batch, default: [:]][event.index ?? 0] = Self.taskRow(event, id: id, done: true)
@@ -133,7 +146,10 @@ struct Journal {
             }
             var record = Record(event, group: group)
             if phase == "success", event.direction == "receive" {
-                if copied?.success == false { record.clipboardFailed = true }
+                if let copied, !copied.success {
+                    record.clipboardFailed = true
+                    record.clipboardPreserved = copied.preserved
+                }
                 if copied == nil, event.awaitDelivery ?? (event.auto == true) { waitingForCopy[id] = record.id }
             }
             if phase == "success", record.kind == "text", let value = event.text,
@@ -156,21 +172,33 @@ struct Journal {
         ids.contains { waitingForCopy[$0] != nil || (active[$0]?.direction == "receive" && earlyCopies[$0] == nil) }
     }
 
-    mutating func published(ids: [String], success: Bool) -> [Record] {
+    // Every item must still be pending and agree on one revision. This also
+    // protects a batch when the user copies between two separate arrivals.
+    func publicationRevision(ids: [String]) -> Int? {
+        guard let first = ids.first, let value = receiveRevisions[first],
+              Set(ids).count == ids.count, ids.allSatisfy({ receiveRevisions[$0] == value }) else { return nil }
+        return value
+    }
+
+    mutating func published(ids: [String], success: Bool, preserved: Bool = false) -> [Record] {
         var finished: [Record] = []
         var pending: [String] = []
         for id in ids {
+            receiveRevisions.removeValue(forKey: id)
             if active[id]?.direction == "receive" {
                 if earlyCopies[id] == nil { pending.append(id) }
             } else if let uuid = waitingForCopy.removeValue(forKey: id),
                       let index = records.firstIndex(where: { $0.id == uuid }) {
-                if !success { records[index].clipboardFailed = true }
+                if !success {
+                    records[index].clipboardFailed = true
+                    records[index].clipboardPreserved = preserved
+                }
                 finished.append(records[index])
             }
         }
         // One announcement per publication, including mixed early/late batches.
         for id in pending where earlyCopies[id] == nil {
-            earlyCopies[id] = CopyResult(success: success, notify: finished.isEmpty && id == pending.first)
+            earlyCopies[id] = CopyResult(success: success, notify: finished.isEmpty && id == pending.first, preserved: preserved)
         }
         if !success && !finished.isEmpty { save() }
         return finished
@@ -180,6 +208,7 @@ struct Journal {
         sequence = 0
         earlyCopies.removeAll()
         waitingForCopy.removeAll()
+        receiveRevisions.removeAll()
         completed.removeAll()
         guard !active.isEmpty else { return }
         for (id, task) in active {
@@ -200,6 +229,7 @@ struct Journal {
     mutating func forgetText() {
         recentText.removeAll()
         waitingForCopy.removeAll()
+        receiveRevisions.removeAll()
         earlyCopies.removeAll()
         completed.removeAll()
         lastBatch = nil
