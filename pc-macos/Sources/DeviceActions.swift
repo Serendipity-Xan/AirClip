@@ -11,6 +11,8 @@ extension AppDelegate {
             guard id.isEmpty || devices.peer(id) != nil else { return }
         case "restore":
             guard devices.known.contains(where: { $0.id == id && $0.hidden == true }) else { return }
+        case "deleteDevice":
+            guard devices.known.contains(where: { $0.id == id }) else { return }
         case "remove":
             guard let peer = devices.peer(id), peer.online == false else {
                 report("设备状态已变化，请重新确认。", error: true)
@@ -20,7 +22,7 @@ extension AppDelegate {
             guard devices.peer(id) != nil else { return }
         default: return
         }
-        if op == "hide" && phonePull?.target == id { invalidatePhonePull() }
+        if (op == "hide" || op == "deleteDevice") && phonePull?.target == id { invalidatePhonePull() }
         // Only apply changes from the helper's persisted device snapshot.
         core.send(["op": op, "id": id])
     }

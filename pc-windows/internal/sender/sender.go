@@ -1482,6 +1482,10 @@ func (s *Sender) LANReachable(ctx context.Context, target protocol.DeviceInfo) b
 }
 
 func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
+	return s.probeLANIdentity(ctx, target, false)
+}
+
+func (s *Sender) probeLANIdentity(ctx context.Context, target protocol.DeviceInfo, requireID bool) string {
 	if len(target.LANAddrs) == 0 || !isValidCertFP(target.LANCertFP) {
 		return ""
 	}
@@ -1531,7 +1535,7 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 			if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&ping); err != nil {
 				return
 			}
-			if !ping.OK {
+			if !ping.OK || (requireID && ping.DeviceID == "") {
 				return
 			}
 			if ping.DeviceID != "" && target.DeviceID != "" && ping.DeviceID != target.DeviceID {

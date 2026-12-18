@@ -309,7 +309,7 @@ function deviceList(manage = false) {
   const row = d => {
     const current = d.id === s.target, preferred = d.id === s.defaultTarget;
     const select = current ? pill('当前', 'accent', 'check') : command('select', d.id, '选择');
-    const actions = d.hidden ? command('restore', d.id, '恢复显示') : select +
+    const actions = d.hidden ? command('restore', d.id, '恢复显示') + command('deleteDevice', d.id, '彻底删除', '', 'danger') : select +
       command('default', preferred ? '' : d.id, preferred ? '取消默认' : '设为默认') +
       (manage ? command('manageDevice', d.id, '管理', 'settings') : '');
     return `<div class="row peer">${tile(deviceIcon(d), onLAN(d) ? 'good' : d.serverOnline ? 'blue' : 'sub')}
@@ -341,7 +341,7 @@ function editDevice(id = '') {
     ${networkReady() ? command('policy', id, d.conflict ? '裁决通道冲突' : '传输通道') + command('manual', id, '手动地址') : ''}
     ${command(d.keep ? 'unpin' : 'pin', id, d.keep ? '取消离线保留' : '离线时保留')}
     ${command('hide', id, '隐藏设备', '', 'danger')}
-    ${onlinePeer(d) ? '' : command('remove', id, '移除离线记录', '', 'danger')}</div>`;
+    ${command('deleteDevice', id, '彻底删除', '', 'danger')}</div>`;
   const info = d ? `<p>${esc(d.name)}</p>${identity(id, true)}` : '';
   modal(d ? '管理设备' : '本机改名', info +
     field('deviceName', d ? '本机备注' : '设备名称', d ? d.alias || '' : s.name,
@@ -352,11 +352,11 @@ function editDevice(id = '') {
   $('#deviceName').select();
 }
 function confirmDevice(op, id) {
-  const d = s.devices.find(d => d.id === id && !d.hidden);
+  const d = s.devices.find(d => d.id === id && (op === 'deleteDevice' || !d.hidden));
   if (!d) return dialog.close();
-  const label = op === 'hide' ? '隐藏设备' : '移除离线记录';
+  const label = op === 'hide' ? '隐藏设备' : '彻底删除';
   const hint = op === 'hide' ? '隐藏后，本机会拒绝与它新建传输，也会拒绝它读取剪贴板。它仍属于设备组，可在「离线与隐藏」中恢复。' :
-    '将清除此设备在本机的记录和偏好。它仍属于设备组，再次上线时可重新发现。';
+    '将清除它在此 Mac 上的设备记录和偏好，并阻止与它新建传输。设备重新上线也不会自动回来；如需恢复，请重新导入该设备的配对链接。不会将它踢出设备组，也不删除已传输的文件。';
   modal(`${label}？`, `<p>${esc(nameOf(d))} · ${esc(id.slice(-6))}</p><p>${hint}</p>`, op,
     `<div class="actions">${btn('close', '取消')}${command('confirmDevice', id, label, '', 'danger')}</div>`);
 }
@@ -406,7 +406,9 @@ function performanceSettings() {
 const group = index => `<h2 tabindex="-1" id="group${index}" class="group-title">${groups[index]}</h2>`;
 function settings() {
   const keyed = (s.dragKey || 'ctrl+shift').split('+').map(k => modifiers[k]).join(' + ');
-  const access = s.permission ? `<div class="row">${tile('check', 'good')}输入监控已授权</div>` :
+  const dragStatus = !s.dragEnabled ? '拖拽快捷键已关闭' : !s.dragListening ? '等待监听启动' :
+    s.dragDetected ? '本次启动已识别拖拽快捷键' : '正在监听拖拽快捷键';
+  const access = s.permission ? `<div class="row">${tile('check', 'good')}输入监控已授权 · ${dragStatus}</div>` :
     settingItem('permission', 'eye', 'purple', '授权输入监控', '在系统设置 › 隐私与安全性 › 输入监控中允许 AirClip，按系统提示重新打开应用');
   const appearance = Object.entries(themes).map(([id, label]) =>
     `<button data-action="theme" data-value="${id}" aria-pressed="${id === s.theme}">${label}</button>`).join('');
@@ -425,7 +427,7 @@ function settings() {
       settingItem('limits','settings','blue','端口与缓存', `监听 ${s.activePort || '—'}${s.lanPort && s.lanPort !== s.activePort ? ` · 设置 ${s.lanPort}` : ''} · ${s.cacheDays || 7} 天 · ${s.cacheMB || 2048} MiB`) +
       settingItem('clean','trash','warn','清理临时缓存','仅清理一小时前的旧会话，保留已接收文件')) +
     heading('悬浮投递', btn('dropzone', '打开投递浮窗', 'window')) + list(
-      toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '拖动时按下组合键，浮窗出现后松开按键。若先按 Control 弹出右键菜单，请先拖动。') +
+      toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '先拖动文件，再按组合键。浮窗出现后松开按键，保持拖动，移到设备上松手。') +
       settingItem('keys', 'key', 'accent', '触发组合键', keyed) + access) +
     '<p class="note">输入监控用于在拖动期间检测组合键。无需此权限也能手动打开投递浮窗，或直接拖到主窗口、菜单栏图标。</p>' +
     group(4) + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>` +
@@ -819,13 +821,13 @@ function action({action: op, id, value}) {
       return requestNetwork(id ? 'alias' : 'rename', id, text);
     }
     case 'pin': case 'unpin': dialog.close(); return post(op, id);
-    case 'hide': case 'remove': return confirmDevice(op, id);
+    case 'hide': case 'deleteDevice': return confirmDevice(op, id);
     case 'confirmDevice': {
       const mode = dialog.dataset.mode;
       dialog.close();
-      const peer = s.devices.find(d => d.id === id && !d.hidden);
-      if (!peer || (mode === 'remove' && onlinePeer(peer))) return toast('设备状态已变化，请重新确认。', true);
-      if (mode === 'hide' || mode === 'remove') post(mode, id);
+      const peer = s.devices.find(d => d.id === id && (mode === 'deleteDevice' || !d.hidden));
+      if (!peer) return toast('设备状态已变化，请重新确认。', true);
+      if (mode === 'hide' || mode === 'deleteDevice') post(mode, id);
       return;
     }
     case 'choosePhone':
@@ -973,7 +975,7 @@ window.airclipUpdate = snapshot => {
     changes.clear();
     if (!s.ready) sessionSave = null;
     else if (dialog.open && ['server','rename'].includes(editor?.pending?.op)) sessionSave = editor.pending;
-    if (dialog.open && (editor || dialog.dataset.mode === 'phone' || changedGroup && ['device','hide','remove','target'].includes(dialog.dataset.mode))) {
+    if (dialog.open && (editor || dialog.dataset.mode === 'phone' || changedGroup && ['device','hide','deleteDevice','target'].includes(dialog.dataset.mode))) {
       window.airclipClearSecrets();
       dialog.close();
     }

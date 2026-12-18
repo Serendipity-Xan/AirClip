@@ -217,7 +217,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		case "limits", "clean":
 			app.storage(req, cache)
 			app.state()
-		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI", "pairQR":
+		case "rename", "alias", "hide", "restore", "remove", "deleteDevice", "pin", "unpin", "default", "pairURI", "pairQR":
 			if err := app.deviceCommand(req); err != nil {
 				if req.Op == "pairURI" || req.Op == "pairQR" || req.Session != 0 {
 					app.networkError(req, err)

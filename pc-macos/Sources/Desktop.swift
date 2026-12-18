@@ -156,6 +156,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "singleImageMode": state?.singleImageMode ?? "bitmap", "batchMode": state?.batchMode ?? "atomic",
                 "target": devices.selected, "tasks": journal.tasks, "records": journal.rows(group: devices.group),
                 "dragEnabled": dragEnabled, "dragKey": dragKey, "permission": DropZone.hasPermission,
+                "dragListening": zone.listening, "dragDetected": zone.detectedShortcut,
                 "autostart": login == .enabled, "approval": login == .requiresApproval,
                 "message": message, "error": isError, "notice": notice, "page": page]
     }
@@ -284,7 +285,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "open": openFolder()
         case "directory": chooseFolder()
         case "select": devices.select(id); render()
-        case "default", "pin", "unpin", "hide", "restore", "remove", "pairURI": deviceAction(op, id)
+        case "default", "pin", "unpin", "hide", "restore", "remove", "deleteDevice", "pairURI": deviceAction(op, id)
         case "refreshRelay":
             guard let session = relaySession(request) else { return }
             core.send(["op": "refreshRelay", "session": session])

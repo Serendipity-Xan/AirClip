@@ -18,13 +18,24 @@ import (
 )
 
 // SyncLANRoutes exchanges only settings with authenticated discovery results.
-// LAN file permissions do not apply to this endpoint.
 func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo) {
+	s.syncLANRoutes(ctx, peers, false)
+}
+
+// SyncLANRoutesAndPresence also accepts an exact-ID, certificate-pinned ping for
+// presence. A peer need not complete an unrelated route policy exchange.
+func (s *Sender) SyncLANRoutesAndPresence(ctx context.Context, peers []protocol.DeviceInfo) []protocol.DeviceInfo {
+	return s.syncLANRoutes(ctx, peers, true)
+}
+
+func (s *Sender) syncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo, presence bool) []protocol.DeviceInfo {
 	if s.store == nil || ctx.Err() != nil {
-		return
+		return nil
 	}
 	cfg := s.getConfig()
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var confirmed []protocol.DeviceInfo
 	for _, peer := range peers {
 		if peer.DeviceID == "" || peer.DeviceID == cfg.DeviceID || cfg.Hidden(peer.DeviceID) {
 			continue
@@ -32,17 +43,37 @@ func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if addr := s.probeRoute(ctx, cfg, &peer); addr != "" {
+			addr := s.probeRouteIdentity(ctx, cfg, &peer, presence)
+			if addr == "" && presence { // Legacy peers may omit the ID in ping.
+				addr = s.probeRoute(ctx, cfg, &peer)
+			} else if addr != "" && presence {
+				checked := peer
+				checked.LANAddrs = []string{addr}
+				mu.Lock()
+				confirmed = append(confirmed, checked)
+				mu.Unlock()
 				s.exchangeRoute(ctx, cfg, peer, addr)
+				return
+			}
+			if addr != "" && s.exchangeRoute(ctx, cfg, peer, addr) {
+				peer.LANAddrs = []string{addr}
+				mu.Lock()
+				confirmed = append(confirmed, peer)
+				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
+	return confirmed
 }
 
 // Use a single authentication snapshot for ping and exchange. A manually
 // configured endpoint and all alternate addresses must use its saved pin.
 func (s *Sender) probeRoute(ctx context.Context, cfg config.Config, peer *protocol.DeviceInfo) string {
+	return s.probeRouteIdentity(ctx, cfg, peer, false)
+}
+
+func (s *Sender) probeRouteIdentity(ctx context.Context, cfg config.Config, peer *protocol.DeviceInfo, requireID bool) string {
 	if ctx.Err() != nil || s.store != nil && !s.store.Get().SameRoutePeer(cfg, peer.DeviceID) {
 		return ""
 	}
@@ -54,7 +85,7 @@ func (s *Sender) probeRoute(ctx context.Context, cfg config.Config, peer *protoc
 		peer.LANCertFP = r.Fingerprint
 	}
 	probe := Sender{getConfig: func() config.Config { return cfg }, lanProbeTimeout: s.lanProbeTimeout}
-	return probe.probeLAN(ctx, *peer)
+	return probe.probeLANIdentity(ctx, *peer, requireID)
 }
 
 func (s *Sender) exchangeRoute(ctx context.Context, cfg config.Config, peer protocol.DeviceInfo, addr string) bool {

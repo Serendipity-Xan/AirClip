@@ -57,7 +57,7 @@ type legacyDevice struct {
 // routing information. Existing configuration wins over a stale cache.
 func migrateLegacyDevices(c *config.Config, init command) {
 	for _, d := range init.LegacyDevices {
-		if !otherDevice(c, d.ID) {
+		if !otherDevice(c, d.ID) || c.MacDeletedDeviceIDs[d.ID] {
 			continue
 		}
 		if c.Routes[d.ID].Name == "" {
@@ -71,6 +71,7 @@ func migrateLegacyDevices(c *config.Config, init command) {
 
 func clearGroupDevices(c *config.Config) {
 	c.Routes, c.Aliases, c.Pinned, c.HiddenDeviceIDs = nil, nil, nil, nil
+	c.MacDeletedDeviceIDs = nil
 	c.DefaultTargetID = ""
 }
 
@@ -94,7 +95,7 @@ func (a *engine) updatePeers(peers []protocol.DeviceInfo) {
 	c := a.store.Get()
 	a.discovered = make(map[string]protocol.DeviceInfo, len(peers))
 	for _, p := range peers {
-		if !otherDevice(&c, p.DeviceID) || strings.TrimSpace(p.LANCertFP) == "" {
+		if !otherDevice(&c, p.DeviceID) || c.MacDeletedDeviceIDs[p.DeviceID] || strings.TrimSpace(p.LANCertFP) == "" {
 			continue
 		}
 		if r := c.Routes[p.DeviceID]; r.Address != "" && (r.Fingerprint == "" || !strings.EqualFold(r.Fingerprint, p.LANCertFP)) {
@@ -133,7 +134,7 @@ func (a *engine) knownDevices(c *config.Config) map[string]protocol.DeviceInfo {
 		}
 	}
 	add := func(id string) {
-		if _, ok := known[id]; ok || !otherDevice(c, id) {
+		if _, ok := known[id]; ok || c.MacDeletedDeviceIDs[id] || !otherDevice(c, id) {
 			return
 		}
 		p := protocol.DeviceInfo{DeviceID: id, Name: c.Routes[id].Name}
@@ -250,7 +251,7 @@ func (a *engine) deviceCommand(req command) error {
 			return errors.New("设备记录已不存在，请刷新后重试")
 		}
 	}
-	if c.Hidden(id) && req.Op != "restore" && req.Op != "rename" {
+	if c.Hidden(id) && req.Op != "restore" && req.Op != "rename" && req.Op != "deleteDevice" {
 		return errors.New("请先恢复显示此设备")
 	}
 	// A stale offline row may have come online since Swift showed the prompt.
@@ -258,7 +259,7 @@ func (a *engine) deviceCommand(req command) error {
 		return errors.New("设备已上线，请刷新后重试")
 	}
 	switch req.Op {
-	case "rename", "alias", "pin", "unpin", "default", "hide", "restore", "remove":
+	case "rename", "alias", "pin", "unpin", "default", "hide", "restore", "remove", "deleteDevice":
 	default:
 		return errors.New("未知设备操作")
 	}
@@ -290,12 +291,27 @@ func (a *engine) deviceCommand(req command) error {
 				next.HiddenDeviceIDs = append(next.HiddenDeviceIDs, id)
 			}
 			// Config.Normalize clears a hidden default. Restore never reselects it.
-		case "restore", "remove":
+		case "restore", "remove", "deleteDevice":
 			next.HiddenDeviceIDs = slices.DeleteFunc(next.HiddenDeviceIDs, func(v string) bool { return v == id })
-			if req.Op == "remove" {
+			if req.Op == "remove" || req.Op == "deleteDevice" {
 				delete(next.Aliases, id)
 				delete(next.Pinned, id)
-				delete(next.Routes, id)
+				if req.Op == "deleteDevice" {
+					if next.MacDeletedDeviceIDs == nil {
+						next.MacDeletedDeviceIDs = make(map[string]bool)
+					}
+					next.MacDeletedDeviceIDs[id] = true
+					// Keep restrictive route policies, not local metadata, across re-pairing.
+					r := next.Routes[id]
+					r.Name, r.Address, r.Fingerprint = "", "", ""
+					if r == (config.Route{}) {
+						delete(next.Routes, id)
+					} else {
+						next.Routes[id] = r
+					}
+				} else {
+					delete(next.Routes, id)
+				}
 				if next.DefaultTargetID == id {
 					next.DefaultTargetID = ""
 				}
@@ -315,16 +331,18 @@ func (a *engine) deviceCommand(req command) error {
 		a.wake()
 		return nil
 	}
-	if req.Op == "remove" {
-		// Forget locally. An authenticated new reply can rediscover the peer.
+	if req.Op == "remove" || req.Op == "deleteDevice" {
 		delete(a.netState.devices, id)
 		delete(a.discovered, id)
 		delete(a.recent, id)
 		a.discoveryEpoch++
 		a.wake()
 	}
-	if (req.Op == "hide" || req.Op == "remove") && a.waiting != nil && a.waiting.req.Target == id {
-		a.cancelWaitLocked("")
+	if req.Op == "hide" || req.Op == "remove" || req.Op == "deleteDevice" {
+		a.refreshHints = slices.DeleteFunc(a.refreshHints, func(p protocol.DeviceInfo) bool { return p.DeviceID == id })
+		if a.waiting != nil && a.waiting.req.Target == id {
+			a.cancelWaitLocked("")
+		}
 	}
 	a.publishDevices(c)
 	if req.Op == "alias" && req.Session != 0 {

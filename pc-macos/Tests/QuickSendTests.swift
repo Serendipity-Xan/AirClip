@@ -83,15 +83,20 @@ struct QuickSendTests {
         selection = .success(paths + [dir.path]); keys.hit("Ctrl+S")
         precondition(deliveries == 1 && pushes == 2)
 
+        let start = NSPoint(x: 40, y: 40), moved = NSPoint(x: 40, y: 56)
         for keyFirst in [true, false] {
             var trigger = DragTrigger()
-            trigger.begin(count: 9)
-            precondition(!trigger.match(count: 9, file: true, modifiers: keyFirst))
-            precondition(!trigger.match(count: 10, file: false, modifiers: true))
-            if !keyFirst { precondition(!trigger.match(count: 10, file: true, modifiers: false)) }
-            precondition(trigger.match(count: 10, file: true, modifiers: true))
-            precondition(!trigger.match(count: 10, file: true, modifiers: true))
-            trigger.end(); precondition(!trigger.match(count: 11, file: true, modifiers: true))
+            trigger.begin(at: start)
+            precondition(!trigger.match(at: start, dragged: false, modifiers: keyFirst, now: 1))
+            if !keyFirst { precondition(!trigger.match(at: moved, dragged: false, modifiers: false, now: 1.1)) }
+            // No pasteboard revision, file type or subsequent motion is needed.
+            precondition(trigger.match(at: moved, dragged: false, modifiers: true, now: 1.2))
+            precondition(!trigger.match(at: moved, dragged: true, modifiers: true, now: 1.3))
+            trigger.end()
+            precondition(!trigger.match(at: start, dragged: false, modifiers: true, now: 2))
+            precondition(!trigger.match(at: moved, dragged: false, modifiers: false, now: 2.5))
+            trigger.end()
+            precondition(trigger.match(at: moved, dragged: true, modifiers: true, now: 3))
         }
         print("Verified independent shortcuts, Finder selection, permission errors and drag ordering")
     }

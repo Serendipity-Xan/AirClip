@@ -67,9 +67,9 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 	if a.recent == nil {
 		a.recent = make(map[string]seenPeer)
 	}
-	self := a.store.Get().DeviceID
+	c := a.store.Get()
 	for _, p := range fresh {
-		if p.DeviceID != "" && p.DeviceID != self && p.LANCertFP != "" {
+		if p.DeviceID != "" && p.DeviceID != c.DeviceID && !c.MacDeletedDeviceIDs[p.DeviceID] && p.LANCertFP != "" {
 			a.recent[p.DeviceID] = seenPeer{p, now}
 		}
 	}

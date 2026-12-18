@@ -38,6 +38,7 @@ const (
 // Config represents the persistent desktop client configuration.
 type Config struct {
 	MacNetworkInitialized  bool              `json:"mac_network_initialized,omitempty"` // Distinguishes an intentional omitted false from a pre-server Mac install.
+	MacDeletedDeviceIDs    map[string]bool   `json:"mac_deleted_device_ids,omitempty"`  // Explicit local deletion; blocks new communication.
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`
@@ -373,9 +374,12 @@ func (s *Store) Path() string {
 	return s.path
 }
 
-func (c Config) Hidden(id string) bool { return id != "" && slices.Contains(c.HiddenDeviceIDs, id) }
+func (c Config) Hidden(id string) bool {
+	return id != "" && (c.MacDeletedDeviceIDs[id] || slices.Contains(c.HiddenDeviceIDs, id))
+}
 
 func (c Config) clone() Config {
+	c.MacDeletedDeviceIDs = maps.Clone(c.MacDeletedDeviceIDs)
 	c.HiddenDeviceIDs = slices.Clone(c.HiddenDeviceIDs)
 	c.Aliases = maps.Clone(c.Aliases)
 	c.Pinned = maps.Clone(c.Pinned)
