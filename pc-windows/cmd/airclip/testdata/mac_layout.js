@@ -256,7 +256,7 @@
     update(state); click('nav2');
     assert(find('section').innerText.includes('待同步') && find('section').innerText.includes('无可用通道'), 'pending or blocked device missing');
     click('manageDevice','[data-id=peer-123456]');
-    assert(!find('dialog [data-action=remove]'), 'removed server-online device');
+    assert(find('dialog [data-action=deleteDevice]'), 'missing delete for server-online device');
     click('manual');
     for (const address of ['host:1','127.0.0.1:0','10.0.0.1:65536','999.0.0.1:10','::1:100']) {
       find('#address').value = address; click('saveAddress'); assert(!requests.length && find('#hint').textContent, 'invalid manual address');
@@ -538,10 +538,10 @@
     assert(!requests.length, 'hide without confirmation');
     click('manageDevice', '[data-id=phone]'); click('hide'); click('confirmDevice'); expect('hide', 'phone');
     click('restore'); expect('restore', 'hidden');
-    click('manageDevice', '[data-id=stale]'); click('remove'); click('confirmDevice'); expect('remove', 'stale');
-    click('manageDevice', '[data-id=stale]'); click('remove');
+    click('manageDevice', '[data-id=stale]'); click('deleteDevice'); click('confirmDevice'); expect('deleteDevice', 'stale');
+    click('manageDevice', '[data-id=stale]'); click('deleteDevice');
     update({devices: [offline, other, hidden, {...stale, available: true}]});
-    click('confirmDevice'); assert(!requests.length, 'removed a newly online device');
+    click('confirmDevice'); expect('deleteDevice', 'stale');
     update({devices: [offline, other, hidden, stale]});
     click('nav0');
     assert(find('.target').innerText.includes(offline.alias) && find('.connection').innerText.includes('15 秒'), 'offline target hint');

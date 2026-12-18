@@ -82,7 +82,7 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 	n.devices = make(map[string]protocol.DeviceInfo)
 	if st.Connected {
 		for _, p := range st.Devices {
-			if !otherDevice(&c, p.DeviceID) || containsPairLink(p.Name) {
+			if !otherDevice(&c, p.DeviceID) || c.MacDeletedDeviceIDs[p.DeviceID] || containsPairLink(p.Name) {
 				continue
 			}
 			n.devices[p.DeviceID] = p
@@ -138,6 +138,28 @@ func (a *engine) requestSyncLocked() {
 	select {
 	case a.netState.sync <- struct{}{}:
 	default:
+	}
+}
+
+// UDP can be silent on a hotspot while the existing HTTPS route exchange
+// still succeeds. Renew only the matching live entry; never import addresses,
+// revive a removed peer, or replace a newer discovery with a stale snapshot.
+func (a *engine) renewPresenceLocked(epoch uint64, cfg config.Config, confirmed []protocol.DeviceInfo) {
+	if epoch != a.discoveryEpoch || len(confirmed) == 0 {
+		return
+	}
+	current := a.store.Network()
+	now := time.Now()
+	for _, p := range confirmed {
+		id := p.DeviceID
+		entry, ok := a.recent[id]
+		if !ok || current.Hidden(id) || !current.SameRoutePeer(cfg, id) ||
+			entry.peer.LANCertFP != p.LANCertFP || len(p.LANAddrs) != 1 ||
+			!slices.Contains(entry.peer.LANAddrs, p.LANAddrs[0]) {
+			continue
+		}
+		entry.seen = now
+		a.recent[id] = entry
 	}
 }
 
@@ -197,7 +219,14 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 			}
 			a.peerMu.Unlock()
 		}
-		s.SyncLANRoutes(local, peers)
+		confirmed := s.SyncLANRoutesAndPresence(local, peers)
+		if len(confirmed) > 0 {
+			a.peerMu.Lock()
+			if ctx.Err() == nil {
+				a.renewPresenceLocked(epoch, c, confirmed)
+			}
+			a.peerMu.Unlock()
+		}
 		stop()
 		if ctx.Err() != nil {
 			return
