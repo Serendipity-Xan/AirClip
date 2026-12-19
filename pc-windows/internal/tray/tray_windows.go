@@ -63,14 +63,14 @@ const (
 
 	swShowNormal = 1
 
-	cmdPickFiles     = 1003
-	cmdShowQR        = 1005
-	cmdOpenConfig    = 1006
-	cmdToggleAuto    = 1009
-	cmdOpenCache     = 1011
-	cmdClearCache    = 1012
-	cmdQuit          = 1013
-	cmdAutomatic     = 1014
+	cmdPickFiles  = 1003
+	cmdShowQR     = 1005
+	cmdOpenConfig = 1006
+	cmdToggleAuto = 1009
+	cmdOpenCache  = 1011
+	cmdClearCache = 1012
+	cmdQuit       = 1013
+	cmdAutomatic  = 1014
 
 	cmdTargetBase = 2000
 	cmdTargetMax  = 2199
@@ -158,18 +158,21 @@ type notifyIconDataW struct {
 
 // TargetOption describes a selectable remote device shown in the "默认发送目标" submenu.
 type TargetOption struct {
-	DeviceID string
-	Name     string
-	Platform string
-	Online   bool
-	LANFound bool
-	Presence string
-	Active   bool
-	Allowed  int // Effective transport mask, including device overrides.
+	PeerVersion uint64 // Changes on removal or invalidation, not on renumbering.
+	Number      int
+	DeviceID    string
+	Name        string
+	Platform    string
+	Online      bool
+	LANFound    bool
+	Presence    string
+	Active      bool
+	Allowed     int // Effective transport mask, including device overrides.
 }
 
 // MenuState holds the live status & checkmark state shown in the right-click menu.
 type MenuState struct {
+	GroupGeneration uint64
 	Connected       bool
 	Tooltip         string
 	DefaultID       string
@@ -186,12 +189,15 @@ type Callbacks struct {
 	DiscoverLAN         func()
 	GetMenuState        func() MenuState
 	OnPushClipboard     func()
+	OnPullClipboard     func()
 	GetKeys             func() config.Config
 	OnPickFiles         func()
-	OnDropFiles         func(targetDeviceID string, paths []string)
-	OnSelectTarget      func(deviceID string)
+	OnDropFiles         func(group, peerVersion uint64, targetDeviceID string, paths []string) // Empty ID from overlay forces device picker.
+	OnSendSelection     func(paths []string)                                                   // Hotkey uses normal default resolution, not the overlay picker.
+	OnSelectTarget      func(group, peerVersion uint64, deviceID string)
 	OnShowQR            func()
 	OnHome, OnTransfers func()
+	TaskbarFrame        func() (TaskbarFrame, bool)
 	OnOpenConfig        func()
 	OnToggleAuto        func()
 	OnOpenCacheDir      func()
@@ -205,22 +211,28 @@ type App struct {
 	panel progressPanel
 	cb    Callbacks
 
-	mu                sync.Mutex
-	hWnd              uintptr
-	hInst             uintptr
-	iconApp           uintptr
-	iconConnected     uintptr
-	iconDisconnected  uintptr
-	currentConnected  bool
-	currentTooltip    string
-	hotkeyRegistered  bool
-	mouseHook         mouseHookState
-	dropZone          *dropZoneOverlay
-	menuTargetIDs     []string
-	taskbarCreatedMsg uint32
-	pendingActions    []func()
-	ready             chan struct{}
-	readyOnce         sync.Once
+	mu                 sync.Mutex
+	hWnd               uintptr
+	hInst              uintptr
+	iconApp            uintptr
+	iconConnected      uintptr
+	iconDisconnected   uintptr
+	offline            offlineNotice
+	currentConnected   bool
+	currentTooltip     string
+	hotkeyRegistered   bool
+	legacyHotkeyActive bool
+	mouseHook          mouseHookState
+	dropZone           *dropZoneOverlay
+	menuGroup          uint64
+	menuTargets        []TargetOption
+	taskbarCreatedMsg  uint32
+	pendingActions     []func()
+	ready              chan struct{}
+	readyOnce          sync.Once
+	shortcutMu         sync.Mutex
+	shortcuts          shortcutState
+	stopped            chan struct{}
 }
 
 var (
@@ -236,6 +248,7 @@ func NewApp(cb Callbacks) *App {
 		cb:             cb,
 		currentTooltip: "AirClip · 启动中",
 		ready:          make(chan struct{}),
+		stopped:        make(chan struct{}),
 	}
 }
 
@@ -282,6 +295,7 @@ func OpenShell(target string) error {
 
 // Run starts the Win32 message loop on the calling goroutine (locked to an OS thread) and blocks until Quit.
 func (a *App) Run() error {
+	defer close(a.stopped)
 	enableMonitorDPI()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -368,7 +382,14 @@ func (a *App) Run() error {
 		}
 	}
 
-	a.applyHotkeyOnUIThread(hotkeyEnabled, hotkeySpec)
+	if err := a.applyHotkeyOnUIThread(hotkeyEnabled, hotkeySpec); err != nil {
+		a.ShowNotification("拖拽快捷键未生效", err.Error())
+	}
+	if a.cb.GetKeys != nil {
+		if err := a.initializeShortcutsOnUIThread(a.cb.GetKeys()); err != nil {
+			a.ShowNotification("快捷键未生效", err.Error())
+		}
+	}
 
 	a.panel.init(a)
 	defer a.panel.destroy()
@@ -393,7 +414,9 @@ func (a *App) Run() error {
 // SetHotkeyConfig dynamically updates the global keyboard/mouse quick-send hotkey from any goroutine.
 func (a *App) SetHotkeyConfig(enabled bool, specStr string) {
 	a.postUI(func() {
-		a.applyHotkeyOnUIThread(enabled, specStr)
+		if err := a.applyHotkeyOnUIThread(enabled, specStr); err != nil {
+			a.ShowNotification("拖拽快捷键未生效", err.Error())
+		}
 	})
 }
 
@@ -406,59 +429,74 @@ func (a *App) ShowDropZone() {
 	})
 }
 
-func (a *App) applyHotkeyOnUIThread(enabled bool, specStr string) {
-	if a.hWnd == 0 {
-		return
+// ApplyDragHotkey reports registration failures synchronously; call off the UI thread.
+func (a *App) ApplyDragHotkey(enabled bool, spec string) error {
+	return a.shortcutOnUI(func() error {
+		if a.shortcuts.capture {
+			return fmt.Errorf("录制期间拖拽快捷键已暂停，结束录制后重试")
+		}
+		return a.applyHotkeyOnUIThread(enabled, spec)
+	})
+}
+
+var installLegacyMouseHook = func(instance uintptr) (uintptr, error) {
+	h, _, err := procSetWindowsHookExW.Call(whMouseLL, lowLevelMouseProcCallback, instance, 0)
+	if h == 0 {
+		return 0, err
 	}
-	// Always clear previous keyboard hotkey and mouse hook before re-applying.
+	return h, nil
+}
+
+func (a *App) applyHotkeyOnUIThread(enabled bool, specStr string) error {
+	if a.hWnd == 0 {
+		return fmt.Errorf("托盘尚未就绪")
+	}
+	if a.shortcuts.capture {
+		return nil
+	}
+	// Appearance/position saves also notify SetHotkeyConfig. Do not close a
+	// live drag or uninstall its working hook for an unrelated preference.
+	if enabled && a.legacyHotkeyActive && a.mouseHook.hookHandle != 0 && a.mouseHook.spec.IsDragTrigger() && a.mouseHook.spec.Canonical() == specStr {
+		return nil
+	}
+	// Disable delivery before attempting removal, retaining handles for retry.
+	a.legacyHotkeyActive = false
+	if a.mouseHook.hookHandle != 0 {
+		a.mouseHook.spec = config.HotkeySpec{}
+		a.mouseHook.btnDown = false
+	}
 	if a.hotkeyRegistered {
-		procUnregisterHotKey.Call(a.hWnd, hotkeyIDPushClipboard)
+		if err := shortcutUnregister(a.hWnd, hotkeyIDPushClipboard); err != nil {
+			return fmt.Errorf("注销旧拖拽快捷键失败: %w", err)
+		}
 		a.hotkeyRegistered = false
 	}
 	if a.mouseHook.hookHandle != 0 {
-		procUnhookWindowsHookEx.Call(a.mouseHook.hookHandle)
+		if err := shortcutRemoveHook(a.mouseHook.hookHandle); err != nil {
+			return fmt.Errorf("卸载旧拖拽监听失败: %w", err)
+		}
 		a.mouseHook = mouseHookState{}
 	}
 	if a.dropZone != nil && a.dropZone.visible && a.dropZone.dragDriven {
 		a.dropZone.hide()
 	}
-
-	if a.cb.GetKeys != nil {
-		cfg := a.cb.GetKeys()
-		for id, key := range map[uintptr]string{hotkeyIDFiles: cfg.FilesKey, hotkeyIDPushClipboard: cfg.ClipboardKey} {
-			procUnregisterHotKey.Call(a.hWnd, id)
-			if key == "" {
-				continue
-			}
-			if !registerKey(a.hWnd, id, key) {
-				a.ShowNotification("快捷键未生效", key+" 不可用或已被占用，请重新设置")
-			}
-		}
-	}
 	if !enabled {
-		return
+		return nil
 	}
-
 	spec, err := config.ParseHotkey(specStr)
 	if err != nil {
 		spec, _ = config.ParseHotkey(config.DefaultQuickSendHotkey)
 	}
-
 	if spec.IsMouse() {
-		a.mouseHook = mouseHookState{spec: spec}
-		hHook, _, _ := procSetWindowsHookExW.Call(
-			whMouseLL,
-			lowLevelMouseProcCallback,
-			a.hInst,
-			0,
-		)
-		if hHook != 0 {
-			a.mouseHook.hookHandle = hHook
+		h, err := installLegacyMouseHook(a.hInst)
+		if err != nil {
+			return fmt.Errorf("安装拖拽监听失败: %w", err)
 		}
-		return
+		a.mouseHook = mouseHookState{spec: spec, hookHandle: h}
+		a.legacyHotkeyActive = true
+		return nil
 	}
-
-	var mods uintptr = modNoRepeat
+	mods := uintptr(modNoRepeat)
 	if spec.Ctrl {
 		mods |= modControl
 	}
@@ -468,17 +506,12 @@ func (a *App) applyHotkeyOnUIThread(enabled bool, specStr string) {
 	if spec.Alt {
 		mods |= modAlt
 	}
-	if spec.VKCode != 0 {
-		r, _, _ := procRegisterHotKey.Call(
-			a.hWnd,
-			hotkeyIDPushClipboard,
-			mods,
-			uintptr(spec.VKCode),
-		)
-		if r != 0 {
-			a.hotkeyRegistered = true
-		}
+	if err := shortcutRegister(a.hWnd, hotkeyIDPushClipboard, mods, uintptr(spec.VKCode)); err != nil {
+		return fmt.Errorf("注册拖拽快捷键失败: %w", err)
 	}
+	a.hotkeyRegistered = true
+	a.legacyHotkeyActive = true
+	return nil
 }
 
 func (a *App) cleanupWindowHooksOnUIThread() {
@@ -489,8 +522,10 @@ func (a *App) cleanupWindowHooksOnUIThread() {
 		procUnhookWindowsHookEx.Call(a.mouseHook.hookHandle)
 		a.mouseHook = mouseHookState{}
 	}
-	procUnregisterHotKey.Call(a.hWnd, hotkeyIDFiles)
-	procUnregisterHotKey.Call(a.hWnd, hotkeyIDPushClipboard)
+	a.cleanupShortcutsOnUIThread()
+	if a.offline.hwnd != 0 {
+		procDestroyWindow.Call(a.offline.hwnd)
+	}
 	if a.dropZone != nil {
 		a.dropZone.destroy()
 		a.dropZone = nil
@@ -619,7 +654,7 @@ func (a *App) showContextMenu() {
 	appendMenuItem(hMenu, mfString, cmdPickFiles, "选择文件发送…")
 
 	// Submenu: 默认发送目标
-	a.menuTargetIDs = nil
+	a.menuGroup, a.menuTargets = st.GroupGeneration, nil
 	hSubMenu, _, _ := procCreatePopupMenu.Call()
 	if hSubMenu != 0 {
 		flags := uintptr(mfString)
@@ -627,7 +662,7 @@ func (a *App) showContextMenu() {
 			flags |= mfChecked
 		}
 		if len(st.Targets) > 1 {
-			appendMenuItem(hSubMenu, flags, cmdAutomatic, "自动选择（优先局域网）")
+			appendMenuItem(hSubMenu, flags, cmdAutomatic, "多台设备时询问")
 			appendMenuSeparator(hSubMenu)
 		}
 		if len(st.Targets) == 0 {
@@ -637,12 +672,12 @@ func (a *App) showContextMenu() {
 				if cmdTargetBase+i > cmdTargetMax {
 					break
 				}
-				a.menuTargetIDs = append(a.menuTargetIDs, t.DeviceID)
+				a.menuTargets = append(a.menuTargets, t)
 				flags := uintptr(mfString)
 				if t.Active {
 					flags |= mfChecked
 				}
-				label := strings.ReplaceAll(t.Name, "&", "&&")
+				label := strings.ReplaceAll(fmt.Sprintf("%d · %s · %s · %s", t.Number, t.Name, t.Platform, t.Presence), "&", "&&")
 				appendMenuItem(hSubMenu, flags, uintptr(cmdTargetBase+i), label)
 			}
 		}
@@ -687,16 +722,16 @@ func (a *App) handleCommand(id uint16) {
 	}
 	if int(id) >= cmdTargetBase && int(id) <= cmdTargetMax {
 		idx := int(id) - cmdTargetBase
-		if idx >= 0 && idx < len(a.menuTargetIDs) && a.cb.OnSelectTarget != nil {
-			targetID := a.menuTargetIDs[idx]
-			go a.cb.OnSelectTarget(targetID)
+		if idx >= 0 && idx < len(a.menuTargets) && a.cb.OnSelectTarget != nil {
+			t := a.menuTargets[idx]
+			go a.cb.OnSelectTarget(a.menuGroup, t.PeerVersion, t.DeviceID)
 		}
 		return
 	}
 	switch id {
 	case cmdAutomatic:
 		if a.cb.OnSelectTarget != nil {
-			go a.cb.OnSelectTarget("")
+			go a.cb.OnSelectTarget(a.menuGroup, 0, "")
 		}
 	case cmdPickFiles:
 		runAsync(a.cb.OnPickFiles)
@@ -735,6 +770,7 @@ func wndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	if app != nil {
 		if app.taskbarCreatedMsg != 0 && msg == app.taskbarCreatedMsg {
 			app.addNotifyIcon()
+			app.panel.shellRestart()
 			return 0
 		}
 
@@ -769,14 +805,17 @@ func wndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				return 0
 			}
 		case wmFileDrag:
-			valid := dragProbe.left > 0 && app.mouseHook.btnDown && wParam == 0
+			valid := app.legacyHotkeyActive && dragProbe.left > 0 && app.mouseHook.btnDown && wParam == 0
 			stopDragProbe()
 			if valid && app.dropZone != nil {
 				app.dropZone.show(true)
 			}
 			return 0
 		case wmShowDropZone:
-			if wParam != 0 && !app.mouseHook.btnDown {
+			if app.dropZone != nil && app.dropZone.preview {
+				return 0
+			}
+			if wParam != 0 && (!app.legacyHotkeyActive || !app.mouseHook.btnDown) {
 				return 0
 			}
 			if wParam != 0 && dragProbe.hwnd != 0 {
@@ -796,24 +835,17 @@ func wndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		case wmQuickSendHotkey:
-			if app.cb.OnPushClipboard != nil {
+			if !app.shortcuts.capture && app.legacyHotkeyActive && app.cb.OnPushClipboard != nil {
 				go app.cb.OnPushClipboard()
 			}
 			return 0
 		case wmHotKey:
-			if wParam == hotkeyIDFiles && app.cb.OnDropFiles != nil {
-				fg, _, _ := foregroundWindow.Call()
-				go func() {
-					paths := selectedFiles(fg)
-					if len(paths) == 0 {
-						app.ShowNotification("未选中文件", "请在桌面或资源管理器中选中文件，不会读取剪贴板")
-						return
-					}
-					app.cb.OnDropFiles("", paths)
-				}()
-			}
-			if wParam == hotkeyIDPushClipboard && app.cb.OnPushClipboard != nil {
-				go app.cb.OnPushClipboard()
+			if wParam == hotkeyIDPushClipboard {
+				if !app.shortcuts.capture && app.legacyHotkeyActive && app.cb.OnPushClipboard != nil {
+					go app.cb.OnPushClipboard()
+				}
+			} else {
+				app.handleRegisteredShortcut(wParam)
 			}
 			return 0
 		case wmDestroy:

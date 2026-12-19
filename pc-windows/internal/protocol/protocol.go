@@ -54,15 +54,16 @@ func LocalPlatform() string {
 
 // DeviceInfo matches PROTOCOL.md section 3.1.
 type DeviceInfo struct {
-	DeviceID  string   `json:"device_id"`
-	Name      string   `json:"name"`
-	Platform  string   `json:"platform"`
-	Online    bool     `json:"online"`
-	LANAddrs  []string `json:"lan_addrs"`
-	LANCertFP string   `json:"lan_cert_fp"`
-	LastSeen  int64    `json:"last_seen"`
-	LANFound  bool     `json:"-"` // Recent authenticated UDP response, not a TLS check.
-	LANOnly   bool     `json:"-"` // Never use P2P, relay or offline storage for this send.
+	DeviceID    string   `json:"device_id"`
+	Name        string   `json:"name"`
+	Platform    string   `json:"platform"`
+	Online      bool     `json:"online"`
+	LANAddrs    []string `json:"lan_addrs"`
+	LANCertFP   string   `json:"lan_cert_fp"`
+	LastSeen    int64    `json:"last_seen"`
+	LANFound    bool     `json:"-"` // Local observation, not a transport grant.
+	LANChecking bool     `json:"-"` // Local UI only, never sent on the wire.
+	LANOnly     bool     `json:"-"` // Never use P2P, relay or offline storage for this send.
 }
 
 func (d DeviceInfo) Hint() string { return IDHint(d.DeviceID) }
@@ -76,6 +77,10 @@ func (d DeviceInfo) DisplayName() string {
 
 func (d DeviceInfo) Presence() string {
 	switch {
+	case d.LANChecking && d.Online:
+		return "局域网正在确认 · 公网在线"
+	case d.LANChecking:
+		return "局域网正在确认"
 	case d.LANFound && d.Online:
 		return "局域网已发现 · 公网在线"
 	case d.LANFound:

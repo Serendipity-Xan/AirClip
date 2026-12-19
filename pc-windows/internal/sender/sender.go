@@ -279,6 +279,8 @@ type Sender struct {
 	legacyRelay        legacyRelayCache
 	p2pOfferClient     *http.Client
 	lanProbeTimeout    time.Duration
+	lanRecovery        func(config.Config, protocol.DeviceInfo, uploadItem) (lanRecoverySession, error)
+	lanRediscovery     func(context.Context) []protocol.DeviceInfo // Windows tracked LAN only.
 	disableP2P         bool
 	p2pSTUNServers     []string
 	p2pIncludeLoopback bool
@@ -1006,7 +1008,29 @@ func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target prot
 	})
 }
 
-func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr string, client *http.Client, item uploadItem, workers int) (PushResult, error) {
+// Only Windows LAN-only senders opt in. The session owns neither POST.
+type lanRecoverySession interface {
+	check() error
+	put(context.Context, *http.Client, string, int, int64, int64) error
+	close()
+}
+
+func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, lanAddr string, client *http.Client, item uploadItem, workers int) (result PushResult, resultErr error) {
+	var recovery lanRecoverySession
+	if s.lanRecovery != nil {
+		var err error
+		recovery, err = s.lanRecovery(cfg, target, item)
+		if err != nil {
+			return PushResult{}, err
+		}
+		defer func() {
+			recovery.close()
+			// The generic retry callback would start a new transfer, not resume this one.
+			if resultErr != nil && item.task != nil {
+				item.task.Fail(FriendlyError(resultErr), nil)
+			}
+		}()
+	}
 	baseURL := "https://" + lanAddr
 	chunkSize := int64(LANMultipartChunkSize)
 	chunkCount := int((item.size + chunkSize - 1) / chunkSize)
@@ -1032,7 +1056,13 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 	if initResp.StatusCode != http.StatusOK {
 		apiErr := parseAPIError(initResp)
 		// Graceful backwards-compatibility fallback if peer lacks /api/v1/lan/multipart/*.
-		if initResp.StatusCode == http.StatusNotFound {
+		var api *APIError
+		if initResp.StatusCode == http.StatusNotFound && (recovery == nil || errors.As(apiErr, &api) && api.Code == "") {
+			if recovery != nil {
+				if err := recovery.check(); err != nil {
+					return PushResult{}, err
+				}
+			}
 			return s.doPush(ctx, cfg, target, baseURL+"/api/v1/lan/push", client, item, true)
 		}
 		return PushResult{}, apiErr
@@ -1056,6 +1086,21 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 		chunkCount = int((item.size + chunkSize - 1) / chunkSize)
 		if chunkCount < 1 {
 			chunkCount = 1
+		}
+	}
+
+	if recovery != nil && (chunkSize > 16<<20 || chunkCount > 65536 || initParsed.ChunkSize < 0 ||
+		(initParsed.ChunkCount != 0 && initParsed.ChunkCount != chunkCount) || (initParsed.Mode != "" && initParsed.Mode != protocol.ModeLAN)) {
+		return PushResult{}, errors.New("无效的局域网分片参数")
+	}
+
+	// Only opt-in Windows tracked transports need the negotiated geometry
+	// to verify a live session after an interrupted PUT.
+	if tr, ok := client.Transport.(interface {
+		trackLANSession(string, int64, int) error
+	}); ok {
+		if err := tr.trackLANSession(transferID, chunkSize, chunkCount); err != nil {
+			return PushResult{}, err
 		}
 	}
 
@@ -1096,7 +1141,10 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 				}
 				chunkURL := fmt.Sprintf("%s/api/v1/lan/multipart/%s/%d", baseURL, escapedID, idx)
 				var chunkErr error
-				for attempt := 0; attempt <= multipartChunkRetries; attempt++ {
+				if recovery != nil {
+					chunkErr = recovery.put(mpCtx, client, chunkURL, idx, offset, length)
+				}
+				for attempt := 0; recovery == nil && attempt <= multipartChunkRetries; attempt++ {
 					if mpCtx.Err() != nil {
 						return
 					}
@@ -1131,6 +1179,11 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 	completeURL := fmt.Sprintf("%s/api/v1/lan/multipart/%s/complete", baseURL, escapedID)
 	if err := item.task.Wait(ctx); err != nil {
 		return PushResult{}, err
+	}
+	if recovery != nil {
+		if err := recovery.check(); err != nil {
+			return PushResult{}, err
+		}
 	}
 	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, completeURL, nil)
 	if err != nil {
@@ -1481,13 +1534,45 @@ func (s *Sender) LANReachable(ctx context.Context, target protocol.DeviceInfo) b
 	return s.probeLAN(ctx, target) != ""
 }
 
-func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
-	if len(target.LANAddrs) == 0 || !isValidCertFP(target.LANCertFP) {
+// RecheckLAN is stricter than the legacy live-peer ping: an expired hint
+// must prove both its pinned certificate and the exact requested identity.
+func (s *Sender) RecheckLAN(ctx context.Context, target protocol.DeviceInfo) string {
+	if target.DeviceID == "" {
 		return ""
+	}
+	return s.probeLANIdentity(ctx, target, true)
+}
+
+func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) string {
+	return s.probeLANIdentity(ctx, target, false)
+}
+
+func (s *Sender) probeLANIdentity(ctx context.Context, target protocol.DeviceInfo, requireID bool) string {
+	return s.probeLANDetails(ctx, target, requireID).addr
+}
+
+type lanProbeResult struct {
+	addr       string
+	pull       *bool
+	identified bool
+}
+
+type lanObservationKey struct{}
+type lanObserver func(config.Config, protocol.DeviceInfo) func(string)
+
+// WithLANObservation lets an application renew its presence cache from the
+// winning authenticated ping. Legacy replies without a device ID do not count.
+func WithLANObservation(ctx context.Context, begin func(config.Config, protocol.DeviceInfo) func(string)) context.Context {
+	return context.WithValue(ctx, lanObservationKey{}, lanObserver(begin))
+}
+
+func (s *Sender) probeLANDetails(ctx context.Context, target protocol.DeviceInfo, requireID bool) lanProbeResult {
+	if len(target.LANAddrs) == 0 || !isValidCertFP(target.LANCertFP) {
+		return lanProbeResult{}
 	}
 	cfg := s.getConfig()
 	if strings.TrimSpace(cfg.Token) == "" {
-		return ""
+		return lanProbeResult{}
 	}
 
 	timeout := s.lanProbeTimeout
@@ -1502,7 +1587,11 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 
 	client := newPinnedLANClient(target.LANCertFP, timeout)
 	defer client.CloseIdleConnections()
-	replies := make(chan string, len(target.LANAddrs))
+	var observed func(string)
+	if begin, _ := ctx.Value(lanObservationKey{}).(lanObserver); begin != nil {
+		observed = begin(cfg, target)
+	}
+	replies := make(chan lanProbeResult, len(target.LANAddrs))
 	seen := make(map[string]bool)
 	for _, rawAddr := range target.LANAddrs {
 		addr := strings.TrimSpace(rawAddr)
@@ -1511,7 +1600,7 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 		}
 		seen[addr] = true
 		go func(hostPort string) {
-			var reply string
+			var reply lanProbeResult
 			defer func() { replies <- reply }()
 			pingURL := "https://" + hostPort + "/api/v1/lan/ping"
 			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, pingURL, nil)
@@ -1527,31 +1616,41 @@ func (s *Sender) probeLAN(ctx context.Context, target protocol.DeviceInfo) strin
 			if resp.StatusCode != http.StatusOK {
 				return
 			}
-			var ping protocol.LANPingResponse
+			var ping struct {
+				protocol.LANPingResponse
+				Pull any `json:"clipboard_pull_supported"`
+			}
 			if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&ping); err != nil {
 				return
 			}
-			if !ping.OK {
+			if !ping.OK || (requireID && ping.DeviceID == "") {
 				return
 			}
 			if ping.DeviceID != "" && target.DeviceID != "" && ping.DeviceID != target.DeviceID {
 				return
 			}
-			reply = hostPort
+			reply.addr = hostPort
+			reply.identified = target.DeviceID != "" && ping.DeviceID == target.DeviceID
+			if value, ok := ping.Pull.(bool); ok {
+				reply.pull = &value
+			}
 		}(addr)
 	}
 
 	for range len(seen) {
 		select {
 		case addr := <-replies:
-			if addr != "" {
+			if addr.addr != "" {
+				if observed != nil && addr.identified && probeCtx.Err() == nil {
+					observed(addr.addr)
+				}
 				return addr
 			}
 		case <-probeCtx.Done():
-			return ""
+			return lanProbeResult{}
 		}
 	}
-	return ""
+	return lanProbeResult{}
 }
 
 func newPinnedLANClient(expectedFP string, timeout time.Duration) *http.Client {

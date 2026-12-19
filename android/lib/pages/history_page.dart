@@ -3,8 +3,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../models/airclip_models.dart';
+import '../services/native_bridge.dart';
 import '../theme/airclip_theme.dart';
 import '../widgets/fl_card.dart';
+import '../widgets/history_swipe.dart';
+import '../widgets/lan_receive_panel.dart';
 import '../widgets/transfer_tasks.dart';
 
 enum _HistoryFilter { live, sent, received }
@@ -14,18 +17,22 @@ class HistoryPage extends StatefulWidget {
     super.key,
     required this.records,
     this.visible = true,
+    this.revision = 0,
+    this.showLanReceipts = true,
     this.activeBatches = 0,
     required this.onRefresh,
-    required this.onClear,
+    required this.onRemoved,
     required this.onCopyText,
     required this.onOpenUri,
   });
 
   final bool visible;
+  final int revision;
+  final bool showLanReceipts;
   final int activeBatches;
   final List<TransferRecord> records;
   final Future<void> Function() onRefresh;
-  final VoidCallback onClear;
+  final ValueChanged<Set<String>> onRemoved;
   final ValueChanged<String> onCopyText;
   final void Function(String uri, String kind, String filename) onOpenUri;
 
@@ -33,13 +40,63 @@ class HistoryPage extends StatefulWidget {
   State<HistoryPage> createState() => _HistoryPageState();
 }
 
-class _HistoryPageState extends State<HistoryPage> {
+class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   _HistoryFilter _last = _HistoryFilter.sent;
   late _HistoryFilter _filter;
+  int _request = 0;
+  bool _busy = false;
+  bool _reading = false;
+  bool _readFailed = false;
+  List<LanReceiveSummary> _receipts = const [];
+
+  Future<void> _readReceipts() async {
+    final request = ++_request;
+    _reading = false;
+    _readFailed = false;
+    if (!widget.visible ||
+        !widget.showLanReceipts ||
+        _filter != _HistoryFilter.received) {
+      return;
+    }
+    _reading = true;
+    List<LanReceiveSummary> rows;
+    var failed = false;
+    try {
+      rows = await NativeBridge.lanReceiveSummaries();
+    } catch (_) {
+      failed = true;
+      rows = const [];
+    }
+    if (mounted && request == _request) {
+      setState(() {
+        _receipts = rows;
+        _reading = false;
+        _readFailed = failed;
+      });
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _filter = widget.activeBatches > 0 ? _HistoryFilter.live : _last;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _readReceipts();
+    } else if (state == AppLifecycleState.paused) {
+      _request++;
+      if (_receipts.isNotEmpty) setState(() => _receipts = const []);
+    }
   }
 
   @override
@@ -47,6 +104,13 @@ class _HistoryPageState extends State<HistoryPage> {
     super.didUpdateWidget(oldWidget);
     if (widget.visible && !oldWidget.visible) {
       _filter = widget.activeBatches > 0 ? _HistoryFilter.live : _last;
+    }
+    if (oldWidget.visible != widget.visible ||
+        oldWidget.revision != widget.revision ||
+        oldWidget.showLanReceipts != widget.showLanReceipts ||
+        oldWidget.activeBatches != widget.activeBatches) {
+      _receipts = const [];
+      _readReceipts();
     }
   }
 
@@ -85,9 +149,10 @@ class _HistoryPageState extends State<HistoryPage> {
       appBar: AppBar(
         title: const Text('传输记录'),
         actions: [
-          if (widget.records.isNotEmpty)
+          if (_filter != _HistoryFilter.live &&
+              (filtered.isNotEmpty || _receipts.isNotEmpty))
             TextButton.icon(
-              onPressed: () => _confirmClear(context),
+              onPressed: _busy || _reading ? null : () => _confirmClear(context),
               icon: const Icon(Icons.delete_sweep_rounded, size: 18),
               label: const Text('清空'),
             ),
@@ -124,12 +189,19 @@ class _HistoryPageState extends State<HistoryPage> {
                       if (set.isNotEmpty) {
                         setState(() {
                           _filter = set.first;
+                          _receipts = const [];
+                          _readReceipts();
                           if (_filter != _HistoryFilter.live) _last = _filter;
                         });
                       }
                     },
                   ),
                 ),
+                if (_readFailed && _filter == _HistoryFilter.received)
+                  TextButton(
+                    onPressed: _readReceipts,
+                    child: const Text('无法读取待核实记录，点击重试'),
+                  ),
                 if (filtered.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   _buildRouteSummaryBar(filtered),
@@ -139,15 +211,19 @@ class _HistoryPageState extends State<HistoryPage> {
           ),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: widget.onRefresh,
+              onRefresh: () async {
+                await widget.onRefresh();
+                if (mounted) await _readReceipts();
+              },
               child: _filter == _HistoryFilter.live
                   ? ListView(
                       padding: const EdgeInsets.fromLTRB(16, 0, 16, 116),
                       physics: const AlwaysScrollableScrollPhysics(),
                       children: [if (widget.visible) const TransferTasks()],
                     )
-                  : filtered.isEmpty
+                  : filtered.isEmpty && _receipts.isEmpty
                   ? ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(24, 24, 24, 116),
                       children: [
                         const SizedBox(height: 64),
@@ -257,7 +333,7 @@ class _HistoryPageState extends State<HistoryPage> {
   };
 
   String _emptyDetail() => switch (_filter) {
-    _HistoryFilter.received => '从电脑端同步剪贴板、图片或文件后\n接收到的内容会按类型自动归档并显示在这里',
+    _HistoryFilter.received => '从其他设备接收剪贴板、图片或文件后\n接收到的内容会按类型自动归档并显示在这里',
     _ => '从相册、截图或文件管理器点击「分享 → AirClip」\n发送与接收记录会实时同步到这里',
   };
 
@@ -284,9 +360,17 @@ class _HistoryPageState extends State<HistoryPage> {
 
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 2, 16, 116),
-      itemCount: rows.length,
+      physics: const AlwaysScrollableScrollPhysics(),
+      itemCount: rows.length + (_receipts.isEmpty ? 0 : 1),
       itemBuilder: (context, index) {
-        final row = rows[index];
+        if (index == 0 && _receipts.isNotEmpty) {
+          return LanReceivePanel(
+            rows: _receipts,
+            onRemove: (row) => _remove(true, const {}, {row.historyId}),
+            onRemoveAll: _confirmStack,
+          );
+        }
+        final row = rows[_receipts.isEmpty ? index : index - 1];
         if (row.headerTitle != null) {
           return SectionHeader(title: row.headerTitle!);
         }
@@ -294,11 +378,15 @@ class _HistoryPageState extends State<HistoryPage> {
         return RepaintBoundary(
           child: Padding(
             padding: EdgeInsets.only(bottom: row.bottomGap),
-            child: _HistoryItemCard(
-              record: item,
-              timeLabel: _formatClock(item.dateTime),
-              onCopyText: widget.onCopyText,
-              onOpenUri: widget.onOpenUri,
+            child: HistorySwipe(
+              key: ValueKey(item.historyId),
+              onRemove: () => _remove(item.isReceived, {item.historyId}, const {}),
+              child: _HistoryItemCard(
+                record: item,
+                timeLabel: _formatClock(item.dateTime),
+                onCopyText: widget.onCopyText,
+                onOpenUri: widget.onOpenUri,
+              ),
             ),
           ),
         );
@@ -306,12 +394,77 @@ class _HistoryPageState extends State<HistoryPage> {
     );
   }
 
-  Future<void> _confirmClear(BuildContext context) async {
+  Future<void> _remove(
+    bool received,
+    Set<String> records,
+    Set<String> batches,
+  ) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await NativeBridge.removeHistory(
+        received: received,
+        records: records.toList(),
+        batches: batches.toList(),
+      );
+      if (!mounted) return;
+      widget.onRemoved(records);
+      setState(() {
+        _receipts = _receipts.where((r) => !batches.contains(r.historyId)).toList();
+      });
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('记录已变化或未能保存，请刷新后重试')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        _readReceipts();
+      }
+    }
+  }
+
+  Future<void> _confirmStack() async {
+    final ids = _receipts.map((r) => r.historyId).toSet();
+    if (_busy || ids.isEmpty) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('清空传输记录'),
-        content: const Text('确定清空本地保存的所有传输历史记录吗？此操作不会删除已保存的文件。'),
+        title: Text('移除这 ${ids.length} 批记录？'),
+        content: const Text('已保存的文件会保留'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('全部移除'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true) await _remove(true, const {}, ids);
+  }
+
+  Future<void> _confirmClear(BuildContext context) async {
+    if (_filter == _HistoryFilter.live || _busy || _reading) return;
+    if (_readFailed && _filter == _HistoryFilter.received) {
+      await _readReceipts();
+      return;
+    }
+    final received = _filter == _HistoryFilter.received;
+    final label = received ? '已接收' : '已发送';
+    final records = _filteredRecords.map((r) => r.historyId).toSet();
+    final batches = _receipts.map((r) => r.historyId).toSet();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('清空$label记录？'),
+        content: Text(batches.isEmpty
+            ? '仅移除本机的$label记录，已保存的文件会保留。'
+            : '包含 ${batches.length} 批待核实记录，已保存的文件会保留。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -324,7 +477,7 @@ class _HistoryPageState extends State<HistoryPage> {
         ],
       ),
     );
-    if (confirmed == true) widget.onClear();
+    if (mounted && confirmed == true) await _remove(received, records, batches);
   }
 }
 

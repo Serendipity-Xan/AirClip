@@ -8,6 +8,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LanProbeTest {
+    @Test fun conflictingDiscoveryRepliesNeverCombineAddresses() {
+        val round = AirClipNet.DiscoveryRound()
+        val one = DeviceInfo("phone-A", "phone", "android", true, listOf("127.0.0.1:1"), "a".repeat(64), 1L)
+        val another = one.copy(deviceId = "phone-B")
+        round.add(one)
+        round.add(one.copy(platform = "", lanAddrs = listOf("127.0.0.1:2")))
+        round.add(one)
+        assertEquals(listOf("127.0.0.1:1", "127.0.0.1:2"), round.devices().single().lanAddrs)
+        round.add(another)
+        round.add(one.copy(lanCertFp = "b".repeat(64)))
+        round.add(one)
+        assertEquals(listOf(another), round.devices())
+        val fresh = AirClipNet.DiscoveryRound()
+        fresh.add(one)
+        assertEquals(listOf(one), fresh.devices())
+    }
+
     @Test fun firstSuccessCancelsSlowerProbeRegardlessOfAddressOrder() {
         val started = CountDownLatch(1)
         val stopped = CountDownLatch(1)

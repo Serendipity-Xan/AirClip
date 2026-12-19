@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -18,13 +19,16 @@ import (
 )
 
 // SyncLANRoutes exchanges only settings with authenticated discovery results.
-// LAN file permissions do not apply to this endpoint.
-func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo) {
+// LAN file permissions do not apply to this endpoint. Return only peers that
+// completed a pinned, identity-checked exchange (not just a successful ping).
+func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo) []protocol.DeviceInfo {
 	if s.store == nil || ctx.Err() != nil {
-		return
+		return nil
 	}
 	cfg := s.getConfig()
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var confirmed []protocol.DeviceInfo
 	for _, peer := range peers {
 		if peer.DeviceID == "" || peer.DeviceID == cfg.DeviceID || cfg.Hidden(peer.DeviceID) {
 			continue
@@ -32,12 +36,16 @@ func (s *Sender) SyncLANRoutes(ctx context.Context, peers []protocol.DeviceInfo)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if addr := s.probeRoute(ctx, cfg, &peer); addr != "" {
-				s.exchangeRoute(ctx, cfg, peer, addr)
+			if addr := s.probeRoute(ctx, cfg, &peer); addr != "" && s.exchangeRoute(ctx, cfg, peer, addr) {
+				peer.LANAddrs = []string{addr}
+				mu.Lock()
+				confirmed = append(confirmed, peer)
+				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
+	return confirmed
 }
 
 // Use a single authentication snapshot for ping and exchange. A manually
@@ -46,6 +54,12 @@ func (s *Sender) probeRoute(ctx context.Context, cfg config.Config, peer *protoc
 	if ctx.Err() != nil || s.store != nil && !s.store.Get().SameRoutePeer(cfg, peer.DeviceID) {
 		return ""
 	}
+	applyLANPin(cfg, peer)
+	probe := Sender{getConfig: func() config.Config { return cfg }, lanProbeTimeout: s.lanProbeTimeout}
+	return probe.probeLAN(ctx, *peer)
+}
+
+func applyLANPin(cfg config.Config, peer *protocol.DeviceInfo) {
 	r := cfg.Routes[peer.DeviceID]
 	if r.Address != "" {
 		peer.LANCertFP = r.Fingerprint
@@ -53,8 +67,38 @@ func (s *Sender) probeRoute(ctx context.Context, cfg config.Config, peer *protoc
 	} else if peer.LANCertFP == "" {
 		peer.LANCertFP = r.Fingerprint
 	}
-	probe := Sender{getConfig: func() config.Config { return cfg }, lanProbeTimeout: s.lanProbeTimeout}
-	return probe.probeLAN(ctx, *peer)
+}
+
+// ProbeLiveLAN requires an exact identity before a read. An omitted capability
+// is unknown. The caller owns the start deadline and the idle read timeout.
+func ProbeLiveLAN(ctx context.Context, cfg config.Config, peer protocol.DeviceInfo) (string, *http.Client, *bool) {
+	applyLANPin(cfg, &peer)
+	// Discovered endpoints must be literal local addresses. A user-configured
+	// virtual LAN endpoint is still bound to the manual certificate pin.
+	var addresses []string
+	for _, raw := range peer.LANAddrs {
+		if liveLANAddress(raw, cfg.Routes[peer.DeviceID].Address) {
+			addresses = append(addresses, raw)
+		}
+	}
+	peer.LANAddrs = addresses
+	probe := Sender{getConfig: func() config.Config { return cfg }, lanProbeTimeout: time.Second}
+	result := probe.probeLANDetails(ctx, peer, true)
+	if result.addr == "" {
+		return "", nil, nil
+	}
+	client := newPinnedLANClient(peer.LANCertFP, 15*time.Second)
+	client.Timeout = 0
+	return result.addr, client, result.pull
+}
+
+func liveLANAddress(raw, manual string) bool {
+	ap, err := netip.ParseAddrPort(raw)
+	if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" {
+		return false
+	}
+	ip := ap.Addr().Unmap()
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || raw == manual && ip.IsGlobalUnicast()
 }
 
 func (s *Sender) exchangeRoute(ctx context.Context, cfg config.Config, peer protocol.DeviceInfo, addr string) bool {

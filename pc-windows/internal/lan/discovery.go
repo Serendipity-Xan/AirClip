@@ -71,9 +71,20 @@ func DiscoverPeers(ctx context.Context, token string, port int, timeout time.Dur
 // discovered group members on local private subnets where Wi-Fi may suppress
 // broadcasts. Hints are destinations only; every result needs a fresh reply.
 func DiscoverPeersWithHints(ctx context.Context, token string, port int, timeout time.Duration, hints []protocol.DeviceInfo) []protocol.DeviceInfo {
+	peers, _ := discoverPeers(ctx, token, port, timeout, hints)
+	return peers
+}
+
+// DiscoverPeersForCache also reports conflicting identities. Callers must
+// invalidate their hints for those IDs instead of treating them as UDP loss.
+func DiscoverPeersForCache(ctx context.Context, token string, port int, timeout time.Duration) ([]protocol.DeviceInfo, []string) {
+	return discoverPeers(ctx, token, port, timeout, nil)
+}
+
+func discoverPeers(ctx context.Context, token string, port int, timeout time.Duration, hints []protocol.DeviceInfo) ([]protocol.DeviceInfo, []string) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return nil
+		return nil, nil
 	}
 	if port <= 0 || port > 65535 {
 		port = DefaultDiscoveryPort
@@ -85,7 +96,7 @@ func DiscoverPeersWithHints(ctx context.Context, token string, port int, timeout
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -93,15 +104,23 @@ func DiscoverPeersWithHints(ctx context.Context, token string, port int, timeout
 		deadline = ctxDeadline
 	}
 	targets := discoveryTargetAddrs(port, hints)
-	peersByID := discoverAt(ctx, token, deadline, targets)
+	return discoveryResults(discoverAt(ctx, token, deadline, targets))
+}
+
+func discoveryResults(peersByID map[string]*protocol.DeviceInfo) ([]protocol.DeviceInfo, []string) {
 	out := make([]protocol.DeviceInfo, 0, len(peersByID))
-	for _, p := range peersByID {
+	var conflicts []string
+	for id, p := range peersByID {
+		if p == nil {
+			conflicts = append(conflicts, id)
+			continue
+		}
 		out = append(out, *p)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].DeviceID < out[j].DeviceID
 	})
-	return out
+	return out, conflicts
 }
 
 func discoverAt(ctx context.Context, token string, deadline time.Time, targets []*net.UDPAddr) map[string]*protocol.DeviceInfo {
@@ -173,38 +192,37 @@ func discoverAt(ctx context.Context, token string, deadline time.Time, targets [
 			continue
 		}
 		lanAddr := net.JoinHostPort(remoteIP, strconv.Itoa(reply.LANPort))
-		now := time.Now().Unix()
-
-		if existing, ok := peersByID[reply.DeviceID]; ok {
-			existing.LANAddrs = appendUniqueLANAddr(existing.LANAddrs, lanAddr)
-			if existing.LANCertFP == "" && reply.LANCertFP != "" {
-				existing.LANCertFP = strings.ToLower(strings.TrimSpace(reply.LANCertFP))
-			}
-			if existing.Name == "" || existing.Name == existing.DeviceID {
-				if name := strings.TrimSpace(reply.Name); name != "" {
-					existing.Name = name
-				}
-			}
-			existing.LastSeen = now
-			continue
-		}
-
-		name := strings.TrimSpace(reply.Name)
-		if name == "" {
-			name = reply.DeviceID
-		}
-		peersByID[reply.DeviceID] = &protocol.DeviceInfo{
-			DeviceID:  reply.DeviceID,
-			Name:      name,
-			Platform:  strings.TrimSpace(reply.Platform),
-			Online:    true,
-			LANAddrs:  []string{lanAddr},
-			LANCertFP: strings.ToLower(strings.TrimSpace(reply.LANCertFP)),
-			LastSeen:  now,
-		}
+		mergeDiscoveryReply(peersByID, reply, lanAddr, time.Now().Unix())
 	}
 
 	return peersByID
+}
+
+// Only merge addresses for the same authenticated identity and certificate.
+// A nil entry quarantines the ID until the end of this nonce's receive window.
+func mergeDiscoveryReply(peers map[string]*protocol.DeviceInfo, reply protocol.DiscoveryReply, addr string, now int64) {
+	id := reply.DeviceID
+	pin := strings.ToLower(strings.TrimSpace(reply.LANCertFP))
+	name := strings.TrimSpace(reply.Name)
+	if existing, ok := peers[id]; ok {
+		if existing == nil || existing.LANCertFP != pin {
+			peers[id] = nil
+			return
+		}
+		existing.LANAddrs = appendUniqueLANAddr(existing.LANAddrs, addr)
+		if (existing.Name == "" || existing.Name == id) && name != "" {
+			existing.Name = name
+		}
+		existing.LastSeen = now
+		return
+	}
+	if name == "" {
+		name = id
+	}
+	peers[id] = &protocol.DeviceInfo{
+		DeviceID: id, Name: name, Platform: strings.TrimSpace(reply.Platform), Online: true,
+		LANAddrs: []string{addr}, LANCertFP: pin, LastSeen: now,
+	}
 }
 
 func discoveryTargetAddrs(port int, hints []protocol.DeviceInfo) []*net.UDPAddr {
@@ -224,7 +242,31 @@ func discoveryTargetAddrs(port int, hints []protocol.DeviceInfo) []*net.UDPAddr 
 	}
 
 	addIP(net.IPv4bcast)
+	visitDiscoveryNetworks(func(local *net.IPNet, broadcast net.IP) {
+		for _, ip := range localHintIPs(local, broadcast, hints) {
+			addIP(ip)
+		}
+		if !broadcast.Equal(local.IP) {
+			addIP(broadcast)
+		}
+	})
+	addIP(net.IPv4(127, 0, 0, 1))
+	return out
+}
 
+// LocalHintIPs applies the same on-link checks to HTTPS rediscovery as UDP.
+// Do not contact a stale endpoint via the default route after a network change.
+func LocalHintIPs(hints []protocol.DeviceInfo) map[string]bool {
+	allowed := make(map[string]bool)
+	visitDiscoveryNetworks(func(local *net.IPNet, broadcast net.IP) {
+		for _, ip := range localHintIPs(local, broadcast, hints) {
+			allowed[ip.String()] = true
+		}
+	})
+	return allowed
+}
+
+func visitDiscoveryNetworks(visit func(*net.IPNet, net.IP)) {
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
 			if iface.Flags&net.FlagUp == 0 ||
@@ -250,20 +292,10 @@ func discoveryTargetAddrs(port int, hints []protocol.DeviceInfo) []*net.UDPAddr 
 				for i := 0; i < net.IPv4len; i++ {
 					bcast[i] = ip4[i] | ^ipNet.Mask[i]
 				}
-				for _, ip := range localHintIPs(ipNet, bcast, hints) {
-					addIP(ip)
-				}
-				if bcast.Equal(ip4) {
-					continue
-				}
-				addIP(bcast)
+				visit(ipNet, bcast)
 			}
 		}
 	}
-
-	// Include loopback so loopback-bound responders (such as unit tests or local emulators) reply too.
-	addIP(net.IPv4(127, 0, 0, 1))
-	return out
 }
 
 // Only use literal, on-link private IPv4 addresses. The advertised HTTPS

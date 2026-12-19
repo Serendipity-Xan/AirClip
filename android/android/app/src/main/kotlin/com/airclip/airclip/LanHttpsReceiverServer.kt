@@ -14,8 +14,8 @@ import java.net.InetSocketAddress
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
-import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -28,17 +28,20 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import kotlin.concurrent.write
 
 /**
  * Embedded LAN HTTPS server for Android on-demand Live Receiver Mode.
  *
  * Implements PROTOCOL.md §5.1 + LAN parallel multipart endpoints:
  *  - GET  /api/v1/lan/ping
+ *  - GET  /api/v1/lan/receipt
  *  - GET  /api/v1/lan/clipboard
  *  - POST /api/v1/lan/push
  *  - POST /api/v1/lan/multipart/init
  *  - PUT  /api/v1/lan/multipart/{transfer_id}/{chunk_index}
  *  - POST /api/v1/lan/multipart/{transfer_id}/complete
+ *  - POST /api/v1/lan/multipart/{transfer_id}/resume
  *
  * Features:
  *  - HTTP/1.1 Keep-Alive connection reuse across parallel workers & chunks
@@ -53,12 +56,17 @@ class LanHttpsReceiverServer private constructor(
     private val exchangePolicy: ((String, JSONObject?, String) -> AirClipConfig)? = null,
     private val tempDirProvider: () -> File,
     private val streamReceiver: (AirClipReceiverSink.IncomingMeta, InputStream) -> AirClipReceiverSink.ReceiveOutcome,
-    private val fileCommitter: (AirClipReceiverSink.IncomingMeta, File, Long) -> AirClipReceiverSink.ReceiveOutcome,
+    private val fileCommitter: (AirClipReceiverSink.IncomingMeta, File, Long, (() -> Unit)?) -> AirClipReceiverSink.ReceiveOutcome,
+    private val ledger: LanReceiveLedger,
+    private val removedPeer: (String) -> Boolean = { false },
     private val identity: TlsServerIdentity,
     private val onActivity: () -> Unit,
     private val onTransferStateChange: ((Boolean) -> Unit)?,
     private val idleTimeoutMs: Long,
-    private val janitorIntervalMs: Long
+    private val janitorIntervalMs: Long,
+    private val available: () -> Boolean = { true },
+    private val onChunkRead: ((Int, Int) -> Unit)? = null,
+    private val dropBeforeRequest: ((String) -> Boolean)? = null
 ) {
     constructor(
         context: Context,
@@ -69,6 +77,7 @@ class LanHttpsReceiverServer private constructor(
     ) : this(
         context = context.applicationContext,
         configProvider = { prefs.loadConfig() },
+        available = { !ForegroundReceiverManager.removed },
         clipboard = { cfg, pull, remote, out, running ->
             LanClipboardResponse.serve(context.applicationContext, prefs, cfg, pull, remote, out, running)
         },
@@ -83,14 +92,17 @@ class LanHttpsReceiverServer private constructor(
                 postNotification = true
             )
         },
-        fileCommitter = { meta, file, startedAtMs ->
+        ledger = LanReceiveLedger(File(context.applicationContext.noBackupFilesDir, "lan-receipts-v1"), syncDirectory = true),
+        removedPeer = prefs::isRemoved,
+        fileCommitter = { meta, file, startedAtMs, checkPublication ->
             AirClipReceiverSink.receivePreassembledFile(
                 context = context.applicationContext,
                 prefs = prefs,
                 meta = meta,
                 sourceFile = file,
                 startedAtMs = startedAtMs,
-                postNotification = true
+                postNotification = true,
+                lanBeforePublish = checkPublication
             )
         },
         identity = identity,
@@ -102,6 +114,7 @@ class LanHttpsReceiverServer private constructor(
 
     private class MultipartSession(
         val id: String,
+        val receipt: LanReceiveItem?,
         val meta: AirClipReceiverSink.IncomingMeta,
         // A new route may already own this batch/index when a stale session expires.
         val job: TransferTasks.Job,
@@ -113,9 +126,9 @@ class LanHttpsReceiverServer private constructor(
         val chunkCount: Int,
         val startedAtMs: Long
     ) {
-        val stateLock = Any()
-        val received = BooleanArray(chunkCount)
-        var receivedCount = 0
+        // Stable local key for progress, cleanup and the temp file. Only the wire handle rotates.
+        @Volatile var wireId = id
+        val parts = LanMultipartParts(chunkCount)
         val bytesReceived = AtomicLong(0L)
         val lastActivityMs = AtomicLong(startedAtMs)
 
@@ -164,6 +177,33 @@ class LanHttpsReceiverServer private constructor(
 
     fun activeMultipartSessionCount(): Int = sessions.size
 
+    private fun releaseReceipt(item: LanReceiveItem) {
+        LanReceiveGaps.abort(ledger.directory, item)
+        LanReceiveSummary.finished(item)
+    }
+
+    private fun gapNow() = if (context == null) LanExplicitControl.now() else android.os.SystemClock.elapsedRealtime()
+    internal fun nextGap() = LanReceiveGaps.next(ledger.directory, gapNow())
+    internal fun revokeGaps(config: AirClipConfig, invalidateRestarts: Boolean = true) {
+        if (invalidateRestarts) ledger.invalidateRestarts()
+        if (LanReceiveGaps.revokeUnless(ledger.directory, config) { !removedPeer(it) && config.routes[it]?.conflict == null }) {
+            gapChanged()
+        }
+    }
+    private fun gapChanged() {
+        if (context != null) ForegroundReceiverManager.controlGapChanged()
+    }
+
+    // At most eight entries. A candidate is not a lease; recheck under fileLock.
+    private fun findSession(id: String) = sessions.values.firstOrNull { it.wireId == id }
+
+    private fun stale(sess: MultipartSession): Boolean = !sess.job.active ||
+        TransferTasks.get(sess.meta) !== sess.job ||
+        System.currentTimeMillis() - maxOf(sess.lastActivityMs.get(), sess.job.seen) >= idleTimeoutMs
+
+    private fun owns(sess: MultipartSession, id: String): Boolean = running.get() &&
+        sessions[sess.id] === sess && sess.wireId == id && !sess.closed.get() && !stale(sess)
+
     fun start(preferredPort: Int = DEFAULT_LAN_PORT): Int {
         if (!running.compareAndSet(false, true)) return boundPort
         cleanupStaleTempFiles()
@@ -184,7 +224,10 @@ class LanHttpsReceiverServer private constructor(
         boundPort = sock.localPort
 
         janitorExecutor.scheduleWithFixedDelay(
-            { sweepExpiredSessions() },
+            {
+                sweepExpiredSessions()
+                if (nextGap() != null) runCatching { synchronized(Routes) { revokeGaps(configProvider(), invalidateRestarts = false) } }
+            },
             janitorIntervalMs,
             janitorIntervalMs,
             TimeUnit.MILLISECONDS
@@ -226,7 +269,8 @@ class LanHttpsReceiverServer private constructor(
 
     private fun releaseSessionTransferState(sess: MultipartSession) {
         if (sess.stateReleased.compareAndSet(false, true)) {
-            if (sess.job.active) sess.job.fail("局域网接收中断，请让发送方重新发送", null)
+            sess.receipt?.let(::releaseReceipt)
+            if (sess.job.active) sess.job.fail(if (sess.receipt == null) "局域网接收中断，请让发送方重新发送" else "局域网接收中断，请核对接收结果", null)
             else if (sess.job.state == "cancelled") sess.job.finish(false)
             onTransferStateChange?.invoke(false)
         }
@@ -246,18 +290,13 @@ class LanHttpsReceiverServer private constructor(
     }
 
     private fun sweepExpiredSessions() {
-        val now = System.currentTimeMillis()
         val it = sessions.entries.iterator()
         while (it.hasNext()) {
             val entry = it.next()
             val sess = entry.value
-            val task = sess.job
-            if (!task.active || TransferTasks.get(sess.meta) !== task ||
-                now - maxOf(sess.lastActivityMs.get(), task.seen) > idleTimeoutMs) {
-                if (sessions.remove(entry.key, sess)) {
-                    sess.closeAndDeleteTemp()
-                    releaseSessionTransferState(sess)
-                }
+            if (stale(sess) && sess.fileLock.write { stale(sess) && sessions.remove(entry.key, sess) }) {
+                sess.closeAndDeleteTemp()
+                releaseSessionTransferState(sess)
             }
         }
     }
@@ -286,6 +325,7 @@ class LanHttpsReceiverServer private constructor(
                         break
                     } ?: break
 
+                    val requestEpoch = TransferTasks.removalEpoch
                     val parts = requestLine.split(' ')
                     if (parts.size < 2) {
                         sendJson(rawOut, 400, "Bad Request", """{"ok":false,"error":"bad request line"}""", keepAlive = false)
@@ -294,6 +334,7 @@ class LanHttpsReceiverServer private constructor(
                     val method = parts[0].uppercase(Locale.ROOT)
                     val fullPath = parts[1]
                     val path = fullPath.substringBefore('?')
+                    if (dropBeforeRequest?.invoke(path) == true) break
                     val httpVersion = if (parts.size >= 3) parts[2].uppercase(Locale.ROOT) else "HTTP/1.1"
 
                     val headers = LinkedHashMap<String, String>()
@@ -304,9 +345,9 @@ class LanHttpsReceiverServer private constructor(
                         if (colon > 0) {
                             val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                             val v = line.substring(colon + 1).trim()
-                            if (path == "/api/v1/lan/clipboard" && k in headers &&
-                                (k == "authorization" || k == "content-length" || k == "x-airclip-from-id" || k == "x-airclip-to-id")) {
-                                sendJson(rawOut, 400, "Bad Request", "{}", keepAlive = false)
+                            if (k in headers && (k == "authorization" || k == "content-length" ||
+                                    k == "transfer-encoding" || k.startsWith("x-airclip-"))) {
+                                reject(rawOut, "INVALID_HEADERS")
                                 return
                             }
                             headers[k] = v
@@ -319,12 +360,85 @@ class LanHttpsReceiverServer private constructor(
                     val config = configProvider()
                     val auth = headers["authorization"].orEmpty()
                     val expectedAuth = "Bearer ${config.token}"
-                    if (config.token.isBlank() || !AirClipNet.constantTimeEquals(auth, expectedAuth)) {
+                    if (config.token.isBlank() || !MessageDigest.isEqual(auth.toByteArray(), expectedAuth.toByteArray())) {
                         sendJson(rawOut, 401, "Unauthorized", """{"ok":false,"code":"UNAUTHORIZED","error":"unauthorized"}""", keepAlive = false)
                         break
                     }
 
+                    // Paused workers can outlive removal. The socket is not permission
+                    // to accept even control requests until the next foreground entry.
+                    if (!available() || requestEpoch != TransferTasks.removalEpoch) {
+                        sendJson(rawOut, 503, "Service Unavailable", """{"ok":false,"code":"TARGET_OFFLINE"}""", keepAlive = false)
+                        break
+                    }
+                    val query = method == "GET" && path == "/api/v1/lan/receipt"
+                    val fileRequest = method == "POST" && (path == "/api/v1/lan/push" || path == "/api/v1/lan/multipart/init")
+                    val resume = if (method == "POST") RESUME_PATH.matchEntire(path)?.groupValues?.get(1) else null
+                    val control = query || resume != null
+                    val removalPause = headers["x-airclip-removal-pause"]
+                    if (removalPause != null && (resume == null || !PAUSE_ID.matches(removalPause))) {
+                        reject(rawOut, "INVALID_HEADERS")
+                        break
+                    }
+                    val gapHeaders = "x-airclip-gap-id" in headers || "x-airclip-previous-gap" in headers ||
+                        "x-airclip-restart-after" in headers
+                    val gapEnd = headers["x-airclip-gap-end"]
+                    val gapTask = headers["x-airclip-task"]?.startsWith("gap:") == true
+                    val cancelBatch = headers["x-airclip-cancel-batch"]
+                    if ((cancelBatch != null && (cancelBatch != "1" || gapTask || method != "POST" ||
+                            fullPath != "/api/v1/lan/control" || headers["x-airclip-control-version"] != "1" ||
+                            headers["x-airclip-state"] != "cancelled" || "x-airclip-resume-id" in headers)) ||
+                        (gapHeaders && (!fileRequest || fullPath != path || "x-airclip-receipt" !in headers)) ||
+                        (gapTask && (method != "POST" || path != "/api/v1/lan/control")) ||
+                        (gapEnd != null && (gapEnd != "1" || !gapTask))) {
+                        reject(rawOut, "INVALID_HEADERS")
+                        break
+                    }
+                    val receipt = if (control || (fileRequest && ("x-airclip-receipt" in headers || "x-airclip-sha256" in headers))) {
+                        val item = LanReceiveItem.parse(config,
+                            if (removalPause == null) headers else headers - "x-airclip-removal-pause", control)
+                        if (item == null || (control && fullPath != path)) {
+                            reject(rawOut, "INVALID_HEADERS")
+                            break
+                        }
+                        if (!allowed(item)) {
+                            reject(rawOut, "ROUTE_DISABLED")
+                            break
+                        }
+                        item
+                    } else null
+                    if (fileRequest && receipt == null) {
+                        val error = try {
+                            synchronized(Routes) {
+                                val fresh = configProvider()
+                                val from = headers["x-airclip-from-id"].orEmpty()
+                                val batch = headers["x-airclip-batch-id"].orEmpty()
+                                if (fresh.token != config.token || fresh.connectionEpoch != config.connectionEpoch ||
+                                    !LanReceiveGaps.permitsLegacy(ledger, fresh, from, batch, gapNow())) "ROUTE_DISABLED" else null
+                            }
+                        } catch (e: LanReceiveGaps.Rejected) { e.code }
+                        if (error != null) {
+                            reject(rawOut, error)
+                            break
+                        }
+                    }
+                    // The extra gap is for verified LAN files, not an extension of legacy,
+                    // clipboard or policy access. Ping and GET never call onActivity().
+                    if (context != null && receipt == null && path != "/api/v1/lan/ping" &&
+                        path != "/api/v1/lan/control" && !ForegroundReceiverManager.ordinaryListener()) {
+                        reject(rawOut, "ROUTE_DISABLED")
+                        break
+                    }
                     val keepAliveAfter = when {
+                        method == "HEAD" && path in listOf(LivePullTicket.CONFIRM, LivePullTicket.PENDING) -> {
+                            val accepted = running.get() && !removedPeer(headers["x-airclip-from-id"].orEmpty()) &&
+                                LivePullTicket.accept(fullPath, config, s.inetAddress, headers)
+                            val status = if (accepted) "204 No Content" else "403 Forbidden"
+                            rawOut.write("HTTP/1.1 $status\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray())
+                            rawOut.flush()
+                            false
+                        }
+                        control -> handleReceipt(checkNotNull(receipt), rawOut, resume, removalPause)
                         method == "POST" && path == "/api/v1/routes/peer" -> {
                             val response = runCatching {
                                 val length = headers["content-length"]?.toIntOrNull() ?: 0
@@ -334,7 +448,10 @@ class LanHttpsReceiverServer private constructor(
                                 val request = JSONObject(String(data, Charsets.UTF_8))
                                 val peer = request.getString("device")
                                 require(peer.isNotBlank() && peer != config.deviceId && request.getString("target") == config.deviceId)
-                                val fresh = exchangePolicy?.invoke(peer, request.optJSONObject("policy"), config.token) ?: config
+                                val fresh = synchronized(Routes) {
+                                    (exchangePolicy?.invoke(peer, request.optJSONObject("policy"), config.token) ?: config)
+                                        .also { revokeGaps(it, invalidateRestarts = config.routes[peer] != it.routes[peer]) }
+                                }
                                 JSONObject().put("device", fresh.deviceId).put("target", peer)
                                     .put("policy", fresh.routes[peer]?.policy?.json()).toString()
                             }.getOrNull()
@@ -343,17 +460,66 @@ class LanHttpsReceiverServer private constructor(
                             response != null && clientWantsKeepAlive
                         }
                         method=="POST" && path=="/api/v1/lan/control" -> {
-                            val state=TransferTasks.peer(headers["x-airclip-task"].orEmpty(),headers["x-airclip-state"].orEmpty())
-                            if(state=="cancelled") sweepExpiredSessions()
-                            sendJson(rawOut,200,"OK",JSONObject().put("state",state).put("group",TransferTasks.group(headers["x-airclip-task"].orEmpty())).toString(),keepAlive=clientWantsKeepAlive)
-                            clientWantsKeepAlive
+                            // A late heartbeat cannot renew a lease that has already expired.
+                            sweepExpiredSessions()
+                            val task = headers["x-airclip-task"].orEmpty()
+                            var rejection = "ROUTE_DISABLED"
+                            val result = if (gapTask || "x-airclip-control-version" in headers || "x-airclip-pause-id" in headers ||
+                                "x-airclip-resume-id" in headers) {
+                                val frame = LanExplicitControl.request(headers)
+                                val from = headers["x-airclip-from-id"].orEmpty()
+                                synchronized(Routes) {
+                                    val fresh = configProvider()
+                                    if (frame == null || path != fullPath || !running.get() || !available() ||
+                                        requestEpoch != TransferTasks.removalEpoch || fresh.token != config.token ||
+                                        fresh.connectionEpoch != config.connectionEpoch || fresh.deviceId != headers["x-airclip-to-id"]) null
+                                    else {
+                                        val authorized = !removedPeer(from) && fresh.routes[from]?.conflict == null && fresh.allowed(from) and LAN != 0
+                                        if (cancelBatch != null) {
+                                            if (!authorized || !available()) null
+                                            else try { LanReceiveGaps.cancelActivePeer(ledger.directory, fresh, headers, frame) }
+                                            catch (e: LanReceiveGaps.Rejected) { rejection = e.code; null }
+                                        } else if (!gapTask) synchronized(TransferTasks) {
+                                            TransferTasks.lanPeer(fresh, headers, frame, authorized)
+                                        }
+                                        else if (gapEnd != null && (frame.state == "paused" || "x-airclip-resume-id" in headers)) null
+                                        else try { LanReceiveGaps.control(ledger, fresh, headers, frame, authorized && available(), gapNow()) }
+                                        catch (e: LanReceiveGaps.Rejected) { rejection = e.code; null }
+                                    }
+                                }
+                            } else {
+                                val state = TransferTasks.peer(task, headers["x-airclip-state"].orEmpty())
+                                JSONObject().put("state", state).put("group", TransferTasks.group(task))
+                            }
+                            if (gapTask) gapChanged()
+                            if (result == null) reject(rawOut, rejection) else {
+                                if (result.optString("state") == "cancelled") sweepExpiredSessions()
+                                sendJson(rawOut, 200, "OK", result.toString(), keepAlive = clientWantsKeepAlive)
+                                clientWantsKeepAlive
+                            }
                         }
                         method == "GET" && path == "/api/v1/lan/clipboard" -> {
                             val pull = ClipboardPull.lan(headers, config.deviceId)
-                            if (pull == null || clipboard == null) {
+                            if (pull == null || clipboard == null || path != fullPath) {
                                 sendJson(rawOut, 400, "Bad Request", """{"error":"请刷新设备并选择正确的手机后重试"}""", keepAlive = false)
                             } else {
-                                clipboard.invoke(config, pull, s.inetAddress.hostAddress.orEmpty(), rawOut) { running.get() }
+                                // This GET is bodyless and closes after one response. EOF (or unexpected
+                                // input) withdraws a pending prompt, including on requester cancellation.
+                                val connected = java.util.concurrent.atomic.AtomicBoolean(true)
+                                if (pull.confirmId != null) workerPool.execute {
+                                    try {
+                                        rawIn.read()
+                                        connected.set(false)
+                                    } catch (_: SocketTimeoutException) {
+                                        // After 30 s the 15 s prompt is over. A slow file may still be streaming.
+                                    } catch (_: java.io.IOException) {
+                                        connected.set(false)
+                                    }
+                                }
+                                clipboard.invoke(config, pull, s.inetAddress.hostAddress.orEmpty(), rawOut) {
+                                    connected.get() && running.get() && available() && requestEpoch == TransferTasks.removalEpoch && !removedPeer(pull.desktop) &&
+                                        (context == null || ForegroundReceiverManager.ordinaryListener())
+                                }
                             }
                             false
                         }
@@ -363,6 +529,10 @@ class LanHttpsReceiverServer private constructor(
                                 put("device_id", config.deviceId)
                                 put("name", config.deviceName)
                                 put("platform", "android")
+                                if (clipboard != null) put("clipboard_pull_supported", true)
+                                put("receipt_version", 1)
+                                put("resume_version", 1)
+                                put("gap_version", 1)
                             }.toString()
                             sendJson(rawOut, 200, "OK", body, keepAlive = clientWantsKeepAlive)
                             clientWantsKeepAlive
@@ -373,7 +543,7 @@ class LanHttpsReceiverServer private constructor(
                             onActivity()
                             onTransferStateChange?.invoke(true)
                             try {
-                                handleLanPush(headers, rawIn, rawOut, clientWantsKeepAlive)
+                                handleLanPush(headers, rawIn, rawOut, clientWantsKeepAlive, receipt, requestEpoch)
                             } finally {
                                 onTransferStateChange?.invoke(false)
                                 onActivity()
@@ -383,13 +553,20 @@ class LanHttpsReceiverServer private constructor(
                         method == "POST" && path == "/api/v1/lan/multipart/init" -> {
                             val drained = drainEmptyOrSmallBody(headers, rawIn)
                             onActivity()
-                            handleMultipartInit(headers, rawOut, clientWantsKeepAlive && drained)
+                            try {
+                                handleMultipartInit(headers, rawOut, clientWantsKeepAlive && drained, receipt, requestEpoch)
+                            } catch (e: Exception) {
+                                if (receipt != null && sessions.values.none { it.receipt === receipt }) {
+                                    releaseReceipt(receipt)
+                                }
+                                throw e
+                            }
                         }
 
                         path.startsWith("/api/v1/lan/multipart/") -> {
                             s.soTimeout = 120_000
                             onActivity()
-                            handleMultipartSubroute(method, path, headers, rawIn, rawOut, clientWantsKeepAlive)
+                            handleMultipartSubroute(method, path, headers, rawIn, rawOut, clientWantsKeepAlive, requestEpoch)
                         }
 
                         else -> {
@@ -431,11 +608,236 @@ class LanHttpsReceiverServer private constructor(
         return true
     }
 
+    private fun allowed(item: LanReceiveItem): Boolean = synchronized(Routes) {
+        running.get() && available() && !removedPeer(item.from) && item.authorized(configProvider())
+    }
+
+    private fun reject(out: OutputStream, code: String): Boolean {
+        val (status, reason) = when (code) {
+            "INVALID_HEADERS" -> 400 to "Bad Request"
+            "RECORD_FAILED", "CANCEL_UNCONFIRMED" -> 500 to "Internal Server Error"
+            else -> 409 to "Conflict"
+        }
+        sendJson(out, status, reason, JSONObject().put("ok", false).put("code", code).toString(), false)
+        return false
+    }
+
+    private fun handleReceipt(item: LanReceiveItem, out: OutputStream, resume: String?, removalPause: String?): Boolean {
+        val state = try { ledger.lookup(item) } catch (_: Exception) { return reject(out, "RECORD_FAILED") }
+        if (!allowed(item)) return reject(out, "ROUTE_DISABLED")
+        val body = when (state) {
+            LanReceiveLedger.State.CONFLICT -> return reject(out, "RECEIPT_CONFLICT")
+            LanReceiveLedger.State.UNKNOWN -> {
+                val snapshot = try { partial(item, resume, removalPause) } catch (_: IOException) { return reject(out, "RECORD_FAILED") }
+                if (snapshot == null && resume != null) return reject(out, "DELIVERY_UNCONFIRMED")
+                if (snapshot != null) snapshot else try {
+                    synchronized(Routes) {
+                        if (!allowed(item)) null
+                        else LanReceiveGaps.unknown(ledger, item, configProvider())
+                            ?: JSONObject().put("ok", true).put("state", "unknown")
+                    } ?: return reject(out, "ROUTE_DISABLED")
+                } catch (_: IOException) { return reject(out, "RECORD_FAILED") }
+            }
+            LanReceiveLedger.State.DELIVERED -> {
+                if (resume != null) return reject(out, "DELIVERY_UNCONFIRMED")
+                synchronized(Routes) {
+                    val fresh = configProvider()
+                    if (!running.get() || !available() || removedPeer(item.from) || !item.authorized(fresh)) null
+                    else LanReceiveGaps.delivered(ledger, item, fresh, gapNow())
+                } ?: return reject(out, "ROUTE_DISABLED")
+            }
+        }
+        sendJson(out, 200, "OK", body.toString(), false)
+        return false
+    }
+
+    // GET observes only; POST changes the handle while excluding old writes, close and complete.
+    private fun partial(item: LanReceiveItem, resume: String?, removalPause: String?): JSONObject? {
+        val sess = sessions.values.firstOrNull { it.receipt?.claim == item.claim } ?: return null
+        if (!ledger.isReserved(item)) return null
+        return sess.fileLock.write {
+            if (!owns(sess, resume ?: sess.wireId) || !sess.channel.isOpen || !sess.tempFile.isFile ||
+                sess.tempFile.length() != item.size || !sess.tempFile.canWrite()) return@write null
+            val bitmap = sess.parts.receivedHex()
+            val next = if (resume == null) sess.wireId else "lanmp_${AirClipNet.randomHex(16)}"
+            val result = item.partial(next, sess.chunkSize, sess.chunkCount, bitmap)
+            // The exact claim identifies the same original session; no click can
+            // unlock another pause or rotate an old handle after a later swipe.
+            synchronized(Routes) {
+                synchronized(TransferTasks) {
+                    val original = sess.receipt ?: return@write null
+                    if (!allowed(item) || configProvider().routes[item.from]?.conflict != null ||
+                        !owns(sess, resume ?: sess.wireId) || !ledger.isReserved(item) ||
+                        (original.controlled && !LanReceiveGaps.hasOwner(ledger.directory, original, sess.job)) ||
+                        ledger.cancelled(item.batchCancellation) != LanReceiveLedger.CancelState.NONE) return@write null
+                    if (removalPause != null) {
+                        if (!sess.job.resumeRemoval(removalPause)) return@write null
+                    } else if (!writable(sess)) {
+                        val pause = sess.job.removalPauseId() ?: return@write null
+                        if (resume != null) return@write null
+                        return@write result.put("removal_pause_id", pause)
+                    }
+                    if (resume != null) {
+                        sess.wireId = next
+                        sess.touch()
+                    }
+                    result
+                }
+            }
+        }
+    }
+
+    private fun writable(sess: MultipartSession): Boolean = sess.job.state == "running" &&
+        sess.job.remote == "running" && !sess.job.heldForRemoval && (sess.receipt?.controlled != true ||
+        LanReceiveGaps.hasOwner(ledger.directory, sess.receipt, sess.job))
+
+    private fun reserve(item: LanReceiveItem, out: OutputStream, requestEpoch: String): Boolean {
+        val admitted = try {
+            synchronized(Routes) {
+                synchronized(TransferTasks) {
+                    requestEpoch == TransferTasks.removalEpoch && allowed(item) &&
+                        LanReceiveGaps.admit(ledger, item, configProvider(), gapNow())
+                }
+            }
+        } catch (e: LanReceiveGaps.Rejected) { return reject(out, e.code) }
+        if (!admitted) return reject(out, "ROUTE_DISABLED")
+        val code = try {
+            if (ledger.reserve(item)) {
+                LanReceiveSummary.reserved(ledger.directory, item)
+                return true
+            }
+            if (ledger.lookup(item) == LanReceiveLedger.State.CONFLICT) "RECEIPT_CONFLICT" else "DELIVERY_UNCONFIRMED"
+        } catch (_: Exception) { "RECORD_FAILED" }
+        LanReceiveGaps.abort(ledger.directory, item)
+        return reject(out, code)
+    }
+
+    private fun receiveVerifiedPush(
+        item: LanReceiveItem, meta: AirClipReceiverSink.IncomingMeta, input: InputStream, requestEpoch: String
+    ): AirClipReceiverSink.ReceiveOutcome {
+        val started = System.currentTimeMillis()
+        val file = try {
+            File.createTempFile("lan-", ".part", tempDirProvider().apply { mkdirs() })
+        } catch (_: IOException) {
+            LanReceiveSummary.note(item, LanReceiveSummary.Outcome.TEMP)
+            return AirClipReceiverSink.ReceiveOutcome(false, 0L, meta.kind, error = "无法创建接收文件")
+        }
+        try {
+            val job = receiveVerifiedJob(item, meta, requestEpoch)
+            val outcome = try {
+                val source = job.wrap(input)
+                file.outputStream().use { out ->
+                    val buffer = ByteArray(IO_BUFFER_BYTES)
+                    var remaining = item.size
+                    while (remaining > 0) {
+                        val n = source.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                        if (n < 0) throw EOFException()
+                        out.write(buffer, 0, n)
+                        remaining -= n
+                    }
+                    if (source.read() != -1) throw IOException("接收文件长度不符")
+                }
+                commitVerified(item, meta, file, started, job)
+            } catch (_: Exception) {
+                AirClipReceiverSink.ReceiveOutcome(false, 0L, meta.kind, error = "接收文件未确认")
+            }
+            if (outcome.ok) job.finish(true) else job.fail("接收文件未确认")
+            return outcome
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun receiveVerifiedJob(item: LanReceiveItem, meta: AirClipReceiverSink.IncomingMeta, requestEpoch: String): TransferTasks.Job =
+        synchronized(Routes) {
+            synchronized(TransferTasks) {
+                check(requestEpoch == TransferTasks.removalEpoch)
+                fun create(): TransferTasks.Job {
+                    val job = TransferTasks.receive(context, meta)
+                    job.bindLanReceiver(item.from, item.identity.to, item.controlled, item::authorized)
+                    if (context != null && meta.batchTotal >= 2) {
+                        job.bindLanCancellation { ForegroundReceiverManager.cancelLanBatch(this, item.identity) }
+                    }
+                    return job
+                }
+                if (item.controlled) LanReceiveGaps.bindActive(ledger.directory, item, ::create) {
+                    val fresh = configProvider()
+                    running.get() && available() && !removedPeer(item.from) && item.authorized(fresh) &&
+                        fresh.routes[item.from]?.conflict == null
+                } else {
+                    check(allowed(item))
+                    create()
+                }
+            }
+        }
+
+    private fun commitVerified(
+        item: LanReceiveItem, meta: AirClipReceiverSink.IncomingMeta, file: File,
+        started: Long, job: TransferTasks.Job
+    ): AirClipReceiverSink.ReceiveOutcome {
+        fun checkpoint() {
+            job.await()
+            check(TransferTasks.get(meta) === job && allowed(item)) { "接收许可已失效" }
+        }
+        val failed = AirClipReceiverSink.ReceiveOutcome(false, 0L, meta.kind, error = "接收文件未确认")
+        return try {
+            checkpoint()
+            if (file.length() != item.size) {
+                LanReceiveSummary.note(item, LanReceiveSummary.Outcome.LENGTH)
+                return failed
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(IO_BUFFER_BYTES)
+                while (true) {
+                    job.await()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            if (AirClipNet.bytesToHex(digest.digest()) != item.sha256) {
+                LanReceiveSummary.note(item, LanReceiveSummary.Outcome.DIGEST)
+                return failed
+            }
+            checkpoint()
+            val historyMeta = meta.copy(onHistoryPublished = {
+                LanReceiveSummary.note(item, LanReceiveSummary.Outcome.SAVED)
+            })
+            var reachedPublication = false
+            val saved = fileCommitter(historyMeta, file, started) {
+                reachedPublication = true
+                checkpoint()
+                if (item.controlled) synchronized(Routes) {
+                    LanReceiveGaps.beforePublish(ledger.directory, item, job)
+                }
+            }
+            // After the publish boundary an error cannot prove that the file is absent.
+            if (!saved.ok && !saved.skipped && !reachedPublication) {
+                LanReceiveSummary.note(item, LanReceiveSummary.Outcome.STORAGE)
+            }
+            if (!saved.ok || saved.skipped || saved.bytesReceived != item.size) return failed
+            // This proof belongs to the authenticated original group even if settings now change.
+            ledger.confirm(item)
+            if (!allowed(item)) return failed
+            if (item.controlled) {
+                if (!LanReceiveGaps.confirmed(ledger.directory, item, job, gapNow(), ::gapNow,
+                        { val fresh = configProvider()
+                            available() && !removedPeer(item.from) && item.authorized(fresh) && fresh.routes[item.from]?.conflict == null
+                        }, ::gapChanged)) return failed
+                if (context != null) ForegroundReceiverManager.refreshControlGap()
+            } else if (context != null) ForegroundReceiverManager.confirmedLan(this, item, meta, job)
+            saved
+        } catch (_: Exception) { failed }
+    }
+
     private fun handleLanPush(
         headers: Map<String, String>,
         rawIn: BufferedInputStream,
         rawOut: OutputStream,
-        clientWantsKeepAlive: Boolean
+        clientWantsKeepAlive: Boolean,
+        receipt: LanReceiveItem?,
+        requestEpoch: String
     ): Boolean {
         val fromId = headers["x-airclip-from-id"].orEmpty()
         val fromName = AirClipNet.urlDecodeHeader(headers["x-airclip-from-name"].orEmpty())
@@ -443,7 +845,7 @@ class LanHttpsReceiverServer private constructor(
         val batchId = headers["x-airclip-batch-id"].orEmpty().ifBlank { "lan_${AirClipNet.randomHex(6)}" }
         val batchIndex = headers["x-airclip-batch-index"]?.toIntOrNull() ?: 0
         val batchTotal = (headers["x-airclip-batch-total"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
-        if(!Routes.accept(configProvider(),fromId,batchId,batchTotal,LAN)){
+        if (receipt == null && !Routes.accept(configProvider(), fromId, batchId, batchTotal, LAN)) {
             sendJson(rawOut,409,"Conflict","""{"ok":false,"code":"ROUTE_DISABLED","error":"该设备已关闭局域网传输"}""",keepAlive=false)
             return false
         }
@@ -487,7 +889,21 @@ class LanHttpsReceiverServer private constructor(
             syncSource = syncSource
         )
 
-        val outcome = streamReceiver(incoming, bodyStream)
+        val outcome = if (receipt == null) {
+            val original = configProvider()
+            if (headers["x-airclip-to-id"] == original.deviceId &&
+                headers["authorization"] == "Bearer ${original.token}") {
+                TransferTasks.withLanReceiver(incoming, original) { streamReceiver(incoming, bodyStream) }
+            } else streamReceiver(incoming, bodyStream)
+        } else {
+            if ((transferEncoding.isEmpty() && contentLength != receipt.size) ||
+                (transferEncoding.isNotEmpty() && (transferEncoding != "chunked" || "content-length" in headers))) {
+                return reject(rawOut, "INVALID_HEADERS")
+            }
+            if (!reserve(receipt, rawOut, requestEpoch)) return false
+            try { receiveVerifiedPush(receipt, incoming, bodyStream, requestEpoch) }
+            finally { releaseReceipt(receipt) }
+        }
         val canKeepAlive = clientWantsKeepAlive && framedForKeepAlive && outcome.ok &&
             (bodyStream !is BoundedInputStream || bodyStream.remainingBytes() == 0L)
 
@@ -499,6 +915,7 @@ class LanHttpsReceiverServer private constructor(
             }.toString()
             sendJson(rawOut, 200, "OK", resp, keepAlive = canKeepAlive)
         } else {
+            if (receipt != null) return reject(rawOut, "DELIVERY_UNCONFIRMED")
             val resp = JSONObject().apply {
                 put("ok", false)
                 put("error", outcome.error ?: "receive failed")
@@ -511,7 +928,9 @@ class LanHttpsReceiverServer private constructor(
     private fun handleMultipartInit(
         headers: Map<String, String>,
         rawOut: OutputStream,
-        canKeepAlive: Boolean
+        canKeepAlive: Boolean,
+        receipt: LanReceiveItem?,
+        requestEpoch: String
     ): Boolean {
         val kind = headers["x-airclip-kind"].orEmpty().ifBlank { "file" }.lowercase(Locale.ROOT)
         if (kind == "text") {
@@ -567,7 +986,7 @@ class LanHttpsReceiverServer private constructor(
         val batchId = headers["x-airclip-batch-id"].orEmpty().ifBlank { "lan_${AirClipNet.randomHex(6)}" }
         val batchIndex = headers["x-airclip-batch-index"]?.toIntOrNull() ?: 0
         val batchTotal = (headers["x-airclip-batch-total"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
-        if(!Routes.accept(configProvider(),fromId,batchId,batchTotal,LAN)){
+        if (receipt == null && !Routes.accept(configProvider(), fromId, batchId, batchTotal, LAN)) {
             sendJson(rawOut,409,"Conflict","""{"ok":false,"code":"ROUTE_DISABLED","error":"该设备已关闭局域网传输"}""",keepAlive=false)
             return false
         }
@@ -593,6 +1012,7 @@ class LanHttpsReceiverServer private constructor(
             syncSource = syncSource
         )
 
+        if (receipt != null && !reserve(receipt, rawOut, requestEpoch)) return false
         val tempDir = tempDirProvider().apply { mkdirs() }
         val tempFile = File(tempDir, "$transferId.part")
         val raf: RandomAccessFile
@@ -600,6 +1020,7 @@ class LanHttpsReceiverServer private constructor(
             raf = RandomAccessFile(tempFile, "rw")
             raf.setLength(totalSize)
         } catch (e: Exception) {
+            receipt?.let(::releaseReceipt)
             runCatching { tempFile.delete() }
             val resp = JSONObject().apply {
                 put("ok", false)
@@ -611,10 +1032,24 @@ class LanHttpsReceiverServer private constructor(
         }
 
         val now = System.currentTimeMillis()
+        val receiver = try {
+            if (receipt != null) receiveVerifiedJob(receipt, incoming, requestEpoch)
+            else TransferTasks.receive(context, incoming).also { job ->
+                val original = configProvider()
+                if (headers["x-airclip-to-id"] == original.deviceId && headers["authorization"] == "Bearer ${original.token}") {
+                    job.bindLanReceiver(fromId, original.deviceId) { fresh -> fresh.allowsTransfer(original, fromId, LAN) }
+                }
+            }
+        } catch (e: Exception) {
+            runCatching { raf.close() }
+            runCatching { tempFile.delete() }
+            throw e
+        }
         val sess = MultipartSession(
             id = transferId,
+            receipt = receipt,
             meta = incoming,
-            job = TransferTasks.receive(context, incoming),
+            job = receiver,
             tempFile = tempFile,
             raf = raf,
             channel = raf.channel,
@@ -644,7 +1079,8 @@ class LanHttpsReceiverServer private constructor(
         headers: Map<String, String>,
         rawIn: BufferedInputStream,
         rawOut: OutputStream,
-        clientWantsKeepAlive: Boolean
+        clientWantsKeepAlive: Boolean,
+        requestEpoch: String
     ): Boolean {
         val rest = path.removePrefix("/api/v1/lan/multipart/")
         val slash = rest.indexOf('/')
@@ -659,13 +1095,16 @@ class LanHttpsReceiverServer private constructor(
         }
         val action = rest.substring(slash + 1)
 
+        findSession(transferId)?.receipt?.let {
+            if (!allowed(it)) return reject(rawOut, "ROUTE_DISABLED")
+        }
         if (action == "complete") {
             if (method != "POST") {
                 sendJson(rawOut, 405, "Method Not Allowed", """{"ok":false,"code":"METHOD_NOT_ALLOWED","error":"POST required"}""", keepAlive = false)
                 return false
             }
             val drained = drainEmptyOrSmallBody(headers, rawIn)
-            return handleMultipartComplete(transferId, rawOut, clientWantsKeepAlive && drained)
+            return handleMultipartComplete(transferId, rawOut, clientWantsKeepAlive && drained, requestEpoch)
         }
 
         val chunkIdx = action.toIntOrNull()
@@ -677,7 +1116,7 @@ class LanHttpsReceiverServer private constructor(
             sendJson(rawOut, 405, "Method Not Allowed", """{"ok":false,"code":"METHOD_NOT_ALLOWED","error":"PUT required"}""", keepAlive = false)
             return false
         }
-        return handleMultipartChunk(transferId, chunkIdx, headers, rawIn, rawOut, clientWantsKeepAlive)
+        return handleMultipartChunk(transferId, chunkIdx, headers, rawIn, rawOut, clientWantsKeepAlive, requestEpoch)
     }
 
     private fun handleMultipartChunk(
@@ -686,9 +1125,10 @@ class LanHttpsReceiverServer private constructor(
         headers: Map<String, String>,
         rawIn: BufferedInputStream,
         rawOut: OutputStream,
-        clientWantsKeepAlive: Boolean
+        clientWantsKeepAlive: Boolean,
+        requestEpoch: String
     ): Boolean {
-        val sess = sessions[transferId]
+        val sess = findSession(transferId)
         if (sess == null) {
             sendJson(rawOut, 404, "Not Found", """{"ok":false,"code":"SESSION_NOT_FOUND","error":"multipart session not found or expired"}""", keepAlive = false)
             return false
@@ -700,7 +1140,9 @@ class LanHttpsReceiverServer private constructor(
 
         val offset = chunkIdx.toLong() * sess.chunkSize.toLong()
         val expectedLen = minOf(sess.chunkSize.toLong(), sess.totalSize - offset).toInt()
-        sess.touch()
+        if (!owns(sess, transferId) || (sess.receipt != null && !writable(sess))) {
+            return reject(rawOut, "DELIVERY_UNCONFIRMED")
+        }
 
         val transferEncoding = headers["transfer-encoding"].orEmpty().lowercase(Locale.ROOT)
         val contentLength = headers["content-length"]?.toLongOrNull()
@@ -761,20 +1203,17 @@ class LanHttpsReceiverServer private constructor(
             return false
         }
 
-        // Thread-safe POSIX pwrite via FileChannel.write(ByteBuffer, position) under readLock
+        onChunkRead?.invoke(chunkIdx, readTotal)
+        var result: LanMultipartParts.Result? = null
         val rLock = sess.fileLock.readLock()
         rLock.lock()
         try {
-            if (sess.closed.get()) {
-                sendJson(rawOut, 404, "Not Found", """{"ok":false,"code":"SESSION_NOT_FOUND","error":"session closed"}""", keepAlive = false)
-                return false
-            }
-            val bb = ByteBuffer.wrap(buf)
-            var writePos = offset
-            while (bb.hasRemaining()) {
-                val written = sess.channel.write(bb, writePos)
-                if (written <= 0) throw IOException("FileChannel wrote 0 bytes at offset $writePos")
-                writePos += written.toLong()
+            // A PUT can be stuck in TLS read while resume returns a new handle. Only
+            // accept a complete body if its original handle still owns the session.
+            if (owns(sess, transferId) && available() && requestEpoch == TransferTasks.removalEpoch &&
+                !sess.job.heldForRemoval && (sess.receipt == null || (writable(sess) && allowed(sess.receipt)))) {
+                result = sess.parts.accept(sess.channel, chunkIdx, offset, buf)
+                if (result != LanMultipartParts.Result.CONFLICT) sess.touch()
             }
         } catch (e: Exception) {
             val resp = JSONObject().apply {
@@ -788,16 +1227,12 @@ class LanHttpsReceiverServer private constructor(
             rLock.unlock()
         }
 
-        var newlyReceived = false
-        synchronized(sess.stateLock) {
-            if (!sess.received[chunkIdx]) {
-                sess.received[chunkIdx] = true
-                sess.receivedCount++
-                newlyReceived = true
-            }
+        if (result == null) return reject(rawOut, "DELIVERY_UNCONFIRMED")
+        if (result == LanMultipartParts.Result.CONFLICT) {
+            sendJson(rawOut, 409, "Conflict", """{"ok":false,"code":"CHUNK_CONFLICT","error":"分片与已接收内容不一致"}""", keepAlive = false)
+            return false
         }
-        sess.touch()
-        if (newlyReceived) {
+        if (result == LanMultipartParts.Result.NEW) {
             val totalDone = sess.bytesReceived.addAndGet(expectedLen.toLong())
             sess.job.progress(totalDone)
             publishSessionProgress(sess, bytesDone = totalDone, force = false)
@@ -815,14 +1250,26 @@ class LanHttpsReceiverServer private constructor(
     private fun handleMultipartComplete(
         transferId: String,
         rawOut: OutputStream,
-        canKeepAlive: Boolean
+        canKeepAlive: Boolean,
+        requestEpoch: String
     ): Boolean {
-        val sess = sessions[transferId]
+        val sess = findSession(transferId)
         if (sess == null) {
             sendJson(rawOut, 404, "Not Found", """{"ok":false,"code":"SESSION_NOT_FOUND","error":"multipart session not found or expired"}""", keepAlive = canKeepAlive)
             return canKeepAlive
         }
-        val receivedCount = synchronized(sess.stateLock) { sess.receivedCount }
+        // Detach under the same exclusive lock as rotation. No commit is reachable via
+        // GET or resume after this point, including while SHA or publication is running.
+        val receivedCount = sess.fileLock.write {
+            if (!owns(sess, transferId) || !available() || requestEpoch != TransferTasks.removalEpoch ||
+                sess.job.heldForRemoval || (sess.receipt != null && (!writable(sess) || !allowed(sess.receipt)))) {
+                return@write -1
+            }
+            val count = sess.parts.receivedCount
+            if (count == sess.chunkCount && !sessions.remove(sess.id, sess)) return@write -1
+            count
+        }
+        if (receivedCount < 0) return reject(rawOut, "DELIVERY_UNCONFIRMED")
         if (receivedCount < sess.chunkCount) {
             val resp = JSONObject().apply {
                 put("ok", false)
@@ -830,10 +1277,6 @@ class LanHttpsReceiverServer private constructor(
                 put("error", "received $receivedCount of ${sess.chunkCount} chunks")
             }.toString()
             sendJson(rawOut, 400, "Bad Request", resp, keepAlive = canKeepAlive)
-            return canKeepAlive
-        }
-        if (!sessions.remove(transferId, sess)) {
-            sendJson(rawOut, 404, "Not Found", """{"ok":false,"code":"SESSION_NOT_FOUND","error":"session already completed"}""", keepAlive = canKeepAlive)
             return canKeepAlive
         }
 
@@ -853,7 +1296,8 @@ class LanHttpsReceiverServer private constructor(
             val job = sess.job
             job.await()
             check(TransferTasks.get(sess.meta) === job) { "传输已切换到新连接" }
-            val outcome = fileCommitter(sess.meta, sess.tempFile, sess.startedAtMs)
+            val outcome = if (sess.receipt == null) fileCommitter(sess.meta, sess.tempFile, sess.startedAtMs, null)
+                else commitVerified(sess.receipt, sess.meta, sess.tempFile, sess.startedAtMs, job)
             if (outcome.ok) job.finish(true) else job.fail(outcome.error ?: "接收文件保存失败", null)
             runCatching { sess.tempFile.delete() }
             releaseSessionTransferState(sess)
@@ -868,6 +1312,7 @@ class LanHttpsReceiverServer private constructor(
                 sendJson(rawOut, 200, "OK", resp, keepAlive = canKeepAlive)
                 return canKeepAlive
             } else {
+                if (sess.receipt != null) return reject(rawOut, "DELIVERY_UNCONFIRMED")
                 val resp = JSONObject().apply {
                     put("ok", false)
                     put("code", "COMMIT_FAILED")
@@ -1012,16 +1457,14 @@ class LanHttpsReceiverServer private constructor(
 
         private fun nextChunk(): Boolean {
             if (eof) return false
-            val line = readChunkLine() ?: run {
-                eof = true
-                return false
-            }
+            val line = readChunkLine() ?: throw EOFException("missing final chunk")
             val sizeHex = line.substringBefore(';').trim()
             val size = sizeHex.toLongOrNull(16) ?: throw IOException("Invalid chunk size: $sizeHex")
+            if (size < 0L) throw IOException("invalid chunk size")
             if (size == 0L) {
                 // Consume trailing headers up to empty line
                 while (true) {
-                    val trailer = readChunkLine() ?: break
+                    val trailer = readChunkLine() ?: throw EOFException("missing trailer terminator")
                     if (trailer.isEmpty()) break
                 }
                 eof = true
@@ -1046,9 +1489,7 @@ class LanHttpsReceiverServer private constructor(
 
         private fun consumeCrlf() {
             val b1 = delegate.read()
-            if (b1 == '\r'.code) {
-                delegate.read() // expect '\n'
-            }
+            if (b1 != '\r'.code || delegate.read() != '\n'.code) throw IOException("invalid chunk framing")
         }
 
         override fun read(): Int {
@@ -1062,10 +1503,7 @@ class LanHttpsReceiverServer private constructor(
             if (chunkRemaining == 0L && !nextChunk()) return -1
             val toRead = minOf(len.toLong(), chunkRemaining).toInt()
             val n = delegate.read(b, off, toRead)
-            if (n == -1) {
-                eof = true
-                return -1
-            }
+            if (n == -1) throw EOFException("incomplete chunk")
             chunkRemaining -= n
             if (chunkRemaining == 0L) {
                 consumeCrlf()
@@ -1075,6 +1513,8 @@ class LanHttpsReceiverServer private constructor(
     }
 
     companion object {
+        private val PAUSE_ID = Regex("[0-9a-f]{32}")
+        private val RESUME_PATH = Regex("/api/v1/lan/multipart/([A-Za-z0-9_-]{1,128})/resume")
         const val DEFAULT_LAN_PORT = 18443
         private const val SOCKET_BUFFER_BYTES = 2 * 1024 * 1024 // 2 MiB SO_RCVBUF / SO_SNDBUF
         private const val IO_BUFFER_BYTES = 262_144 // 256 KiB
@@ -1095,15 +1535,28 @@ class LanHttpsReceiverServer private constructor(
             onTransferStateChange: ((Boolean) -> Unit)? = null,
             idleTimeoutMs: Long = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
             janitorIntervalMs: Long = DEFAULT_JANITOR_INTERVAL_MS,
-            clipboard: LanClipboardHandler? = null
+            clipboard: LanClipboardHandler? = null,
+            currentConfig: () -> AirClipConfig = { config },
+            removedPeer: (String) -> Boolean = { false },
+            available: () -> Boolean = { true },
+            onChunkRead: ((Int, Int) -> Unit)? = null,
+            dropBeforeRequest: ((String) -> Boolean)? = null
         ): LanHttpsReceiverServer {
             return LanHttpsReceiverServer(
                 context = null,
-                configProvider = { config },
+                configProvider = currentConfig,
+                removedPeer = removedPeer,
+                available = available,
+                onChunkRead = onChunkRead,
+                dropBeforeRequest = dropBeforeRequest,
+                ledger = LanReceiveLedger(File(tempDir, "receipts")),
                 clipboard = clipboard,
                 tempDirProvider = { tempDir },
                 streamReceiver = streamReceiver,
-                fileCommitter = fileCommitter,
+                fileCommitter = { meta, file, start, check ->
+                    check?.invoke()
+                    fileCommitter(meta, file, start)
+                },
                 identity = identity,
                 onActivity = {},
                 onTransferStateChange = onTransferStateChange,

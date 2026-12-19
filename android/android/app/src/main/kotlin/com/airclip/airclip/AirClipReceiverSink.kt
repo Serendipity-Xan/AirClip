@@ -40,7 +40,7 @@ object AirClipReceiverSink {
     private const val CHANNEL_RECEIVED = "airclip_received"
     private const val NOTIF_BASE_ID = 4600
     private val notifCounter = AtomicInteger(0)
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     data class IncomingMeta(
         val transferId: String,
@@ -54,7 +54,8 @@ object AirClipReceiverSink {
         val mimeType: String,
         val size: Long,
         val mode: String, // "lan" | "p2p" | "stream" | "offline"
-        val syncSource: String // "share" | "clipboard"
+        val syncSource: String, // "share" | "clipboard"
+        val onHistoryPublished: (() -> Unit)? = null
     )
 
     data class ReceiveOutcome(
@@ -73,7 +74,8 @@ object AirClipReceiverSink {
         meta: IncomingMeta,
         inputStream: InputStream,
         postNotification: Boolean = true,
-        explicitPull: Boolean = false
+        explicitPull: Boolean = false,
+        pullWriteAllowed: (() -> Boolean)? = null
     ): ReceiveOutcome {
         val appCtx = context.applicationContext
         val startMs = System.currentTimeMillis()
@@ -96,7 +98,8 @@ object AirClipReceiverSink {
                     source,
                     startMs,
                     postNotification,
-                    explicitPull
+                    explicitPull,
+                    pullWriteAllowed
                 )
                 else -> handleMediaOrFileStream(
                     appCtx,
@@ -117,6 +120,7 @@ object AirClipReceiverSink {
                 error = e.message ?: "接收数据失败"
             )
         }
+        ForegroundReceiverManager.receivedItem(meta.batchIndex, meta.batchTotal)
         job.finish(outcome.ok)
         // Cancellation is not a receipt. Only RelayReadV1 can commit a saved claim.
         return outcome
@@ -134,6 +138,7 @@ object AirClipReceiverSink {
         sourceFile: File,
         startedAtMs: Long = System.currentTimeMillis(),
         postNotification: Boolean = true,
+        lanBeforePublish: (() -> Unit)? = null,
         relayCheckpoint: (() -> Unit)? = null
     ): ReceiveOutcome {
         val appCtx = context.applicationContext
@@ -155,15 +160,16 @@ object AirClipReceiverSink {
         return try {
             val checkCopy: (Long) -> Unit = { relayCheckpoint?.invoke() }
             val (savedUri, bytesWritten) = FileInputStream(sourceFile).use { fis ->
-                val required = expectedTotal.takeIf { relayCheckpoint != null }
+                val required = expectedTotal.takeIf { relayCheckpoint != null || lanBeforePublish != null }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    saveViaMediaStoreQ(appCtx, normalizedKind, safeName, mime, fis, checkCopy, required)
+                    saveViaMediaStoreQ(appCtx, normalizedKind, safeName, mime, fis, checkCopy, required, lanBeforePublish)
                 } else {
-                    saveLegacyExternal(appCtx, normalizedKind, safeName, mime, fis, checkCopy, required)
+                    saveLegacyExternal(appCtx, normalizedKind, safeName, mime, fis, checkCopy, required, lanBeforePublish)
                 }
             }
 
             // Once published, optional UI or history failures must never trigger a second copy.
+            runCatching { meta.onHistoryPublished?.invoke() }
             runCatching { TransferProgressBus.publishCompleted(
                 context = appCtx,
                 transferId = transferId,
@@ -237,6 +243,7 @@ object AirClipReceiverSink {
                 error = e.message ?: "保存接收文件失败"
             )
         } finally {
+            ForegroundReceiverManager.receivedItem(meta.batchIndex, meta.batchTotal)
             if (relayCheckpoint == null) runCatching { sourceFile.delete() }
         }
     }
@@ -249,14 +256,15 @@ object AirClipReceiverSink {
         inputStream: InputStream,
         startMs: Long,
         postNotification: Boolean,
-        explicitPull: Boolean
+        explicitPull: Boolean,
+        pullWriteAllowed: (() -> Boolean)?
     ): ReceiveOutcome {
         val bytes = ReceivedText.readBytes(inputStream, meta.size)
         val total = bytes.size.toLong()
         val text = ReceivedText.decode(bytes)
         val storedPreview = ReceivedText.preview(text, ReceivedText.HISTORY_LIMIT)
         val written = EchoGuard.applyRemoteText(text, prefs, syncSource, explicitPull) {
-            writeClipboardOnMain(context, text)
+            writeClipboardOnMain(context, text, pullWriteAllowed)
         }
         if (!written) {
             return ReceiveOutcome(
@@ -461,7 +469,8 @@ object AirClipReceiverSink {
         mimeType: String,
         inputStream: InputStream,
         onProgress: (Long) -> Unit = {},
-        requiredSize: Long? = null
+        requiredSize: Long? = null,
+        beforePublish: (() -> Unit)? = null
     ): Pair<Uri, Long> {
         val resolver = context.contentResolver
         val (collection, relativePath) = when (kind) {
@@ -507,6 +516,7 @@ object AirClipReceiverSink {
             val doneValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
+            beforePublish?.invoke()
             if (resolver.update(uri, doneValues, null, null) <= 0) throw IOException("发布接收文件失败")
             return Pair(uri, total)
         } catch (e: Exception) {
@@ -526,7 +536,8 @@ object AirClipReceiverSink {
         mimeType: String,
         inputStream: InputStream,
         onProgress: (Long) -> Unit = {},
-        requiredSize: Long? = null
+        requiredSize: Long? = null,
+        beforePublish: (() -> Unit)? = null
     ): Pair<Uri, Long> {
         val baseDirType = when (kind) {
             "image" -> Environment.DIRECTORY_PICTURES
@@ -541,8 +552,8 @@ object AirClipReceiverSink {
             File(context.getExternalFilesDir(baseDirType) ?: context.filesDir, "AirClip").apply { mkdirs() }
         }
 
-        val file = resolveUniqueFile(targetDir, filename)
-        val staging = if (requiredSize == null) file else File.createTempFile(".airclip-", ".part", targetDir)
+        val staging = File.createTempFile(".airclip-", ".part", targetDir)
+        val file: File
         var total = 0L
         try {
             FileOutputStream(staging).use { out ->
@@ -556,12 +567,9 @@ object AirClipReceiverSink {
                 }
                 out.flush()
             }
-            if (requiredSize != null) {
-                if (requiredSize != total) throw IOException("接收文件长度不符")
-                synchronized(this) {
-                    if (file.exists() || !staging.renameTo(file)) throw IOException("发布接收文件失败")
-                }
-            }
+            if (requiredSize != null && requiredSize != total) throw IOException("接收文件长度不符")
+            beforePublish?.invoke()
+            file = publishLegacyFile(staging, filename)
         } catch (e: Exception) {
             try {
                 staging.delete()
@@ -575,6 +583,14 @@ object AirClipReceiverSink {
         } catch (_: Exception) {
         }
         return Pair(Uri.fromFile(file), total)
+    }
+
+    // Select at publication, not before copying: simultaneous same-name arrivals must not
+    // both choose the same destination. MediaStore (Q+) allocates a fresh row instead.
+    @Synchronized internal fun publishLegacyFile(staging: File, filename: String): File {
+        val target = resolveUniqueFile(requireNotNull(staging.parentFile), filename)
+        if (target.exists() || !staging.renameTo(target)) throw IOException("发布接收文件失败")
+        return target
     }
 
     private fun resolveUniqueFile(dir: File, filename: String): File {
@@ -601,11 +617,13 @@ object AirClipReceiverSink {
         }
     }
 
-    private fun writeClipboardOnMain(context: Context, text: String) {
+    private fun writeClipboardOnMain(context: Context, text: String, allowed: (() -> Boolean)? = null) {
         val task = FutureTask<Unit> {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 ?: throw IOException("剪贴板服务不可用")
-            cm.setPrimaryClip(ClipData.newPlainText("AirClip", text))
+            val clip = ClipData.newPlainText("AirClip", text)
+            if (allowed?.invoke() == false) throw IOException(LivePullRequest.CHANGED)
+            cm.setPrimaryClip(clip)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             task.run()
@@ -620,6 +638,7 @@ object AirClipReceiverSink {
         } catch (e: TimeoutException) {
             throw IOException("剪贴板写入超时", e)
         } catch (e: java.util.concurrent.ExecutionException) {
+            if (e.cause?.message == LivePullRequest.CHANGED) throw IOException(LivePullRequest.CHANGED)
             throw IOException("写入剪贴板失败", e.cause)
         } finally {
             if (task.cancel(false)) mainHandler.removeCallbacks(task)

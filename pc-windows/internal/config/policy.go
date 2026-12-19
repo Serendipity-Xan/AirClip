@@ -129,7 +129,7 @@ func (c Config) sameGroup(other Config) bool {
 // to the policy itself are merged using the two counters.
 func (c Config) SameRoutePeer(other Config, peer string) bool {
 	a, b := c.Routes[peer], other.Routes[peer]
-	return c.sameGroup(other) && a.Address == b.Address && a.Fingerprint == b.Fingerprint && c.Hidden(peer) == other.Hidden(peer)
+	return c.sameGroup(other) && c.WindowsPeerVersion(peer) == other.WindowsPeerVersion(peer) && a.Address == b.Address && a.Fingerprint == b.Fingerprint && c.Hidden(peer) == other.Hidden(peer)
 }
 
 // ExchangePolicy merges and returns a policy under the original authentication

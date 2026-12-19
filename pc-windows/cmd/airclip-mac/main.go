@@ -262,6 +262,7 @@ type engine struct {
 	peerMu            sync.Mutex
 	peers, discovered map[string]protocol.DeviceInfo
 	recent            map[string]seenPeer
+	recovery          map[string]seenPeer // expired LAN hints, never live destinations
 	discoveryEpoch    uint64
 	refreshHints      []protocol.DeviceInfo
 	groupEpoch        uint64 // local pipe session, changes only after successful imports

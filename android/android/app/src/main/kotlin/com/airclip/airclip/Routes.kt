@@ -45,7 +45,7 @@ object Routes {
     // Only persistence is serialized. Offline network calls never lock local editing or incoming handshakes.
     @Synchronized fun update(prefs: AirClipPrefs, id: String, mask: Int, addr: String) {
         val c = prefs.loadConfig()
-        require(validPeer(c.deviceId, id) && mask in 1..7)
+        require(validPeer(c.deviceId, id) && !prefs.isRemoved(id) && mask in 1..7)
         val row = c.routes[id] ?: PairRoute()
         val next = if (row.mask == mask && row.conflict == null) row
             else row.changed(c.deviceId, id, mask, System.currentTimeMillis())
@@ -184,12 +184,7 @@ object Routes {
     fun sync(prefs: AirClipPrefs): SyncResult {
         // Foreground polls have more time than a transfer's preflight check.
         val server = serverResult(prefs, 4000)
-        val c = prefs.loadConfig()
-        var lan = false
-        for (device in prefs.getRemoteDevices()) {
-            val addr = device.bestLanAddr.ifBlank { c.manual(device.deviceId) }.ifBlank { device.lanAddrs.firstOrNull().orEmpty() }
-            if (syncLan(prefs, device, addr, c.connectionEpoch)) lan = true
-        }
+        val lan = prefs.syncForegroundPeers { device, addr, epoch -> syncLan(prefs, device, addr, epoch) }
         return server.copy(ok = server.ok || lan)
     }
 }

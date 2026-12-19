@@ -30,6 +30,24 @@ func TestLocalHintIPs(t *testing.T) {
 	}
 }
 
+func TestLiveDiscoveryCertificateConflict(t *testing.T) {
+	pin := strings.Repeat("a", 64)
+	for _, pins := range [][]string{{pin, strings.Repeat("b", 64), pin}, {pin, ""}, {"", pin}} {
+		peers := make(map[string]*protocol.DeviceInfo)
+		for _, p := range pins {
+			mergeDiscoveryReply(peers, protocol.DiscoveryReply{DeviceID: "ambiguous", LANCertFP: p}, "127.0.0.1:1", 100)
+		}
+		for _, addr := range []string{"127.0.0.1:2", "127.0.0.1:2", "127.0.0.1:3"} {
+			mergeDiscoveryReply(peers, protocol.DiscoveryReply{DeviceID: "stable", LANCertFP: strings.ToUpper(pin)}, addr, 100)
+		}
+		mergeDiscoveryReply(peers, protocol.DiscoveryReply{DeviceID: "stable", LANCertFP: pin, Name: "peer"}, "127.0.0.1:2", 101)
+		got, conflicts := discoveryResults(peers)
+		if !slices.Equal(conflicts, []string{"ambiguous"}) || len(got) != 1 || got[0].DeviceID != "stable" || got[0].Name != "peer" || got[0].LastSeen != 101 || got[0].LANCertFP != pin || !slices.Equal(got[0].LANAddrs, []string{"127.0.0.1:2", "127.0.0.1:3"}) {
+			t.Fatal("conflicting pin survived or ordinary duplicate was lost")
+		}
+	}
+}
+
 const testDiscoveryToken = "discovery-test-group"
 
 // Exercise real UDP and deadlines without sending any traffic off loopback.

@@ -7,6 +7,7 @@
   <title>AirClip</title>
   <style>
     :root {
+      background: var(--bg);
       color-scheme: dark;
       --bg: #121318; --panel: #1c1b21; --raised: #201f25; --field: #27262c;
       --text: #e4e2eb; --sub: #c3c5d4; --line: #34343e; --edge: #50515f;
@@ -58,6 +59,9 @@
     .list > .row + .row::before { left: 68px; }
     .list > .row,.record.full { min-height: 64px; gap: 13px; padding: 14px 16px; }
     .list > :is(button,label) { cursor: pointer; width: 100%; color: inherit; text-align: left; font-size: 14.5px; font-weight: 600; border-radius: 0; white-space: normal; }
+    .list > .managed-peer { padding: 0 10px 0 0; gap: 2px; }
+    .managed-peer > .grow { min-height: 64px; gap: 13px; padding: 14px 8px 14px 16px; text-align: left; font-size: 14.5px; font-weight: 600; border-radius: 0; color: inherit; }
+    .managed-peer > .bare { font-size: 21px; width: 36px; height: 36px; justify-content: center; }
     .list :focus-visible,.tabs :focus-visible { outline-offset: -3px; }
     .list input.switch:focus-visible { outline-offset: 3px; }
     .value { color: var(--sub); text-align: right; font-size: 12.5px; max-width: 36%; }
@@ -79,6 +83,9 @@
     .quick { display: flex; flex-direction: column; align-items: flex-start; gap: 0; color: var(--text); padding: 14px 15px; text-align: left; }
     .quick strong { margin: 10px 0 2px; font-size: 15px; }
     .quick small { font-size: 12px; max-width: 100%; }
+    .pull-card { position: relative; display: grid; min-width: 0; }
+    .pull-card .quick { width: 100%; }
+    .pull-card .pull-arrow { position: absolute; top: 7px; right: 7px; width: 34px; height: 34px; padding: 0; color: var(--accent); }
     #drop { border: 1px dashed color-mix(in srgb,var(--blue) 56%,var(--line)); }
     .more { flex-direction: row-reverse; }
     .location { margin: 10px 4px; font-size: 12px; gap: 7px; }
@@ -88,6 +95,10 @@
     .tabs button.active { background: var(--secondary); font-weight: 600; }
     .tabs + .list,.stats { margin-top: 16px; }
     .progress { padding: 16px; font-variant-numeric: tabular-nums; }
+    .progress[data-select] { cursor: pointer; }
+    .progress[data-select]:hover { background: var(--hover); }
+    .progress[data-select].selected { background: color-mix(in srgb,var(--accent) 14%,var(--panel)); }
+    .selection-count { font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .track { height: 6px; background: var(--line); border-radius: 5px; overflow: hidden; margin: 13px 0 6px; }
     .track i { display: block; background: var(--accent); height: 100%; border-radius: inherit; }
     .file-icon { position: relative; margin: 0 3px 3px 0; flex: none; }
@@ -100,6 +111,9 @@
     .attention { flex-wrap: wrap; }
     .attention .grow { min-width: min(100%,195px); }
     .progress .row.sub { flex-wrap: wrap; overflow-wrap: anywhere; }
+    .progress .row.sub button.small { margin-block: -5px; }
+    .wait-peer { display: flex; gap: 4px; white-space: nowrap; overflow: hidden; }
+    .wait-peer span { min-width: 1em; }
     .settings .list > .row { min-height: 70px; padding-block: 12px; }
     .list > .record { padding-block: 10px; }
     .record:not(.full) .actions { margin-top: 4px; }
@@ -118,6 +132,15 @@
     .panel .actions > p { flex: 1 1 170px; }
     .panel .row:not(.tabs) { flex-wrap: wrap; }
     .panel output { color: var(--accent); font-weight: 600; }
+    .drop-position { margin: 0; }
+    .drop-edges,.drop-range { display: grid; align-items: center; gap: 8px; }
+    .drop-edges { grid-template-columns: repeat(4,minmax(0,1fr)); background: var(--field); border-radius: 15px; padding: 4px; }
+    .drop-edges button { padding-inline: 0; color: var(--sub); }
+    .drop-edges [aria-pressed=true] { color: var(--ink); background: var(--accent); font-weight: 600; }
+    .drop-range { grid-template-columns: 38px minmax(0,1fr) 38px; }
+    .drop-range button { font-size: 18px; padding: 6px; }
+    .drop-range #dropPercent { margin: 0; height: 32px; background: transparent; }
+    .drop-tip { margin: 12px 4px; }
     #editor:empty { display: none; }
     #editor .bar { margin-top: 18px; }
     #editor .row > small { margin: 0; }
@@ -210,7 +233,7 @@
     <footer></footer>
   </aside>
   <template id="brandIcon"><img class="logo" width="39" height="39" src="data:image/png;base64,__ICON__" alt=""></template>
-  <main><div id="sendWait" class="panel" hidden></div><section></section></main>
+  <main><section></section></main>
   <div id="toast" role="status"></div>
   <dialog aria-labelledby="title"></dialog>
   <script>/*APP*/</script>

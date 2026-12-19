@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"unsafe"
 
@@ -22,16 +23,18 @@ func windowClass(h uintptr) string {
 
 // Use the shell view itself. Ctrl+C would corrupt the clipboard and could
 // return stale or unrelated data when Explorer doesn't own the foreground.
-func selectedFiles(foreground uintptr) []string {
+func selectedFiles(origin selectionOrigin, stamp uint32) []string {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	class := windowClass(foreground)
-	desktop := class == "Progman" || class == "WorkerW"
-	if !desktop && class != "CabinetWClass" && class != "ExploreWClass" {
+	foreground := origin.window
+	if origin.view == 0 || focusedSelectionOrigin(foreground) != origin || !lastInputAtMost(stamp) {
 		return nil
 	}
 	if err := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED); err != nil {
-		return nil
+		// go-ole also returns S_FALSE when this thread already has an STA.
+		if e, ok := err.(*ole.OleError); !ok || e.Code() != 1 {
+			return nil
+		}
 	}
 	defer ole.CoUninitialize()
 	obj, err := oleutil.CreateObject("Shell.Application")
@@ -54,7 +57,7 @@ func selectedFiles(foreground uintptr) []string {
 		return nil
 	}
 	var paths []string
-	if desktop {
+	if origin.desktop {
 		// IShellWindows::FindWindowSW(CSIDL_DESKTOP, SWC_DESKTOP, SWFO_NEEDDISPATCH).
 		sw, err := collection.QueryInterface(ole.NewGUID("{85CB6900-4D95-11CF-960C-0080C7F4EE85}"))
 		if err != nil {
@@ -70,7 +73,7 @@ func selectedFiles(foreground uintptr) []string {
 			return nil
 		}
 		defer dispatch.Release()
-		paths = selectedFromView(dispatch)
+		paths = stableViewFiles(dispatch, origin, stamp)
 	} else {
 		count, err := oleutil.GetProperty(collection, "Count")
 		if err != nil {
@@ -87,9 +90,9 @@ func selectedFiles(foreground uintptr) []string {
 			if win != nil {
 				h, e := oleutil.GetProperty(win, "HWND")
 				if e == nil {
-					if uint32(h.Val) == uint32(foreground) && visibleShellView(win) {
+					if uint32(h.Val) == uint32(foreground) && visibleShellView(win) != 0 {
 						matches++
-						paths = selectedFromView(win)
+						paths = stableViewFiles(win, origin, stamp)
 					}
 					h.Clear()
 				}
@@ -97,6 +100,13 @@ func selectedFiles(foreground uintptr) []string {
 			item.Clear()
 		}
 		if matches != 1 {
+			return nil
+		}
+	}
+	// Keep file-system latency out of the input-sensitive first read. Never
+	// touch a partial selection or one from an unconfirmed view.
+	for _, path := range paths {
+		if _, err := os.Stat(path); err != nil {
 			return nil
 		}
 	}
@@ -109,29 +119,58 @@ func selectedFiles(foreground uintptr) []string {
 func comSlot(p unsafe.Pointer, slot int) uintptr { return (*[64]uintptr)(*(*unsafe.Pointer)(p))[slot] }
 
 // Tabs share one top-level HWND. Only accept the visible IShellView.
-func visibleShellView(win *ole.IDispatch) bool {
+func visibleShellView(win *ole.IDispatch) uintptr {
 	sp, err := win.QueryInterface(ole.NewGUID("{6D5140C1-7436-11CE-8034-00AA006009FA}"))
 	if err != nil {
-		return false
+		return 0
 	}
 	defer sp.Release()
 	sid := ole.NewGUID("{4C96BE40-915C-11CF-99D3-00AA004AE837}")
 	iid := ole.NewGUID("{000214E2-0000-0000-C000-000000000046}")
 	var browser, view *ole.IUnknown
 	var hwnd uintptr
-	syscall.SyscallN(comSlot(unsafe.Pointer(sp), 3), uintptr(unsafe.Pointer(sp)), uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&browser)))
-	if browser == nil {
-		return false
+	hr, _, _ := syscall.SyscallN(comSlot(unsafe.Pointer(sp), 3), uintptr(unsafe.Pointer(sp)), uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&browser)))
+	if hr != 0 || browser == nil {
+		return 0
 	}
 	defer browser.Release()
-	syscall.SyscallN(comSlot(unsafe.Pointer(browser), 15), uintptr(unsafe.Pointer(browser)), uintptr(unsafe.Pointer(&view)))
-	if view == nil {
-		return false
+	hr, _, _ = syscall.SyscallN(comSlot(unsafe.Pointer(browser), 15), uintptr(unsafe.Pointer(browser)), uintptr(unsafe.Pointer(&view)))
+	if hr != 0 || view == nil {
+		return 0
 	}
 	defer view.Release()
-	syscall.SyscallN(comSlot(unsafe.Pointer(view), 3), uintptr(unsafe.Pointer(view)), uintptr(unsafe.Pointer(&hwnd)))
-	ok, _, _ := modUser32.NewProc("IsWindowVisible").Call(hwnd)
-	return ok != 0
+	hr, _, _ = syscall.SyscallN(comSlot(unsafe.Pointer(view), 3), uintptr(unsafe.Pointer(view)), uintptr(unsafe.Pointer(&hwnd)))
+	if hr != 0 || hwnd == 0 {
+		return 0
+	}
+	ok, _, _ := viewVisible.Call(hwnd)
+	if ok == 0 {
+		return 0
+	}
+	return hwnd
+}
+
+func stableViewFiles(win *ole.IDispatch, origin selectionOrigin, stamp uint32) []string {
+	return checkedSelection(origin.view, func() uintptr { return visibleShellView(win) }, func() []string {
+		return selectedFromView(win)
+	}, func() bool { return lastInputAtMost(stamp) })
+}
+
+// A later input before the first read finishes could have changed the
+// selection before the first COM call. Two equal late reads alone cannot
+// exclude that case. Never substitute a subsequent or partial selection.
+func checkedSelection(view uintptr, current func() uintptr, read func() []string, noNewInput func() bool) []string {
+	if view == 0 || current() != view || !noNewInput() {
+		return nil
+	}
+	first := slices.Clone(read())
+	if len(first) == 0 || !noNewInput() || current() != view {
+		return nil
+	}
+	if !slices.Equal(first, read()) || current() != view {
+		return nil
+	}
+	return first
 }
 
 func selectedFromView(win *ole.IDispatch) []string {
@@ -174,9 +213,6 @@ func selectedFromView(win *ole.IDispatch) []string {
 		name := path.ToString()
 		path.Clear()
 		if !filepath.IsAbs(name) {
-			return nil
-		}
-		if _, err := os.Stat(name); err != nil {
 			return nil
 		}
 		out = append(out, name)

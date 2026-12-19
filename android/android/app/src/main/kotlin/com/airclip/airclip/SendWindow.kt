@@ -8,19 +8,27 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+internal fun TargetChoices.boundSend(args: Map<*, *>?): TargetChoice? {
+    val id = args?.get("target_device_id") as? String
+    val choice = resolve(id) ?: return null
+    if (args == null || !args.containsKey("send_fp")) return choice
+    return choice.takeIf { id == it.id && it.fingerprint == args["send_fp"] &&
+        it.epoch == (args["send_epoch"] as? Number)?.toLong() &&
+        it.revision == (args["send_revision"] as? Number)?.toLong() }
+}
+
+internal enum class SendOption { NONE, ONLINE, STORAGE }
+
 /** One pending choice for a frozen selection. No permission is persisted or copied into an Intent. */
 internal class SendWindow(
     private val selection: List<PushItemRequest>,
-    val canStore: Boolean,
-    private val current: () -> Boolean,
-    expiresAt: Long? = null,
-    private val now: () -> Long = { System.nanoTime() / 1_000_000 }
+    val option: SendOption,
+    private val current: () -> Boolean
 ) {
     private val items = selection.toList()
     private val claimed = mutableSetOf<Int>()
-    private val deadline = expiresAt ?: (now() + 15_000L)
     private enum class State { WAITING, APPROVED, CLOSED }
-    private var state = State.WAITING
+    private var state = if (option == SendOption.NONE) State.CLOSED else State.WAITING
 
     init {
         require(items.isNotEmpty() && items.withIndex().all { (i, req) ->
@@ -30,8 +38,7 @@ internal class SendWindow(
     }
 
     private fun refresh() {
-        if (state != State.CLOSED && (!current() || selection != items ||
-                (state == State.WAITING && now() >= deadline))) state = State.CLOSED
+        if (state != State.CLOSED && (!current() || selection != items)) state = State.CLOSED
     }
 
     @Synchronized fun waiting(): Boolean {
@@ -39,10 +46,15 @@ internal class SendWindow(
         return state == State.WAITING
     }
 
-    @Synchronized fun choose(store: Boolean): Boolean {
-        if (!waiting() || (store && !canStore)) return false
-        state = if (store) State.APPROVED else State.CLOSED
+    @Synchronized fun choose(action: SendOption): Boolean {
+        if (!waiting() || (action != SendOption.NONE && action != option)) return false
+        state = if (action == SendOption.NONE) State.CLOSED else State.APPROVED
         return true
+    }
+
+    @Synchronized fun permitsBatch(batch: List<PushItemRequest>): Boolean {
+        refresh()
+        return state == State.APPROVED && batch == items && claimed.isEmpty()
     }
 
     @Synchronized fun claim(item: PushItemRequest) = permits(item) && claimed.add(item.batchIndex)
@@ -54,8 +66,20 @@ internal class SendWindow(
 }
 
 internal fun AirClipClipboardSync.ResolvedTarget.readyFor(id: String, mask: Int, failedLan: String? = null) =
-    device.deviceId == id && ((address != null && address != failedLan && mask and LAN != 0) ||
-        (vpsFresh && device.online && mask and DIRECT != 0))
+    device.deviceId == id && !address.isNullOrBlank() && address != failedLan && mask and LAN != 0
+
+internal fun AirClipClipboardSync.ResolvedTarget.offerFor(id: String, mask: Int): SendOption = when {
+    device.deviceId != id || !vpsFresh -> SendOption.NONE
+    device.online && mask and (DIRECT or RELAY) != 0 -> SendOption.ONLINE
+    !device.online && mask and RELAY != 0 -> SendOption.STORAGE
+    else -> SendOption.NONE
+}
+
+// Only failures known to precede the first file are safe for an online relay fallback.
+internal fun AirClipP2P.BatchSendResult.canTryOnlineRelay() = !ok && !targetOffline &&
+    completedCount == 0 && bytesTransferred == 0L && errorCode in setOf(
+        "P2P_TIMEOUT", "P2P_SOCKET_ERROR", "P2P_NO_CANDIDATES", "P2P_PUNCH_TIMEOUT", "P2P_SIGNAL_ERROR"
+    )
 
 /** Prevent automatic replay, including OkHttp's HTTP 503 Retry-After: 0 follow-up. */
 internal object EmptySendBody : RequestBody() {

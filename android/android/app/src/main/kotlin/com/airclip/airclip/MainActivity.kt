@@ -3,7 +3,6 @@ package com.airclip.airclip
 import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -38,17 +37,19 @@ class MainActivity : FlutterActivity() {
     private var pendingPairingUri: String? = null
     private var pendingInstallPrompt: Map<String, Any?>? = null
     private var pendingPickerResult: MethodChannel.Result? = null
-    private var pendingPickerTargetId: String? = null
+    private var pendingPickerTarget: TargetChoice? = null
     private var pendingNotifResult: MethodChannel.Result? = null
     private var pendingMediaPermResult: MethodChannel.Result? = null
     private var coldStartForegroundPending = true
     private val deferredForegroundStart = Runnable {
-        ForegroundReceiverManager.onAppForeground(this)
+        if (!ForegroundReceiverManager.removed) ForegroundReceiverManager.onAppForeground(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = AirClipPrefs(this)
+        openForPull = savedInstanceState == null && launcherOpen(intent)
+        SendPrompt.restore(this, savedInstanceState)
         capturePairingDeepLink(intent)
         captureNotificationOpenFile(intent)
         // Apply exclude-from-recents asynchronously so cold start never blocks on SharedPreferences/Binder IPC
@@ -59,15 +60,71 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private var clipboardResumed = false
+    private var mainResumed = false
+    private var openForPull = false
+    private var userLeft = false
+
+    private var trustedLauncher = false
+
+    private fun launcherOpen(intent: Intent): Boolean {
+        trustedLauncher = false
+        if (intent.action != Intent.ACTION_MAIN || !intent.hasCategory(Intent.CATEGORY_LAUNCHER) ||
+            intent.data != null) return false
+        // MainActivity is exported. A MAIN intent alone, or a caller-supplied referrer,
+        // is never sufficient for automatic consent. Unknown launchers get an explicit choice.
+        trustedLauncher = runCatching {
+            if (intent.hasExtra(Intent.EXTRA_REFERRER) || intent.hasExtra(Intent.EXTRA_REFERRER_NAME)) return@runCatching false
+            val source = referrer ?: return@runCatching false
+            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val launcher = packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo
+            source.scheme == "android-app" && launcher != null && source.host == launcher.packageName
+        }.getOrDefault(false)
+        return true
+    }
+
+    override fun onUserLeaveHint() {
+        userLeft = true
+        super.onUserLeaveHint()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // A return from the launcher/recents after deliberately leaving the app. Do not
+        // treat merely closing a dialog, the notification shade or a lock screen as an open.
+        if (userLeft && intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            openForPull = true
+        }
+    }
+
+    private fun updatePullFocus(active: Boolean) {
+        LiveClipboardReader.focus(this, active)
+        if (active && openForPull) {
+            openForPull = false
+            val thisOpen = trustedLauncher
+            trustedLauncher = false
+            PendingPulls.opened(this, thisOpen)
+        }
+    }
+
+    // A WAN choice continues the same action, including its deadline and clipboard baseline.
+    private val pullConsent = PullConsent()
+    private val forgetWan = Runnable { pullConsent.dismiss() }
+
+    private fun reconcileBackgroundOnline() {
+        if (mainResumed && !isFinishing && !isDestroyed) BackgroundOnlineService.restore(this)
+    }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        LiveClipboardReader.focus(this, clipboardResumed && hasFocus)
+        updatePullFocus(mainResumed && hasFocus)
     }
 
     override fun onPause() {
-        clipboardResumed = false
+        mainResumed = false
+        openForPull = false
+        trustedLauncher = false
+        mainHandler.removeCallbacks(forgetWan)
+        pullConsent.cancel()
         LiveClipboardReader.focus(this, false)
         SendPrompt.pause(this)
         super.onPause()
@@ -76,16 +133,19 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         SendPrompt.resume(this)
-        clipboardResumed = true
-        LiveClipboardReader.focus(this, hasWindowFocus())
+        mainResumed = true
+        userLeft = false
+        updatePullFocus(hasWindowFocus())
         mainHandler.removeCallbacks(deferredForegroundStart)
-        if (coldStartForegroundPending) {
-            coldStartForegroundPending = false
+        val deferStart = coldStartForegroundPending && !ForegroundReceiverManager.removed
+        coldStartForegroundPending = false
+        if (deferStart) {
             // Defer LAN/WS startup slightly so Flutter's first frame paints with zero CPU contention
             mainHandler.postDelayed(deferredForegroundStart, 180L)
         } else {
             ForegroundReceiverManager.onAppForeground(this)
         }
+        BackgroundOnlineService.mainEntered(this)
         ioExecutor.execute {
             if (prefs.isExcludeFromRecents()) {
                 mainHandler.post { AirClipPrefs.applyExcludeFromRecents(this, true) }
@@ -102,6 +162,7 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        openForPull = launcherOpen(intent)
         capturePairingDeepLink(intent)
         captureNotificationOpenFile(intent)
     }
@@ -153,7 +214,7 @@ class MainActivity : FlutterActivity() {
                         pendingPairingUri = null
                         ioExecutor.execute {
                             val cfgMap = prefs.loadConfig().toMap()
-                            val devicesList = prefs.getRemoteDevices().map { it.toMap() }
+                            val devicesList = prefs.pullRows()
                             val historyList = prefs.getHistory().map { it.toMap() }
                             val payload = mapOf(
                                 "config" to cfgMap,
@@ -192,6 +253,7 @@ class MainActivity : FlutterActivity() {
                                 map.containsKey("allow_vps")
                             ) {
                                 ForegroundReceiverManager.onConfigUpdated(this)
+                                mainHandler.post { reconcileBackgroundOnline() }
                             }
                             mainHandler.post { result.success(updatedMap) }
                         }
@@ -209,10 +271,11 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 val updated = prefs.applyPairing(parsed)
                                 ForegroundReceiverManager.onConfigUpdated(this)
+                                mainHandler.post { reconcileBackgroundOnline() }
                                 val resp = mapOf(
                                     "ok" to true,
                                     "config" to updated.toMap(),
-                                    "devices" to prefs.getRemoteDevices().map { it.toMap() },
+                                    "devices" to prefs.pullRows(),
                                     "paired_target_name" to parsed.targetName
                                 )
                                 mainHandler.post { result.success(resp) }
@@ -245,9 +308,12 @@ class MainActivity : FlutterActivity() {
                             val localChange = call.hasArgument("id") || call.hasArgument("disconnect")
                             val sync = if (localChange) null else Routes.sync(prefs)
                             val cfg=prefs.loadConfig()
-                            if(cfg!=before) ForegroundReceiverManager.onConfigUpdated(this)
+                            if (cfg != before) {
+                                ForegroundReceiverManager.onConfigUpdated(this)
+                                mainHandler.post { reconcileBackgroundOnline() }
+                            }
                             val names=prefs.managedDevices().associate {it["device_id"] to (it["alias"]?.toString()?.takeIf{a->a.isNotBlank()} ?: it["name"])}
-                            val rows=(prefs.getCachedDevices().map {it.deviceId}+cfg.routes.keys).filter{it.isNotBlank()&&it!=cfg.deviceId}.distinct().associateWith {id ->
+                            val rows=(prefs.getCachedDevices().map {it.deviceId}+cfg.routes.keys).filter { it.isNotBlank() && it != cfg.deviceId && !prefs.isRemoved(it) }.distinct().associateWith { id ->
                                 val r=cfg.routes[id]?:PairRoute()
                                 val name = names[id] ?: "设备 …${id.takeLast(6)}"
                                 val source = when (r.policy?.source) {
@@ -266,16 +332,86 @@ class MainActivity : FlutterActivity() {
                             mainHandler.post { result.error("routes", "通道设置读写失败", null) }
                         }
                     }
+                    "lanReceiveSummaries" -> ioExecutor.execute {
+                        val read = runCatching {
+                            val config = prefs.loadConfig()
+                            config to LanReceiveSummary.list(applicationContext)
+                        }
+                        mainHandler.post {
+                            val snapshot = read.getOrNull()
+                            if (snapshot == null) result.error("lan_receive", "无法读取局域网接收记录", null)
+                            else if (snapshot.first != prefs.loadConfig()) result.success(emptyList<Any>())
+                            else result.success(snapshot.second)
+                        }
+                    }
+                    "lanOutboxCards" -> ioExecutor.execute {
+                        val cards = runCatching {
+                            val epoch = prefs.loadConfig().connectionEpoch
+                            LanOutbox.cards(applicationContext).also {
+                                check(epoch == prefs.loadConfig().connectionEpoch)
+                            }
+                        }
+                        mainHandler.post {
+                            if (cards.isSuccess) result.success(cards.getOrThrow())
+                            else result.error("lan_outbox", "无法读取局域网发送记录", null)
+                        }
+                    }
+                    "lanOutboxAction" -> {
+                        val id = call.argument<String>("id").orEmpty()
+                        val action = call.argument<String>("action").orEmpty()
+                        if (id.isBlank() || action !in setOf("check", "resume", "resumePartial", "remove")) {
+                            return@setMethodCallHandler result.error("lan_outbox", "无效操作", null)
+                        }
+                        if (!outboxBusy.add(id)) {
+                            return@setMethodCallHandler result.error("lan_outbox", "该批次正在处理", null)
+                        }
+                        val epoch = TransferTasks.removalEpoch
+                        ioExecutor.execute {
+                            val outcome = try {
+                                runCatching { LanOutbox.action(applicationContext, id, action, epoch) }
+                            } finally {
+                                outboxBusy.remove(id)
+                            }
+                            mainHandler.post {
+                                if (outcome.isSuccess) result.success(outcome.getOrThrow())
+                                else result.error("lan_outbox", "操作结果不明，请先核对", null)
+                            }
+                        }
+                    }
                     "transferTasks" -> result.success(TransferTasks.snapshot())
                     "controlTransfers" -> {
-                        TransferTasks.action(
-                            call.argument<List<String>>("ids").orEmpty(),
-                            call.argument<String>("state").orEmpty(),
-                            call.argument<Boolean>("whole") == true
-                        )
-                        result.success(true)
+                        val ids = call.argument<List<String>>("ids").orEmpty()
+                        val state = call.argument<String>("state").orEmpty()
+                        val whole = call.argument<Boolean>("whole") == true
+                        if (state == "cancelled") {
+                            ioExecutor.execute {
+                                val saved = runCatching { TransferTasks.action(ids, state, whole) }.getOrDefault(false)
+                                mainHandler.post {
+                                    if (saved) result.success(true)
+                                    else result.error("cancel_unconfirmed", "无法确认批次取消，请核对传输结果", null)
+                                }
+                            }
+                        } else {
+                            TransferTasks.action(ids, state, whole)
+                            result.success(true)
+                        }
                     }
                     "managedDevices" -> result.success(prefs.managedDevices())
+                    "removeOfflineDevice" -> {
+                        val id = call.argument<String>("id").orEmpty()
+                        val epoch = call.argument<Number>("epoch")?.toLong() ?: -1L
+                        val revision = call.argument<Number>("revision")?.toLong() ?: -1L
+                        ioExecutor.execute {
+                            val removed = runCatching { prefs.removeOfflineDevice(id, epoch, revision) }
+                            mainHandler.post {
+                                if (removed.isFailure) result.error("device", "无法保存设备变更，请刷新后重试", null)
+                                else {
+                                    reconcileBackgroundOnline()
+                                    result.success(removed.getOrThrow())
+                                }
+                            }
+                        }
+                    }
                     "editDevice" -> {
                         prefs.editDevice(call.argument<String>("id").orEmpty(),call.argument<String>("alias").orEmpty(),call.argument<Boolean>("keep")==true)
                         AirClipReceiverSink.broadcastHistoryUpdated(this)
@@ -283,15 +419,16 @@ class MainActivity : FlutterActivity() {
                     }
                     "getCachedDevices" -> {
                         ioExecutor.execute {
-                            val devices = prefs.getRemoteDevices().map { it.toMap() }
+                            val devices = prefs.pullRows()
                             mainHandler.post { result.success(devices) }
                         }
                     }
                     "probeAndRefreshDevices" -> {
                         ioExecutor.execute {
                             val summary = AirClipNet.probeAndRefreshAll(prefs)
+                            val rows = prefs.pullRows()
                             mainHandler.post {
-                                result.success(summary.toMap())
+                                result.success(summary.toMap() + ("devices" to rows))
                             }
                         }
                     }
@@ -301,57 +438,135 @@ class MainActivity : FlutterActivity() {
                             mainHandler.post { result.success(history) }
                         }
                     }
-                    "clearHistory" -> {
+                    "removeHistory" -> ioExecutor.execute {
+                        val removed = runCatching {
+                            val received = requireNotNull(call.argument<Boolean>("received"))
+                            val records = requireNotNull(call.argument<List<String>>("records")).toSet()
+                            val batches = requireNotNull(call.argument<List<String>>("batches")).toSet()
+                            LanReceiveSummary.remove(applicationContext, received, records, batches)
+                        }.getOrDefault(false)
+                        mainHandler.post {
+                            if (removed) result.success(true)
+                            else result.error("history", "记录已变化或未能保存，请刷新后重试", null)
+                        }
+                    }
+                    "checkSendTargets" -> {
+                        val choices = prefs.targetChoices()
                         ioExecutor.execute {
-                            prefs.clearHistory()
-                            mainHandler.post { result.success(true) }
+                            val reason = SendRouteCheck.checkTargets(prefs, choices)
+                            mainHandler.post { result.success(reason) }
                         }
                     }
                     "sendText" -> {
                         val text = call.argument<String>("text").orEmpty()
-                        val targetId = call.argument<String>("target_device_id")
+                        val choices = prefs.targetChoices()
+                        val choice = choices.boundSend(call.arguments as? Map<*, *>)
+                            ?: return@setMethodCallHandler result.targetError()
                         val syncSource = call.argument<String>("sync_source")?.trim().orEmpty().ifBlank { "share" }
                         if (text.isBlank()) {
                             result.success(mapOf("ok" to false, "error" to "文本内容为空"))
                         } else {
-                            UploadForegroundService.startForText(this, text, targetId, syncSource)
-                            result.success(mapOf("ok" to true))
+                            if (!prefs.confirmTarget(choice)) return@setMethodCallHandler result.targetError()
+                            try {
+                                UploadForegroundService.startForText(this, text, choice, syncSource)
+                                result.success(mapOf("ok" to true))
+                            } catch (_: Exception) {
+                                result.success(mapOf("ok" to false, "error" to "无法准备文本，请先完成当前发送选择"))
+                            }
                         }
+                    }
+                    "getBackgroundOnline" -> BackgroundOnlineService.get(this) { result.success(it) }
+                    "setBackgroundOnline" -> {
+                        val enabled = (call.arguments as? Map<*, *>)?.get("enabled") as? Boolean
+                        BackgroundOnlineService.set(this, enabled, mainResumed && !isFinishing) { result.success(it) }
                     }
                     "getReceiverState" -> {
                         result.success(ForegroundReceiverManager.currentState.toMap())
                     }
-                    "pullClipboardFromPc" -> {
-                        val targetId = call.argument<String>("target_device_id")
+                    "setDefaultPullSource" -> {
+                        val args = call.arguments as? Map<*, *> ?: return@setMethodCallHandler result.success(false)
+                        val choice = prefs.targetChoices().boundPull(args) ?: return@setMethodCallHandler result.success(false)
+                        val enabled = args["enabled"] as? Boolean ?: return@setMethodCallHandler result.success(false)
                         ioExecutor.execute {
-                            val outcome = AirClipClipboardSync.pullFromComputer(
-                                context = applicationContext,
-                                prefs = prefs,
-                                preferredTargetId = targetId,
-                                postNotification = false
-                            )
+                            val saved = runCatching { prefs.savePullSource(choice, enabled) }.getOrDefault(false)
+                            mainHandler.post { result.success(saved) }
+                        }
+                    }
+                    "checkPullSources" -> {
+                        val choices = prefs.targetChoices()
+                        ioExecutor.execute {
+                            val message = runCatching { PullPreflight.checkList(prefs, choices) }
+                                .getOrDefault(PullPreflight.UNKNOWN)
+                            mainHandler.post { result.success(message) }
+                        }
+                    }
+                    "cancelClipboardPull" -> {
+                        mainHandler.removeCallbacks(forgetWan)
+                        pullConsent.dismiss()
+                        result.success(null)
+                    }
+                    "pullClipboardFromPc" -> {
+                        mainHandler.removeCallbacks(forgetWan)
+                        val choices = prefs.targetChoices()
+                        val choice = (call.arguments as? Map<*, *>)?.let(choices::boundPull)
+                        if (choice == null) {
+                            pullConsent.cancel()
+                            return@setMethodCallHandler result.targetError()
+                        }
+                        fun stopped(message: String) = ClipboardActionOutcome(false, "pull", "error", message = message, error = message)
+                        val peer = choices.devices.single { it.deviceId == choice.id }
+                        choices.config.pullRestriction(peer)?.let {
+                            pullConsent.cancel()
+                            return@setMethodCallHandler result.success(stopped(it).toMap())
+                        }
+                        val allowWan = call.argument<Boolean>("allow_wan") == true
+                        val action = if (allowWan) {
+                            pullConsent.confirm(choice)
+                                ?: return@setMethodCallHandler result.success(stopped(PullReply.EXPIRED).toMap())
+                        } else {
+                            pullConsent.cancel()
+                            val watch = PullClipboardWatch.begin(this, LiveClipboardReader.currentWindow(this))
+                                ?: return@setMethodCallHandler result.success(stopped(PullReply.FOCUS).toMap())
+                            PullConsent.Action(choice, choices.config, watch.request, watch::close).also(pullConsent::start)
+                        }
+                        ioExecutor.execute {
+                            val outcome = try {
+                                AirClipClipboardSync.pullFromDevice(applicationContext, prefs, choice,
+                                    action.config, action.request, allowWan = allowWan)
+                            } catch (_: Exception) {
+                                stopped("拉取未确认，请查看收件记录")
+                            }
                             mainHandler.post {
-                                result.success(outcome.toMap())
+                                if (outcome.kind == "wan_choice" && !allowWan && mainResumed && pullConsent.offer(action)) {
+                                    mainHandler.postDelayed(forgetWan, action.request.remainingMs())
+                                    result.success(outcome.toMap())
+                                } else {
+                                    pullConsent.finish(action)
+                                    val reply = if (outcome.kind == "wan_choice")
+                                        stopped(action.request.refusal() ?: PullReply.EXPIRED) else outcome
+                                    result.success(reply.toMap())
+                                }
                             }
                         }
                     }
                     "pushClipboardToPc" -> {
+                        val epoch = TransferTasks.removalEpoch
                         val suppliedText = call.argument<String>("text")
-                        val targetId = call.argument<String>("target_device_id")
-                        val (nativeText, nativeUri) = readNativeClipboardItem()
-                        val finalText = suppliedText?.takeIf { it.isNotEmpty() } ?: nativeText
-                        ioExecutor.execute {
-                            val outcome = UploadForegroundService.queueClipboard(
-                                context = applicationContext,
-                                prefs = prefs,
-                                localClipboardText = finalText,
-                                localClipboardUri = nativeUri,
-                                preferredTargetId = targetId
-                            )
-                            mainHandler.post {
-                                result.success(outcome.toMap())
-                            }
+                        val choices = prefs.targetChoices()
+                        val choice = choices.boundSend(call.arguments as? Map<*, *>)
+                            ?: return@setMethodCallHandler result.targetError()
+                        val clip = if (mainResumed) captureSendClip(choices.config.token) else null
+                        if (clip == null || (!suppliedText.isNullOrEmpty() && clip.text != suppliedText)) {
+                            val reason = "剪贴板已变化、受保护或不可读，请重新复制后重试"
+                            return@setMethodCallHandler result.success(ClipboardActionOutcome(false, "push",
+                                kind = "error", message = reason, error = reason).toMap())
                         }
+                        if (!prefs.confirmTarget(choice)) return@setMethodCallHandler result.targetError()
+                        val outcome = UploadForegroundService.queueClipboard(
+                            context = this, prefs = prefs, localClipboardText = clip.text,
+                            localClipboardUri = clip.uri, target = choice, epoch = epoch
+                        )
+                        result.success(outcome.toMap())
                     }
                     "isPinShortcutSupported" -> {
                         result.success(ShortcutManagerCompat.isRequestPinShortcutSupported(this))
@@ -411,30 +626,41 @@ class MainActivity : FlutterActivity() {
                     }
                     "sendUris" -> {
                         val rawUris = call.argument<List<String>>("uris").orEmpty()
-                        val targetId = call.argument<String>("target_device_id")
+                        val choices = prefs.targetChoices()
+                        val choice = choices.boundSend(call.arguments as? Map<*, *>)
+                            ?: return@setMethodCallHandler result.targetError()
                         val uris = rawUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
                         if (uris.isEmpty()) {
                             result.success(mapOf("ok" to false, "error" to "未选择有效文件"))
                         } else {
-                            UploadForegroundService.startForUris(this, uris, targetId)
-                            result.success(mapOf("ok" to true, "count" to uris.size))
+                            if (!prefs.confirmTarget(choice)) return@setMethodCallHandler result.targetError()
+                            try {
+                                UploadForegroundService.startForUris(this, uris, choice)
+                                result.success(mapOf("ok" to true, "count" to uris.size))
+                            } catch (_: Exception) {
+                                result.success(mapOf("ok" to false, "error" to "请检查文件权限或先完成当前发送选择"))
+                            }
                         }
                     }
                     "pickMediaAndSend" -> {
-                        val targetId = call.argument<String>("target_device_id")
+                        val choices = prefs.targetChoices()
+                        val choice = choices.boundSend(call.arguments as? Map<*, *>)
+                            ?: return@setMethodCallHandler result.targetError()
                         launchDocumentPicker(
                             mimeType = "*/*",
                             extraMimeTypes = arrayOf("image/*", "video/*"),
-                            targetId = targetId,
+                            target = choice,
                             result = result
                         )
                     }
                     "pickFilesAndSend" -> {
-                        val targetId = call.argument<String>("target_device_id")
+                        val choices = prefs.targetChoices()
+                        val choice = choices.boundSend(call.arguments as? Map<*, *>)
+                            ?: return@setMethodCallHandler result.targetError()
                         launchDocumentPicker(
                             mimeType = "*/*",
                             extraMimeTypes = null,
-                            targetId = targetId,
+                            target = choice,
                             result = result
                         )
                     }
@@ -508,13 +734,20 @@ class MainActivity : FlutterActivity() {
                     }
                     "sendMediaUris" -> {
                         val rawUris = call.argument<List<String>>("uris").orEmpty()
-                        val targetId = call.argument<String>("target_device_id")
+                        val choices = prefs.targetChoices()
+                        val choice = choices.boundSend(call.arguments as? Map<*, *>)
+                            ?: return@setMethodCallHandler result.targetError()
                         val uris = rawUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
                         if (uris.isEmpty()) {
                             result.success(mapOf("ok" to false, "error" to "未选择有效媒体文件"))
                         } else {
-                            UploadForegroundService.startForUris(this, uris, targetId)
-                            result.success(mapOf("ok" to true, "count" to uris.size))
+                            if (!prefs.confirmTarget(choice)) return@setMethodCallHandler result.targetError()
+                            try {
+                                UploadForegroundService.startForUris(this, uris, choice)
+                                result.success(mapOf("ok" to true, "count" to uris.size))
+                            } catch (_: Exception) {
+                                result.success(mapOf("ok" to false, "error" to "请检查文件权限或先完成当前发送选择"))
+                            }
                         }
                     }
                     "hasNotificationPermission" -> {
@@ -556,15 +789,23 @@ class MainActivity : FlutterActivity() {
             })
     }
 
+    private fun MethodChannel.Result.targetError() {
+        val reason = "请刷新并重新选择目标设备"
+        success(mapOf("ok" to false, "error" to reason, "message" to reason, "kind" to "error"))
+    }
+
     private fun launchDocumentPicker(
         mimeType: String,
         extraMimeTypes: Array<String>?,
-        targetId: String?,
+        target: TargetChoice,
         result: MethodChannel.Result
     ) {
-        pendingPickerResult?.success(mapOf("ok" to false, "cancelled" to true))
+        if (pendingPickerResult != null) {
+            result.success(mapOf("ok" to false, "error" to "已有文件选择正在进行"))
+            return
+        }
         pendingPickerResult = result
-        pendingPickerTargetId = targetId
+        pendingPickerTarget = target
 
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -583,13 +824,13 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_PICK_DOCUMENTS) {
-            val cb = pendingPickerResult
-            val targetId = pendingPickerTargetId
+            val cb = pendingPickerResult ?: return
+            val target = pendingPickerTarget
             pendingPickerResult = null
-            pendingPickerTargetId = null
+            pendingPickerTarget = null
 
             if (resultCode != Activity.RESULT_OK || data == null) {
-                cb?.success(mapOf("ok" to false, "cancelled" to true))
+                cb.success(mapOf("ok" to false, "cancelled" to true))
                 return
             }
 
@@ -602,12 +843,17 @@ class MainActivity : FlutterActivity() {
             }
 
             if (uris.isEmpty()) {
-                cb?.success(mapOf("ok" to false, "cancelled" to true))
+                cb.success(mapOf("ok" to false, "cancelled" to true))
                 return
             }
 
-            UploadForegroundService.startForUris(this, uris.toList(), targetId)
-            cb?.success(mapOf("ok" to true, "count" to uris.size))
+            if (target == null || !prefs.confirmTarget(target)) return cb.targetError()
+            try {
+                UploadForegroundService.startForUris(this, uris.toList(), target)
+                cb.success(mapOf("ok" to true, "count" to uris.size))
+            } catch (_: Exception) {
+                cb.success(mapOf("ok" to false, "error" to "请检查文件权限或先完成当前发送选择"))
+            }
         }
     }
 
@@ -619,6 +865,7 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_NOTIF_PERMISSION) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            reconcileBackgroundOnline()
             pendingNotifResult?.success(granted)
             pendingNotifResult = null
         } else if (requestCode == REQ_MEDIA_PERMISSION) {
@@ -642,7 +889,7 @@ class MainActivity : FlutterActivity() {
         }
         val isPush = mode.equals("push", ignoreCase = true)
         val id = if (isPush) "pin_push_phone_clipboard" else "pin_pull_pc_clipboard"
-        val label = if (isPush) "发手机剪贴板" else "取电脑剪贴板"
+        val label = if (isPush) "发手机剪贴板" else "拉取剪贴板"
         val iconRes = if (isPush) R.drawable.ic_shortcut_push_clip else R.drawable.ic_shortcut_pull_clip
         val action = if (isPush) {
             ClipboardQuickSyncActivity.ACTION_SHORTCUT_PUSH_CLIPBOARD
@@ -663,20 +910,6 @@ class MainActivity : FlutterActivity() {
             mapOf("ok" to ok, "label" to label)
         } catch (e: Exception) {
             mapOf("ok" to false, "error" to (e.message ?: "添加桌面快捷方式失败"))
-        }
-    }
-
-    private fun readNativeClipboardItem(): Pair<String?, Uri?> {
-        return try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return Pair(null, null)
-            val clip = cm.primaryClip ?: return Pair(null, null)
-            if (clip.itemCount <= 0) return Pair(null, null)
-            val item = clip.getItemAt(0) ?: return Pair(null, null)
-            val uri = item.uri
-            val text = item.coerceToText(this)?.toString()
-            Pair(text, uri)
-        } catch (_: Exception) {
-            Pair(null, null)
         }
     }
 
@@ -831,13 +1064,20 @@ class MainActivity : FlutterActivity() {
         historyReceiver = null
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        SendPrompt.save(this, outState)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
+        SendPrompt.destroy(this)
         unregisterHistoryBroadcastReceiver()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
     companion object {
+        private val outboxBusy = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         private const val METHOD_CHANNEL = "com.airclip/native"
         private const val EVENT_CHANNEL = "com.airclip/events"
         private const val REQ_PICK_DOCUMENTS = 9101

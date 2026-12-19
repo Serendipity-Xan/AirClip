@@ -8,7 +8,7 @@ class AirClipConfig {
     required this.token,
     required this.manualLanAddr,
     required this.defaultTargetId,
-    required this.askWhenMultiple,
+    this.needsTargetSelection = false,
     required this.lanProbeTimeoutMs,
     required this.excludeFromRecents,
     required this.themeMode,
@@ -26,8 +26,9 @@ class AirClipConfig {
   final String serverUrl;
   final String token;
   final String manualLanAddr;
+  // Legacy wire key: only a sorting preference, never a dispatch fallback.
   final String defaultTargetId;
-  final bool askWhenMultiple;
+  final bool needsTargetSelection;
   final int lanProbeTimeoutMs;
   final bool excludeFromRecents;
   final ThemeMode themeMode;
@@ -65,7 +66,6 @@ class AirClipConfig {
     token: '',
     manualLanAddr: '',
     defaultTargetId: '',
-    askWhenMultiple: true,
     lanProbeTimeoutMs: 300,
     excludeFromRecents: false,
     themeMode: ThemeMode.system,
@@ -99,7 +99,7 @@ class AirClipConfig {
       token: (map['token'] as String?) ?? '',
       manualLanAddr: (map['manual_lan_addr'] as String?) ?? '',
       defaultTargetId: (map['default_target_id'] as String?) ?? '',
-      askWhenMultiple: (map['ask_when_multiple'] as bool?) ?? true,
+      needsTargetSelection: map['needs_target_selection'] == true,
       lanProbeTimeoutMs: ((map['lan_probe_timeout_ms'] as num?) ?? 300).toInt(),
       excludeFromRecents: (map['exclude_from_recents'] as bool?) ?? false,
       themeMode: themeMode,
@@ -121,7 +121,7 @@ class AirClipConfig {
     String? token,
     String? manualLanAddr,
     String? defaultTargetId,
-    bool? askWhenMultiple,
+    bool? needsTargetSelection,
     int? lanProbeTimeoutMs,
     bool? excludeFromRecents,
     ThemeMode? themeMode,
@@ -140,7 +140,7 @@ class AirClipConfig {
       token: token ?? this.token,
       manualLanAddr: manualLanAddr ?? this.manualLanAddr,
       defaultTargetId: defaultTargetId ?? this.defaultTargetId,
-      askWhenMultiple: askWhenMultiple ?? this.askWhenMultiple,
+      needsTargetSelection: needsTargetSelection ?? this.needsTargetSelection,
       lanProbeTimeoutMs: lanProbeTimeoutMs ?? this.lanProbeTimeoutMs,
       excludeFromRecents: excludeFromRecents ?? this.excludeFromRecents,
       themeMode: themeMode ?? this.themeMode,
@@ -172,7 +172,7 @@ class AirClipConfig {
           token == other.token &&
           manualLanAddr == other.manualLanAddr &&
           defaultTargetId == other.defaultTargetId &&
-          askWhenMultiple == other.askWhenMultiple &&
+          needsTargetSelection == other.needsTargetSelection &&
           lanProbeTimeoutMs == other.lanProbeTimeoutMs &&
           excludeFromRecents == other.excludeFromRecents &&
           themeMode == other.themeMode &&
@@ -192,7 +192,7 @@ class AirClipConfig {
     token,
     manualLanAddr,
     defaultTargetId,
-    askWhenMultiple,
+    needsTargetSelection,
     lanProbeTimeoutMs,
     excludeFromRecents,
     themeMode,
@@ -218,6 +218,13 @@ class DeviceInfo {
     required this.lanReachable,
     required this.lanLatencyMs,
     required this.bestLanAddr,
+    this.clipboardPullSupported,
+    this.defaultPullSource = false,
+    this.canDefaultPull = true,
+    this.pullRestriction,
+    this.pullEpoch,
+    this.pullRevision,
+    this.lanProbeFailed = false,
   });
 
   final String deviceId;
@@ -230,6 +237,21 @@ class DeviceInfo {
   final bool lanReachable;
   final int lanLatencyMs;
   final String bestLanAddr;
+  // Capability as a source only. Missing or malformed evidence stays unknown.
+  final bool? clipboardPullSupported;
+  final bool defaultPullSource;
+  final bool canDefaultPull;
+  final String? pullRestriction;
+  final int? pullEpoch;
+  final int? pullRevision;
+  String? get pullBlocked => clipboardPullSupported == false
+      ? '当前版本不支持拉取'
+      : pullRestriction;
+  bool get pullOnline => online || lanReachable;
+  bool samePullIdentity(DeviceInfo peer) => deviceId == peer.deviceId &&
+      lanCertFp == peer.lanCertFp && pullEpoch == peer.pullEpoch &&
+      pullRevision == peer.pullRevision;
+  final bool lanProbeFailed;
 
   factory DeviceInfo.fromMap(Map<Object?, Object?> map) {
     final rawAddrs = map['lan_addrs'];
@@ -243,7 +265,10 @@ class DeviceInfo {
     }
     return DeviceInfo(
       deviceId: (map['device_id'] as String?) ?? '',
-      name: (map['name'] as String?) ?? '未命名设备',
+      name: switch (map['alias']) {
+        String alias when alias.trim().isNotEmpty => alias.trim(),
+        _ => (map['name'] as String?) ?? '未命名设备',
+      },
       platform: (map['platform'] as String?) ?? 'windows',
       online: (map['online'] as bool?) ?? false,
       lanAddrs: addrs,
@@ -252,6 +277,16 @@ class DeviceInfo {
       lanReachable: map['lan_reachable'] == true,
       lanLatencyMs: ((map['lan_latency_ms'] as num?) ?? -1).toInt(),
       bestLanAddr: (map['best_lan_addr'] as String?)?.trim() ?? '',
+      defaultPullSource: map['default_pull_source'] == true,
+      canDefaultPull: map['can_default_pull'] != false,
+      pullRestriction: map['pull_restriction'] as String?,
+      pullEpoch: (map['epoch'] as num?)?.toInt(),
+      pullRevision: (map['revision'] as num?)?.toInt(),
+      clipboardPullSupported: switch (map['clipboard_pull_supported']) {
+        bool value => value,
+        _ => null,
+      },
+      lanProbeFailed: map['lan_probe_failed'] == true,
     );
   }
 
@@ -268,6 +303,7 @@ class DeviceInfo {
 class TransferRecord {
   const TransferRecord({
     required this.id,
+    this.historyId = '',
     required this.timestamp,
     required this.targetId,
     required this.targetName,
@@ -286,6 +322,7 @@ class TransferRecord {
   });
 
   final String id;
+  final String historyId;
   final int timestamp;
   final String targetId;
   final String targetName;
@@ -323,6 +360,7 @@ class TransferRecord {
     final uri = map['saved_uri'] as String?;
     return TransferRecord(
       id: (map['id'] as String?) ?? '',
+      historyId: (map['history_id'] as String?) ?? '',
       timestamp: ((map['timestamp'] as num?) ?? 0).toInt(),
       targetId: (map['target_id'] as String?) ?? '',
       targetName: (map['target_name'] as String?) ?? '目标设备',
@@ -416,7 +454,7 @@ class ClipboardActionResult {
 
   final bool ok;
   final String direction; // "pull" | "push"
-  final String kind; // "text" | "image" | "empty" | "files" | "error"
+  final String kind; // "text" | "image" | "empty" | "file" | "files" | "wan_choice" | "error"
   final String? mode;
   final String? targetName;
   final String? textPreview;

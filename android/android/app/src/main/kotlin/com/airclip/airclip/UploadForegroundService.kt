@@ -32,6 +32,9 @@ class UploadForegroundService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingJobs = AtomicInteger(0)
+    // Only an admitted transfer owns the receiver, never an authorization prompt.
+    private var protectingReceiver = false
+    @Volatile private var awaitingSelection = false
     @Volatile
     private var lastStartId: Int = 0
     private lateinit var notificationManager: NotificationManager
@@ -46,73 +49,79 @@ class UploadForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        BackgroundOnlineService.taskRemoved(this)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
-        if (pendingJobs.get() == 0) ensureForeground("正在准备发送...", null, 0, 0, true)
+        if (pendingJobs.get() == 0) {
+            awaitingSelection = intent?.hasExtra(EXTRA_OPERATION) == true
+            ensureForeground("正在准备发送...", null, 0, 0, true)
+        }
 
-        if (intent == null) {
+        val epoch = intent?.getStringExtra(EXTRA_EPOCH)
+        val operation = SendPrompt.claim(intent?.getStringExtra(EXTRA_OPERATION))
+        if (intent == null || epoch == null || epoch != TransferTasks.removalEpoch) {
+            operation?.let { SendPrompt.finish(it, "原操作已失效，请重新选择") }
             if (pendingJobs.get() == 0) finishService()
             return START_NOT_STICKY
         }
 
-        val targetDeviceId = intent.getStringExtra(EXTRA_TARGET_DEVICE_ID)?.trim().orEmpty().ifBlank { null }
-        val syncSource = intent.getStringExtra(EXTRA_SYNC_SOURCE)?.trim().orEmpty().ifBlank { "share" }
-
-        if (intent.action == ACTION_CLIPBOARD_PULL) {
-            val auth = prefs.loadConfig()
-            pendingJobs.incrementAndGet()
+        val resumeId = intent.getStringExtra(EXTRA_LAN_RESUME)
+        if (resumeId != null) {
+            // Do not queue a manual resume behind an open-ended consent prompt.
+            if (pendingJobs.get() != 0) {
+                postResultNotification("未继续发送", "请等当前发送结束后手动继续", true)
+                return START_NOT_STICKY
+            }
+            beginJob()
             worker.execute {
                 try {
-                    updateProgressNotification(
-                        title = "AirClip 获取电脑剪贴板",
-                        subtitle = "正在读取电脑最新剪贴板...",
-                        progress = 0,
-                        max = 100,
-                        indeterminate = true
-                    )
-                    val current = prefs.loadConfig()
-                    check(sameGroup(auth, current) && auth.defaultTargetId == current.defaultTargetId) { "配对或目标已更改，请重新拉取" }
-                    val outcome = AirClipClipboardSync.pullFromComputer(
-                        context = applicationContext,
-                        prefs = prefs,
-                        preferredTargetId = targetDeviceId,
-                        postNotification = true
-                    )
-                    val toastText = if (outcome.ok) outcome.message else (outcome.error ?: outcome.message)
-                    mainHandler.post {
-                        Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
-                    }
-                } catch (e: Exception) {
-                    mainHandler.post {
-                        Toast.makeText(applicationContext, e.message ?: "获取电脑剪贴板失败", Toast.LENGTH_SHORT).show()
-                    }
+                    if (epoch != TransferTasks.removalEpoch) return@execute
+                    protectReceiver()
+                    val requested = intent.getIntArrayExtra(EXTRA_LAN_PARTIALS) ?: IntArray(0)
+                    val message = LanOutbox.resume(applicationContext, resumeId, epoch, requested) { !worker.isShutdown }
+                    postResultNotification("局域网发送记录", message, false)
+                } catch (_: Exception) {
+                    postResultNotification("继续发送中止", "请核对局域网发送记录，未自动重投", true)
                 } finally {
-                    if (pendingJobs.decrementAndGet() <= 0) {
-                        finishService()
-                    }
+                    broadcastUpdate()
+                    if (pendingJobs.decrementAndGet() <= 0) finishService()
                 }
             }
             return START_NOT_STICKY
         }
 
+        if (operation == null || pendingJobs.get() != 0) {
+            operation?.let { SendPrompt.finish(it, "请等当前传输结束后重新发送") }
+            if (pendingJobs.get() == 0) finishService()
+            return START_NOT_STICKY
+        }
+        val targetDeviceId = intent.getStringExtra(EXTRA_TARGET_DEVICE_ID)?.trim().orEmpty()
+        val syncSource = intent.getStringExtra(EXTRA_SYNC_SOURCE)?.trim().orEmpty().ifBlank { "share" }
+
         val clipboard = intent.action == ACTION_CLIPBOARD_PUSH
         val textPayload = intent.getStringExtra(EXTRA_TEXT)
-        val config = prefs.loadConfig()
-        val wanted = targetDeviceId ?: config.defaultTargetId.takeIf { it.isNotBlank() }
-            ?: prefs.getRemoteDevices().singleOrNull()?.deviceId
+        val config = operation.config
+        val wanted = operation.target.id
         val uriList = extractUrisFromIntent(intent)
 
         if (textPayload == null && uriList.isEmpty()) {
+            SendPrompt.finish(operation, "内容已失效，请重新选择")
             if (pendingJobs.get() == 0) finishService()
             return START_NOT_STICKY
         }
 
-        pendingJobs.incrementAndGet()
+        beginJob()
         worker.execute {
             try {
+                check(epoch == TransferTasks.removalEpoch) { "已退出，未发送，请重新确认" }
                 check(sameGroup(config, prefs.loadConfig()) && config.defaultTargetId == prefs.loadConfig().defaultTargetId) {
                     "目标或配对设置已更改，请重新发送"
                 }
+                check(wanted == targetDeviceId && prefs.targetChoices().accepts(operation.target)) { "请重新选择目标设备" }
                 val image = clipboard && uriList.firstOrNull()?.let {
                     runCatching { contentResolver.getType(it)?.startsWith("image/", true) }.getOrNull()
                 } == true
@@ -122,14 +131,17 @@ class UploadForegroundService : Service() {
                     val data = text.toByteArray(Charsets.UTF_8)
                     listOf(UriMeta(Uri.EMPTY, "clipboard.txt", "text/plain; charset=utf-8", data.size.toLong(), "text", data))
                 } else uriList.mapIndexed { index, uri -> inspectUri(uri, index) }
-                processSelection(selection, wanted, config, syncSource, text)
+                processSelection(selection, wanted, config, syncSource, text, epoch, operation)
             } catch (e: Exception) {
+                SendPrompt.finish(operation, e.message ?: "内容已失效，请重新选择")
                 postResultNotification(
                     title = "AirClip 发送失败",
                     message = e.message ?: "发生未知错误",
                     isError = true
                 )
             } finally {
+                awaitingSelection = false
+                SendPrompt.finish(operation)
                 if (pendingJobs.decrementAndGet() <= 0) {
                     finishService()
                 }
@@ -139,8 +151,27 @@ class UploadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun beginJob() {
+        pendingJobs.incrementAndGet()
+    }
+
+    @Synchronized private fun protectReceiver() {
+        check(!worker.isShutdown) { "发送服务已停止" }
+        if (!protectingReceiver) {
+            ForegroundReceiverManager.onSendStarted(applicationContext)
+            protectingReceiver = true
+        }
+    }
+
+    @Synchronized private fun releaseReceiver() {
+        if (!protectingReceiver) return
+        protectingReceiver = false
+        ForegroundReceiverManager.onSendFinished()
+    }
+
     override fun onDestroy() {
         worker.shutdownNow()
+        releaseReceiver()
         super.onDestroy()
     }
 
@@ -150,6 +181,9 @@ class UploadForegroundService : Service() {
             return
         }
         if (pendingJobs.get() != 0) return
+        releaseReceiver()
+        // An already delivered newer start must not lose its foreground notification.
+        if (!stopSelfResult(lastStartId)) return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -159,7 +193,6 @@ class UploadForegroundService : Service() {
             }
         } catch (_: Exception) {
         }
-        stopSelf(lastStartId)
     }
 
     private fun sameGroup(a: AirClipConfig, b: AirClipConfig) = a.connectionEpoch == b.connectionEpoch &&
@@ -167,104 +200,58 @@ class UploadForegroundService : Service() {
         a.serverUrl == b.serverUrl && a.disconnected == b.disconnected && b.isConfigured
 
     private fun processSelection(metas: List<UriMeta>, wanted: String?, config: AirClipConfig,
-                                 syncSource: String, text: String?) {
+                                 syncSource: String, text: String?, epoch: String, operation: SendPrompt.Operation) {
+        check(epoch == TransferTasks.removalEpoch) { "已退出，未发送，请重新确认" }
         val startMs = System.currentTimeMillis()
         val batchId = "b_${AirClipNet.randomHex(16)}"
         val devices = prefs.getRemoteDevices()
-        val selectedId = wanted ?: devices.firstOrNull { it.lanReachable }?.deviceId
-            ?: devices.firstOrNull { it.online }?.deviceId ?: devices.singleOrNull()?.deviceId
+        val selectedId = wanted?.takeIf { it.isNotBlank() && it != config.deviceId && !prefs.isRemoved(it) }
+            ?: throw IOException("请先在 AirClip 中选择有效的目标设备")
         val peer = devices.firstOrNull { it.deviceId == selectedId }?.name ?: "目标设备"
         val tasks = metas.mapIndexed { i, m ->
-            TransferTasks.add(TransferTasks.Job(batchId, i, metas.size, m.filename, peer, m.size, true))
+            TransferTasks.Job(batchId, i, metas.size, m.filename, peer, m.size, true)
         }
         val bytes = metas.sumOf { it.size.coerceAtLeast(0) }
         val summary = text?.let(::snippetText) ?: buildBatchSummary(metas)
         var target: DeviceInfo? = null
+        val admitted = java.util.concurrent.atomic.AtomicBoolean(false)
         fun note(value: String) {
             tasks.filter { it.active }.forEach { it.note(value) }
             updateProgressNotification("AirClip 正在连接目标设备", value, 0, 100, true)
         }
         try {
             check(config.isConfigured) { "请先打开 AirClip 完成配对配置" }
-            TransferProgressBus.publishProgress(applicationContext, batchId, "sending", metas.first().filename,
-                1, metas.size, 0, bytes.takeIf { it > 0 } ?: -1L, 0, "", peer, force = true)
-            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000L
-            val initial = AirClipClipboardSync.resolveTargetAndRoute(config, prefs, selectedId, ::note)
-                ?: prefs.getCachedDevices().firstOrNull { it.deviceId == selectedId }?.let {
-                    AirClipClipboardSync.ResolvedTarget(it.copy(online = false), null, false)
-                } ?: throw IOException("未找到目标设备，请确认电脑已启动 AirClip")
-            target = initial.device
-            val id = initial.device.deviceId
-            val fresh = prefs.loadConfig()
-            check(sameGroup(config, fresh) && config.defaultTargetId == fresh.defaultTargetId &&
-                (selectedId == null || selectedId == id) && id != fresh.deviceId) {
-                "目标或配对设置已更改，请重新发送"
-            }
-            val mask = fresh.allowed(id)
-            check(mask != 0) { "没有可用通道，请启用局域网或连接服务器" }
-            fun valid(): Boolean {
-                val current = prefs.loadConfig()
-                return sameGroup(fresh, current) && current.allowed(id) == mask &&
-                    current.routes[id]?.policy == fresh.routes[id]?.policy &&
-                    current.defaultTargetId == fresh.defaultTargetId && tasks.none { it.state == "cancelled" }
-            }
-            val items = metas.mapIndexed { i, m -> PushItemRequest(fresh.deviceId, fresh.deviceName, id,
+            releaseReceiver() // The previous batch's lease must not cover discovery or consent.
+            val chosen = devices.singleOrNull { it.deviceId == selectedId } ?: error("设备已失效，请重新选择")
+            target = chosen
+            val size = if (metas.all { it.size >= 0 }) formatBytes(bytes) else "大小未知"
+            operation.summary = "${chosen.name} · $selectedId\n${metas.size} 件 · $size"
+            val items = metas.mapIndexed { i, m -> PushItemRequest(config.deviceId, config.deviceName, selectedId,
                 batchId, i, metas.size, m.kind, m.filename, m.mimeType, m.size, syncSource) }
-            var route = initial
-            var choice: SendWindow? = null
-            var directFailed = false
-            var failedLan: String? = null
-            while (tasks.any { it.active }) {
-                check(valid()) { "设备组、目标或通道已更改，已停止发送" }
-                val available = if (directFailed) mask and DIRECT.inv() else mask
-                if (!route.readyFor(id, available, failedLan)) {
-                    check(available != 0) { "直连不可用，未上传" }
-                    val window = SendWindow(items, mask and RELAY != 0, ::valid, deadline, android.os.SystemClock::elapsedRealtime)
-                    check(window.waiting()) { "等待已超时或授权失效，未上传" }
-                    note("等待与 ${initial.device.name} 直连，最多 15 秒 · 点此查看选项")
-                    val description = if (text == null) summary else "文本 · ${formatBytes(bytes)}"
-                    SendPrompt.present(window, initial.device, description, items.size)
-                    try {
-                        while (window.waiting()) {
-                            Thread.sleep(350)
-                            if (!window.waiting()) break
-                            if (available and (LAN or DIRECT) == 0) continue
-                            val next = AirClipClipboardSync.resolveTargetAndRoute(fresh, prefs, id) ?: continue
-                            val candidate = if (failedLan != null && next.address == failedLan) {
-                                // A cached ping can still answer after a failed upload connection.
-                                // Check signalling independently, without sending to that address again.
-                                if (available and DIRECT == 0 || !window.waiting()) continue
-                                val live = AirClipNet.registerAndFetchDevices(fresh, 900).getOrNull()?.first
-                                    ?.firstOrNull { it.deviceId == id && it.online } ?: continue
-                                next.copy(device = live, address = null, vpsFresh = true)
-                            } else next
-                            if (candidate.readyFor(id, available, failedLan)) {
-                                if (window.choose(false)) route = candidate
-                                break
-                            }
-                        }
-                        if (window.permits(items.first())) choice = window
-                        else if (!route.readyFor(id, available, failedLan)) {
-                            throw IOException("等待已取消、授权失效或已超时，未上传")
-                        }
-                    } finally {
-                        SendPrompt.close(window)
-                    }
-                }
-                check(valid()) { "批次或通道授权已失效" }
-                try {
-                    check(choice != null || android.os.SystemClock.elapsedRealtime() < deadline) { "等待直连已超时，未上传" }
-                    sendBatch(metas, tasks, fresh, route, startMs, items, choice, text, deadline, ::valid)
-                    return
-                } catch (e: PeerOffline) {
-                    if (choice != null || tasks.any { it.state == "done" }) throw IOException("连接中断，请核对已收项目，未自动重投")
-                    if (e.direct) directFailed = true
-                    if (route.address != null) failedLan = route.address
-                    route = initial.copy(address = null, vpsFresh = false)
-                }
+            prepareSend(operation, chosen, items, metas, tasks, epoch, ::note) { fresh, decision, choice, valid ->
+                check(valid()) { "发送授权已失效，请重新选择" }
+                TransferTasks.admitSend(epoch, tasks)
+                admitted.set(true)
+                tasks.first().await(valid)
+                protectReceiver()
+                sendBatch(metas, tasks, fresh, decision, startMs, items, choice, text, epoch, operation, valid)
             }
         } catch (e: Exception) {
-            val reason = e.message?.takeIf { it.isNotBlank() } ?: "传输中断，请检查连接"
+            val reason = if (epoch != TransferTasks.removalEpoch) "已暂停，请核对原任务后手动继续"
+                else e.message?.takeIf { it.isNotBlank() } ?: "传输中断，请检查连接"
+            if (operation.gate.userCancelled()) {
+                if (admitted.get() && !TransferTasks.withdrawUnsent(epoch, tasks)) {
+                    tasks.filter { it.active }.forEach { it.fail("已取消发送，请核对接收记录", null) }
+                }
+                return
+            }
+            if (!admitted.get()) {
+                val message = if (epoch == TransferTasks.removalEpoch) reason else "已退出，未发送，请重新确认"
+                SendPrompt.finish(operation, message)
+                postResultNotification("AirClip 未发送", message, isError = true)
+                return
+            }
+            SendPrompt.finish(operation, reason)
             tasks.filter { it.active }.forEach { it.fail(reason, null) }
             val failed = tasks.firstOrNull { it.state == "failed" } ?: return
             val name = target?.name ?: peer
@@ -281,14 +268,128 @@ class UploadForegroundService : Service() {
         }
     }
 
-    private class PeerOffline(val direct: Boolean = false) : IOException()
+    private fun prepareSend(
+        op: SendPrompt.Operation, peer: DeviceInfo, items: List<PushItemRequest>, metas: List<UriMeta>,
+        tasks: List<TransferTasks.Job>, epoch: String, note: (String) -> Unit,
+        send: (AirClipConfig, SendRouteCheck.Decision, SendWindow?, () -> Boolean) -> Unit
+    ) {
+        val id = peer.deviceId
+        val cfg = op.config
+        val gate = op.gate
+        val sizes = metas.map { it.size }
+        fun current(): Boolean {
+            val c = prefs.loadConfig()
+            return !worker.isShutdown && epoch == TransferTasks.removalEpoch && !gate.cancelled() &&
+                sameGroup(cfg, c) && !prefs.isRemoved(id) && c.routes[id]?.conflict == null &&
+                c.deviceRevision == cfg.deviceRevision && c.manual(id) == cfg.manual(id) &&
+                c.defaultTargetId == cfg.defaultTargetId && tasks.none { it.state == "cancelled" }
+        }
+        fun verifyTarget() {
+            check(current() && prefs.targetChoices().accepts(op.target) && peer.lanCertFp == op.target.fingerprint) {
+                "设备、配对或权限已变化，请重新选择"
+            }
+        }
+        var lastResume = -1L
+        var nextDiscovery = 0L
+        var frozen = false
+        note("正在核验目标设备…")
+        while (true) {
+            if (gate.cancelled()) throw IOException("已取消发送")
+            check(current()) { "设备组或通道设置已变化，请重新选择" }
+            val ticket = gate.check()
+            if (ticket == null) {
+                Thread.sleep(200)
+                continue
+            }
+            verifyTarget()
+            val returned = ticket.resume != lastResume
+            if (returned || ticket.requested != null) {
+                verifySources(metas, freeze = frozen, valid = ::current)
+                lastResume = ticket.resume
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val discover = returned || ticket.requested != null || now >= nextDiscovery
+            if (discover) nextDiscovery = now + 10_000L
+            val latest = prefs.targetChoices().devices.singleOrNull { it.deviceId == id }
+                ?: throw IOException("目标已隐藏或移除，请重新选择")
+            val decision = SendRouteCheck.run(prefs, cfg, latest, sizes, discover, ::current)
+            if (ticket != gate.check()) {
+                if (decision.probe == null && decision.offer == null && !gate.wasOffered()) throw IOException(decision.reason)
+                continue
+            }
+            verifyTarget()
+            val fresh = prefs.loadConfig()
+            if (decision.offer != null && !frozen) {
+                val freezeStart = android.os.SystemClock.elapsedRealtime()
+                // Establish content identity before showing any button. A long read may stale the probe.
+                verifySources(metas, freeze = true, valid = ::current)
+                frozen = true
+                if (android.os.SystemClock.elapsedRealtime() - freezeStart > 500L) continue
+            }
+            if (decision.probe != null && gate.wasOffered() && !returned && ticket.requested == null) {
+                verifySources(metas, true, ::current)
+            }
+            val refreshedMask = cfg.allowed(id) and fresh.allowed(id)
+            if (decision.mask != refreshedMask ||
+                (decision.offer != null && decision.offer.policy != fresh.routes[id]?.policy)) {
+                throw IOException("通道权限已发生变化，请重新选择")
+            }
+            val result = gate.resolve(ticket, decision.probe != null, decision.offer, decision.reason)
+            when (result) {
+                SendGate.Result.STALE -> continue
+                SendGate.Result.STOP -> throw IOException(decision.reason)
+                SendGate.Result.WAIT -> {
+                    val established = gate.check()
+                    if (established?.requested == null) note("请在原页面确认发送到 ${peer.name}")
+                    SendPrompt.update(op)
+                    val waiting = established
+                    for (i in 1..20) {
+                        if (waiting == null || waiting.requested != null || gate.check() != waiting) break
+                        Thread.sleep(100)
+                    }
+                }
+                else -> {
+                    if (gate.wasOffered()) SendPrompt.update(op)
+                    fun valid(): Boolean {
+                        val c = prefs.loadConfig()
+                        return current() && c.allowed(id) == fresh.allowed(id) && c.routes[id]?.policy == fresh.routes[id]?.policy
+                    }
+                    val consent = if (result == SendGate.Result.LOCAL) null else {
+                        val option = requireNotNull(decision.offer).option
+                        SendWindow(items, option, ::valid).also { check(it.choose(option)) { "本批授权已失效" } }
+                    }
+                    verifyTarget()
+                    if (!gate.admit()) continue
+                    send(fresh, decision, consent, ::valid)
+                    return
+                }
+            }
+        }
+    }
+
+    private fun verifySources(metas: List<UriMeta>, freeze: Boolean, valid: () -> Boolean) {
+        try {
+            metas.forEachIndexed { i, m ->
+                if (m.textBytes != null) return@forEachIndexed
+                check(valid() && m.uri.scheme == "content")
+                val fresh = inspectUri(m.uri, i)
+                check(fresh == m)
+                requireNotNull(contentResolver.openInputStream(m.uri)).use { stream ->
+                    if (freeze) m.identity.verify(stream, m.size, valid = valid)
+                }
+            }
+        } catch (_: Exception) { throw IOException("原文件、内容或读取权限已变化，请重新选择") }
+    }
+
     private class RouteRejected : IOException("对方已关闭当前传输通道，请核对设置后重发")
 
     private fun sendBatch(
         metas: List<UriMeta>, tasks: List<TransferTasks.Job>, config: AirClipConfig,
-        resolved: AirClipClipboardSync.ResolvedTarget, startMs: Long,
-        items: List<PushItemRequest>, consent: SendWindow?, text: String?, deadline: Long, valid: () -> Boolean
+        decision: SendRouteCheck.Decision, startMs: Long,
+        items: List<PushItemRequest>, consent: SendWindow?, text: String?, epoch: String,
+        operation: SendPrompt.Operation, valid: () -> Boolean
     ) {
+        val resolved = decision.route
         val (target, lanAddr, vpsFresh) = resolved
         tasks.forEach { it.peer = target.name }
         val batchId = tasks.first().batch
@@ -298,18 +399,36 @@ class UploadForegroundService : Service() {
         val primaryKind = choosePrimaryKind(metas)
         val batchSummary = text?.let(::snippetText) ?: buildBatchSummary(metas)
         val syncSource = items.first().syncSource
-        fun permitted(via: Int) = valid() && prefs.loadConfig().allowsTransfer(config, target.deviceId, via)
+        fun permitted(via: Int) = decision.mask and via != 0 && valid() &&
+            prefs.loadConfig().allowsTransfer(config, target.deviceId, via)
+        val startLock = Any()
+        var announced = false
+        fun started() = synchronized(startLock) {
+            if (!announced) {
+                check(valid() && prefs.targetChoices().accepts(operation.target) && operation.gate.start()) {
+                    "授权或设备已变化，请核对原批次后重新选择"
+                }
+                announced = true
+                awaitingSelection = false
+                val message = when {
+                    lanAddr != null && operation.gate.wasOffered() -> "已通过局域网开始发送"
+                    consent?.option == SendOption.STORAGE -> "正在上传到服务器暂存"
+                    else -> "正在发送到 ${target.name}"
+                }
+                SendPrompt.finish(operation, message)
+            }
+        }
         fun begin(index: Int, address: String?, route: String) {
             val task = tasks[index]
             val via = if (address != null) LAN else DIRECT
             check(permitted(via)) { "通道已关闭或连接配置已更改" }
             task.route = route
             if (address != null) {
-                task.connect(AirClipNet.getLanHttp1Client(target.lanCertFp), "https://$address/api/v1/lan/control", config.token) { permitted(LAN) }
+                task.connectLan(AirClipNet.getLanHttp1Client(target.lanCertFp).forSend(), "https://$address/api/v1/lan/control", config.token, items[index]) { permitted(LAN) }
             } else {
                 task.connect(AirClipNet.relayHttpClient, config.normalizedServerUrl() + "/api/v1/relay/control", config.token) { permitted(DIRECT) }
             }
-            task.await()
+            task.await { permitted(via) }
             check(permitted(via)) { "通道已关闭或连接配置已更改" }
             task.note("")
         }
@@ -430,22 +549,63 @@ class UploadForegroundService : Service() {
             }
         }
 
-        fun makeStreamProvider(meta: UriMeta): () -> java.io.InputStream = {
-            check(valid()) { "发送授权已失效" }
-            val raw = meta.textBytes?.inputStream() ?: contentResolver.openInputStream(meta.uri)
+        fun makeStreamProvider(meta: UriMeta, job: TransferTasks.Job): () -> java.io.InputStream = {
+            job.await(valid)
+            val source = meta.textBytes?.inputStream() ?: contentResolver.openInputStream(meta.uri)
                 ?: throw IOException("无法读取文件: ${meta.filename}")
+            val raw = if (meta.identity.hash != null) {
+                try {
+                    meta.identity.pinned(cacheDir, source, meta.size, valid)
+                } catch (_: Exception) {
+                    throw IOException("原文件已变化、读取权限失效或空间不足，请重新选择")
+                }
+            } else source
             object : java.io.FilterInputStream(raw) {
+                override fun read(): Int {
+                    job.await(valid)
+                    return super.read()
+                }
                 override fun read(b: ByteArray, off: Int, len: Int): Int {
-                    if (!valid()) throw IOException("发送授权已失效")
+                    job.await(valid)
                     return super.read(b, off, len)
                 }
             }
         }
 
-        fun pushLanItem(address: String, i: Int, report: (Long) -> Unit): PushItemResult {
+        fun sendingStream(meta: UriMeta, job: TransferTasks.Job): java.io.InputStream {
+            check(prefs.targetChoices().accepts(operation.target)) { "设备身份或权限已变化，请重新确认" }
+            val input = makeStreamProvider(meta, job)()
+            try { started() } catch (e: Exception) { input.close(); throw e }
+            return input
+        }
+
+        fun pushLanItem(address: String, i: Int, req: PushItemRequest, pinned: FileInputStream? = null, report: (Long) -> Unit): PushItemResult {
             val meta = metas[i]
-            val req = items[i]
-            val source = makeStreamProvider(meta)
+            if (pinned != null) {
+                val task = tasks[i]
+                val source = { task.await { permitted(LAN) }; started(); pinned }
+                val reader = AirClipNet.fileChannelChunkReader(pinned.channel)
+                if (!AirClipNet.shouldUseLanMultipart(meta.size, meta.kind)) {
+                    return AirClipNet.streamPushLan(address, target.lanCertFp, config.token, req, source) {
+                        task.await { permitted(LAN) }; report(it)
+                    }
+                }
+                return AirClipNet.streamPushLanMultipart(address, target.lanCertFp, config.token, req,
+                    AirClipNet.RandomAccessChunkReader { offset, length ->
+                        task.await { permitted(LAN) }
+                        started()
+                        reader.readChunk(offset, length)
+                    }, source, report,
+                    rediscover = if (req.receiptSha256.isNotEmpty()) ({ AirClipNet.discoverLanViaUdp(config.token) }) else null,
+                    enabled = { permitted(LAN) })
+            }
+            if (meta.identity.hash != null) {
+                val stream = contentResolver.openInputStream(meta.uri) ?: error("原文件不可读，请重新选择")
+                return meta.identity.pinned(cacheDir, stream, meta.size) { permitted(LAN) }.use { file ->
+                    pushLanItem(address, i, req, file, report)
+                }
+            }
+            val source = { sendingStream(meta, tasks[i]) }
             fun single() = AirClipNet.streamPushLan(address, target.lanCertFp, config.token, req, source, report)
             if (!AirClipNet.shouldUseLanMultipart(meta.size, meta.kind)) return single()
             val fd = runCatching { contentResolver.openFileDescriptor(meta.uri, "r") }.getOrNull() ?: return single()
@@ -457,10 +617,15 @@ class UploadForegroundService : Service() {
                     val reader = AirClipNet.fileChannelChunkReader(channel)
                     AirClipNet.streamPushLanMultipart(address, target.lanCertFp, config.token, req,
                         chunkReader = AirClipNet.RandomAccessChunkReader { offset, length ->
-                            check(permitted(LAN)) { "局域网通道已关闭" }
+                            tasks[i].await { permitted(LAN) }
+                            started()
                             reader.readChunk(offset, length)
                         }, fallbackStreamProvider = source,
-                        onProgress = report)
+                        onProgress = report,
+                        rediscover = if (req.receiptSha256.isEmpty()) null else ({
+                            check(permitted(LAN))
+                            AirClipNet.discoverLanViaUdp(config.token)
+                        }), enabled = { permitted(LAN) })
                 }
             }
         }
@@ -485,20 +650,49 @@ class UploadForegroundService : Service() {
             val mode = "lan"
             val indices = pending()
             if (indices.isEmpty()) return
-            val first = indices.first()
             indices.forEach {
                 tasks[it].route = mode
                 tasks[it].setBytes(0)
                 perItemProgress.remove(it)
             }
-            notifyBatchProgress(mode, routeDisplayName(mode), first + 1, metas[first].filename, forceBus = true)
+            if (text == null && metas.all { it.size >= 0 }) {
+                val probe = requireNotNull(decision.probe)
+                check(probe.deviceId == target.deviceId && probe.receiptVersion >= 0 && permitted(LAN)) {
+                    "目标身份或回执能力异常，未发送"
+                }
+                if (probe.receiptVersion == 1) {
+                    check(indices.size == metas.size)
+                    updateProgressNotification("正在核对原文件", "局域网 · ${metas.size} 项", 0, 100, true)
+                    val sources = items.mapIndexed { i, req ->
+                        val hash = metas[i].identity.hash ?: try {
+                            makeStreamProvider(metas[i], tasks[i])().use { stream ->
+                                LanSendLedger.digest(stream, req.size) { tasks[i].await { permitted(LAN) } }
+                            }
+                        } catch (_: Exception) { throw IOException("无法核对原文件或读取权限，请重新选择") }
+                        LanSource(req.copy(receiptSha256 = hash), metas[i].uri.toString())
+                    }
+                    LanOutbox.send(applicationContext, config, target, address, sources, tasks, { permitted(LAN) }, ::done, probe,
+                        waiting = { i ->
+                            tasks[i].note("等待局域网恢复，尚未发送")
+                            updateProgressNotification("等待局域网恢复", "第 ${i + 1} 项尚未发送", 0, 100, true)
+                        }) { endpoint, request, pinned ->
+                        val i = request.batchIndex
+                        begin(i, endpoint, mode)
+                        pushLanItem(endpoint, i, request, pinned) { progress(i, it, mode) }
+                    }
+                    return
+                }
+                val warning = "对端为旧版，仅本次直传，不支持中断恢复和回执核对"
+                updateProgressNotification("局域网直传", warning, 0, 100, true)
+                mainHandler.post { Toast.makeText(applicationContext, warning, Toast.LENGTH_LONG).show() }
+            }
             val results = ConcurrentHashMap<Int, PushItemResult>()
             val (large, small) = indices.partition { AirClipNet.shouldUseLanMultipart(metas[it].size, metas[it].kind) }
             fun send(i: Int) {
                 if (results.isNotEmpty() || !tasks[i].active) return
                 val res = try {
                     begin(i, address, mode)
-                    pushLanItem(address, i) { progress(i, it, mode) }
+                    pushLanItem(address, i, items[i]) { progress(i, it, mode) }
                 } catch (e: Exception) {
                     PushItemResult(false, -1, "failed", 0, errorMessage = e.message ?: "无法读取文件")
                 }
@@ -510,7 +704,8 @@ class UploadForegroundService : Service() {
             runFileWorkers(small, AirClipNet.LAN_BATCH_FILE_CONCURRENCY, ::send)
             large.forEach(::send)
             for ((i, res) in results) {
-                if (!tasks[i].active || res.networkFailure) continue
+                if (!tasks[i].active) continue
+                if (res.networkFailure) throw IOException("局域网发送未确认，未自动重投")
                 if (res.errorCode == "ROUTE_DISABLED") throw RouteRejected()
                 throw IOException(res.errorMessage ?: "第 ${i + 1} 个文件发送失败")
             }
@@ -518,30 +713,33 @@ class UploadForegroundService : Service() {
 
         if (consent == null && lanAddr != null && permitted(LAN)) sendLocal(lanAddr)
         if (pending().isNotEmpty()) {
-            if (consent == null && lanAddr != null && (!vpsFresh || !target.online)) throw PeerOffline()
-            if (!permitted(DIRECT) && !permitted(RELAY)) {
-                throw IOException("局域网不可用，未启用公网通道")
-            }
+            if (consent == null) throw IOException("局域网连接中断，请核对接收记录，未自动重投")
+            check(vpsFresh && consent.option == resolved.offerFor(target.deviceId, decision.mask) &&
+                consent.permitsBatch(items)) { "本批公网授权已失效" }
             resetSpeedWindow()
         }
         val serverUrl = config.normalizedServerUrl()
         val direct = pending()
         var fallback = ""
-        if (consent == null && direct.isNotEmpty() && permitted(DIRECT)) {
-            if (target.online || !vpsFresh) {
+        if (consent?.option == SendOption.ONLINE && direct.isNotEmpty() && permitted(DIRECT)) {
+            if (vpsFresh && target.online) {
+                var started = false
+                tasks[direct.first()].await(valid)
+                val setupDeadline = android.os.SystemClock.elapsedRealtime() + 15_000L
                 val result = AirClipP2P.sendBatchOverP2P(
                     serverUrl = serverUrl, token = config.token, fromDeviceId = config.deviceId,
                     toDeviceId = target.deviceId, prefs = prefs,
-                    setupRemainingMs = { deadline - android.os.SystemClock.elapsedRealtime() },
+                    setupRemainingMs = { if (permitted(DIRECT)) setupDeadline - android.os.SystemClock.elapsedRealtime() else 0L },
                     items = direct.map { i ->
                         AirClipP2P.BatchItem(items[i]) {
+                            started = true
                             begin(i, null, "p2p")
-                            makeStreamProvider(metas[i])().buffered(64 * 1024)
+                            sendingStream(metas[i], tasks[i]).buffered(64 * 1024)
                         }
                     },
                     onStatus = { message ->
                         direct.filter { tasks[it].active }.forEach { tasks[it].note(message) }
-                        updateProgressNotification("正在发送到 ${target.name}", message, 0, 100, true)
+                        updateProgressNotification(if (started) "正在发送到 ${target.name}" else "正在连接 ${target.name}", message, 0, 100, true)
                     },
                     onItemProgress = { index, bytes -> progress(direct[index], bytes, "p2p") }
                 )
@@ -553,17 +751,22 @@ class UploadForegroundService : Service() {
                 if (!result.ok) {
                     if (result.errorCode == "ROUTE_DISABLED") throw RouteRejected()
                     if (result.errorCode == "P2P_TRANSFER_ERROR") throw IOException("P2P 回执不明，请核对接收结果，未自动重投")
-                    if (result.completedCount != 0) throw IOException("已有项目送达，未自动重投")
-                    throw PeerOffline(direct = !result.targetOffline && result.errorCode != "TARGET_OFFLINE")
-                }
-            } else fallback = "对方未连接信令服务，跳过 P2P"
+                    if (result.targetOffline || result.errorCode == "TARGET_OFFLINE") throw IOException("对方已离线，未暂存")
+                    if (epoch != TransferTasks.removalEpoch || started || !result.canTryOnlineRelay() ||
+                        tasks.any { it.state == "done" || it.bytes > 0 }) {
+                        throw IOException("连接中断，请核对接收结果，未自动重投")
+                    }
+                    if (!permitted(RELAY)) throw IOException(result.errorMessage ?: "P2P 连接失败，未启用在线中转")
+                    fallback = "P2P 连接失败，改用在线中转"
+                } else check(result.completedCount == direct.size) { "P2P 回执不完整，未自动重投" }
+            } else throw IOException("在线状态已失效，未上传")
         }
         val relay = pending()
         var relaySummary: RelayBatchSummary? = null
         if (relay.isNotEmpty()) {
             // Server presence alone never authorizes an active upload.
-            if (consent == null) throw PeerOffline()
-            if (!permitted(RELAY)) throw IOException(fallback.ifBlank { "未启用公网中转" })
+            check(consent != null && relay.size == items.size && consent.permitsBatch(items)) { "本批未授权中转或已有项目送达，未重投" }
+            if (!permitted(RELAY)) throw IOException("未启用公网中转")
             relay.forEach { i ->
                 tasks[i].fallback(fallback)
                 tasks[i].setBytes(0)
@@ -583,9 +786,9 @@ class UploadForegroundService : Service() {
                 val result = try {
                     check(permitted(RELAY)) { "配置已变化，请重新选择文件" }
                     job.connect(AirClipNet.relayHttpClient, "$serverUrl/api/v1/relay/control", config.token) { permitted(RELAY) }
-                    job.await()
+                    job.await { permitted(RELAY) }
                     AirClipNet.streamPushRelaySmart(serverUrl, config.token, items[i],
-                        makeStreamProvider(meta), lanes, enabled = { permitted(RELAY) }, resumeId = resume,
+                        { sendingStream(meta, job) }, lanes, enabled = { permitted(RELAY) }, resumeId = resume,
                         consent = consent, cleanupAllowed = {
                             prefs.loadConfig().allowsTransfer(config, target.deviceId, RELAY)
                         }) { sent ->
@@ -627,6 +830,7 @@ class UploadForegroundService : Service() {
             finalMode = relaySummary.route
         }
 
+        if (tasks.any { it.state == "done" } && !announced) started()
         val delivered = metas.filterIndexed { i, _ -> tasks[i].state == "done" }
         if(delivered.isEmpty()) {
             TransferProgressBus.publishCompleted(applicationContext,batchId,"sending",batchSummary,1,fileTotal,0L,finalMode,target.name,"已取消")
@@ -676,7 +880,7 @@ class UploadForegroundService : Service() {
 
         val countLabel = if (delivered.size == 1) delivered[0].filename else "${delivered.size} 个文件"
         val resultMsg = if (finalMode == "offline") {
-            "目标电脑离线，已暂存服务器 · ${formatBytes(finalTransferredBytes)}"
+            "已暂存服务器，等待对方领取 · ${formatBytes(finalTransferredBytes)}"
         } else {
             "${routeDisplayName(finalMode)} · ${formatBytes(finalTransferredBytes)}"
         }
@@ -709,7 +913,9 @@ class UploadForegroundService : Service() {
         val size: Long,
         val kind: String,
         val textBytes: ByteArray? = null
-    )
+    ) {
+        val identity = SendContentIdentity()
+    }
 
     private fun inspectUri(uri: Uri, index: Int): UriMeta {
         var name: String? = null
@@ -751,7 +957,7 @@ class UploadForegroundService : Service() {
         val safeName = name?.trim().orEmpty().ifBlank {
             val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime).orEmpty()
             val suffix = if (ext.isNotEmpty()) ".$ext" else ""
-            "AirClip_${System.currentTimeMillis()}_${index + 1}$suffix"
+            "AirClip_${index + 1}$suffix"
         }
 
         if (mime.isBlank() || mime == "*/*") {
@@ -908,12 +1114,12 @@ class UploadForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_PROGRESS)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle(title)
-            .setContentText(subtitle ?: "正在传输...")
+            .setContentText(subtitle ?: "正在连接…")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setProgress(max, progress, indeterminate)
-            .setContentIntent(pi)
+            .apply { if (!awaitingSelection) setContentIntent(pi) }
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
@@ -993,8 +1199,28 @@ class UploadForegroundService : Service() {
 
     companion object {
         const val ACTION_HISTORY_UPDATED = "com.airclip.ACTION_HISTORY_UPDATED"
-        const val ACTION_CLIPBOARD_PULL = "com.airclip.ACTION_CLIPBOARD_PULL"
         const val ACTION_CLIPBOARD_PUSH = "com.airclip.ACTION_CLIPBOARD_PUSH"
+        private const val EXTRA_EPOCH = "removal_epoch"
+        private const val EXTRA_OPERATION = "send_operation"
+
+        private fun dispatch(context: Context, request: Intent, target: TargetChoice) {
+            val host = context as? android.app.Activity ?: error("请在原页面重新发送")
+            val op = SendPrompt.open(host, target)
+            try {
+                request.putExtra(EXTRA_OPERATION, op.key)
+                ContextCompat.startForegroundService(context, request)
+            } catch (e: Exception) {
+                SendPrompt.finish(op)
+                throw e
+            }
+        }
+        private const val EXTRA_LAN_RESUME = "lan_resume"
+        private const val EXTRA_LAN_PARTIALS = "lan_partials"
+
+        internal fun resumeLan(context: Context, id: String, epoch: String, requested: IntArray) {
+            ContextCompat.startForegroundService(context, Intent(context, UploadForegroundService::class.java)
+                .putExtra(EXTRA_EPOCH, epoch).putExtra(EXTRA_LAN_RESUME, id).putExtra(EXTRA_LAN_PARTIALS, requested))
+        }
         private const val EXTRA_URIS = "extra_uris"
         private const val EXTRA_TEXT = "extra_text"
         private const val EXTRA_TARGET_DEVICE_ID = "extra_target_device_id"
@@ -1005,14 +1231,13 @@ class UploadForegroundService : Service() {
         private const val RESULT_NOTIFICATION_BASE_ID = 4200
         private val resultCounter = AtomicInteger(0)
 
-        fun startForUris(context: Context, uris: List<Uri>, targetDeviceId: String?) {
+        internal fun startForUris(context: Context, uris: List<Uri>, target: TargetChoice) {
             if (uris.isEmpty()) return
             val intent = Intent(context, UploadForegroundService::class.java).apply {
+                putExtra(EXTRA_EPOCH, TransferTasks.removalEpoch)
                 putParcelableArrayListExtra(EXTRA_URIS, ArrayList(uris))
                 putExtra(EXTRA_SYNC_SOURCE, "share")
-                if (!targetDeviceId.isNullOrBlank()) {
-                    putExtra(EXTRA_TARGET_DEVICE_ID, targetDeviceId)
-                }
+                putExtra(EXTRA_TARGET_DEVICE_ID, target.id)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             // Attach ClipData so Android transfers temporary read grants for EVERY content:// URI
@@ -1021,58 +1246,47 @@ class UploadForegroundService : Service() {
                 clip.addItem(ClipData.Item(uris[i]))
             }
             intent.clipData = clip
-            ContextCompat.startForegroundService(context, intent)
+            dispatch(context, intent, target)
         }
 
-        fun startForText(
+        internal fun startForText(
             context: Context,
             text: String,
-            targetDeviceId: String?,
+            target: TargetChoice,
             syncSource: String = "share"
         ) {
             val intent = Intent(context, UploadForegroundService::class.java).apply {
+                putExtra(EXTRA_EPOCH, TransferTasks.removalEpoch)
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_SYNC_SOURCE, syncSource)
-                if (!targetDeviceId.isNullOrBlank()) {
-                    putExtra(EXTRA_TARGET_DEVICE_ID, targetDeviceId)
-                }
+                putExtra(EXTRA_TARGET_DEVICE_ID, target.id)
             }
-            ContextCompat.startForegroundService(context, intent)
+            dispatch(context, intent, target)
         }
 
-        fun startForClipboardPull(
-            context: Context,
-            targetDeviceId: String?
-        ) {
-            val intent = Intent(context, UploadForegroundService::class.java).apply {
-                action = ACTION_CLIPBOARD_PULL
-                if (!targetDeviceId.isNullOrBlank()) {
-                    putExtra(EXTRA_TARGET_DEVICE_ID, targetDeviceId)
-                }
-            }
-            ContextCompat.startForegroundService(context, intent)
-        }
-
-        fun queueClipboard(context: Context, prefs: AirClipPrefs, localClipboardText: String?,
-                           localClipboardUri: Uri?, preferredTargetId: String?): ClipboardActionOutcome {
+        internal fun queueClipboard(context: Context, prefs: AirClipPrefs, localClipboardText: String?,
+                           localClipboardUri: Uri?, target: TargetChoice, epoch: String = TransferTasks.removalEpoch): ClipboardActionOutcome {
             val reason = when {
                 !prefs.loadConfig().isConfigured -> "请先完成配对"
                 localClipboardUri == null && localClipboardText.isNullOrBlank() -> "手机剪贴板为空"
                 else -> runCatching {
-                    startForClipboardPush(context, localClipboardText, localClipboardUri, preferredTargetId)
+                    check(epoch == TransferTasks.removalEpoch)
+                    startForClipboardPush(context, localClipboardText, localClipboardUri, target, epoch)
                 }.exceptionOrNull()?.let { "无法启动发送服务" }
             }
             return ClipboardActionOutcome(reason == null, "push", if (reason == null) "queued" else "error",
-                message = reason ?: "已加入发送队列，离线时可在通知中查看选项", error = reason)
+                message = reason ?: "正在连接…", error = reason)
         }
 
-        fun startForClipboardPush(
+        internal fun startForClipboardPush(
             context: Context,
             clipText: String?,
             clipUri: Uri?,
-            targetDeviceId: String?
+            target: TargetChoice,
+            epoch: String = TransferTasks.removalEpoch
         ) {
             val intent = Intent(context, UploadForegroundService::class.java).apply {
+                putExtra(EXTRA_EPOCH, epoch)
                 action = ACTION_CLIPBOARD_PUSH
                 if (clipText != null) {
                     putExtra(EXTRA_TEXT, clipText)
@@ -1083,11 +1297,9 @@ class UploadForegroundService : Service() {
                     clipData = ClipData.newRawUri("AirClipClipboard", clipUri)
                 }
                 putExtra(EXTRA_SYNC_SOURCE, "clipboard")
-                if (!targetDeviceId.isNullOrBlank()) {
-                    putExtra(EXTRA_TARGET_DEVICE_ID, targetDeviceId)
-                }
+                putExtra(EXTRA_TARGET_DEVICE_ID, target.id)
             }
-            ContextCompat.startForegroundService(context, intent)
+            dispatch(context, intent, target)
         }
     }
 }

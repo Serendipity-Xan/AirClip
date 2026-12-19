@@ -83,6 +83,7 @@ func (a *engine) editRouteLocked(req command) error {
 		return errors.New("设备策略已变化，请刷新后重试")
 	}
 	if address != old.Address {
+		delete(a.recovery, id)
 		a.discoveryEpoch++
 		if old.Address != "" {
 			delete(a.recent, id)

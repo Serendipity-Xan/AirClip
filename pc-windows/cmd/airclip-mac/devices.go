@@ -57,7 +57,7 @@ type legacyDevice struct {
 // routing information. Existing configuration wins over a stale cache.
 func migrateLegacyDevices(c *config.Config, init command) {
 	for _, d := range init.LegacyDevices {
-		if !otherDevice(c, d.ID) {
+		if !otherDevice(c, d.ID) || c.MacRemovedDeviceIDs[d.ID] {
 			continue
 		}
 		if c.Routes[d.ID].Name == "" {
@@ -71,6 +71,7 @@ func migrateLegacyDevices(c *config.Config, init command) {
 
 func clearGroupDevices(c *config.Config) {
 	c.Routes, c.Aliases, c.Pinned, c.HiddenDeviceIDs = nil, nil, nil, nil
+	c.MacRemovedDeviceIDs = nil
 	c.DefaultTargetID = ""
 }
 
@@ -78,9 +79,11 @@ func otherDevice(c *config.Config, id string) bool {
 	return id != "" && id != c.DeviceID && len(id) <= 160 && strings.TrimSpace(id) == id && strings.IndexFunc(id, unicode.IsControl) < 0
 }
 
-// Only update the remote display name. A name, alias or cached route never
-// makes a device online and must not overwrite an existing transport policy.
+// Offline snapshots and legacy imports filter removed IDs before reaching
+// here. A fresh LAN reply or online server entry can restore the name, but
+// not a previous selection, alias or address.
 func rememberDevice(c *config.Config, p protocol.DeviceInfo) {
+	delete(c.MacRemovedDeviceIDs, p.DeviceID)
 	if c.Routes == nil {
 		c.Routes = make(map[string]config.Route)
 	}
@@ -132,8 +135,9 @@ func (a *engine) knownDevices(c *config.Config) map[string]protocol.DeviceInfo {
 			known[id] = p
 		}
 	}
+	// Route sync can repopulate a policy without any live presence.
 	add := func(id string) {
-		if _, ok := known[id]; ok || !otherDevice(c, id) {
+		if _, ok := known[id]; ok || c.MacRemovedDeviceIDs[id] || !otherDevice(c, id) {
 			return
 		}
 		p := protocol.DeviceInfo{DeviceID: id, Name: c.Routes[id].Name}
@@ -295,7 +299,19 @@ func (a *engine) deviceCommand(req command) error {
 			if req.Op == "remove" {
 				delete(next.Aliases, id)
 				delete(next.Pinned, id)
-				delete(next.Routes, id)
+				if next.MacRemovedDeviceIDs == nil {
+					next.MacRemovedDeviceIDs = make(map[string]bool)
+				}
+				next.MacRemovedDeviceIDs[id] = true
+				// Forget local metadata without widening a restricted route
+				// or discarding unsynced policy edits and conflicts.
+				r := next.Routes[id]
+				r.Name, r.Address, r.Fingerprint = "", "", ""
+				if r == (config.Route{}) {
+					delete(next.Routes, id)
+				} else {
+					next.Routes[id] = r
+				}
 				if next.DefaultTargetID == id {
 					next.DefaultTargetID = ""
 				}
@@ -323,8 +339,12 @@ func (a *engine) deviceCommand(req command) error {
 		a.discoveryEpoch++
 		a.wake()
 	}
-	if (req.Op == "hide" || req.Op == "remove") && a.waiting != nil && a.waiting.req.Target == id {
-		a.cancelWaitLocked("")
+	if req.Op == "hide" || req.Op == "remove" {
+		delete(a.recovery, id)
+		a.refreshHints = slices.DeleteFunc(a.refreshHints, func(p protocol.DeviceInfo) bool { return p.DeviceID == id })
+		if a.waiting != nil && a.waiting.req.Target == id {
+			a.cancelWaitLocked("")
+		}
 	}
 	a.publishDevices(c)
 	if req.Op == "alias" && req.Session != 0 {

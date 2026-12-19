@@ -19,6 +19,8 @@ import (
 
 const (
 	DefaultAccent             = "indigo"
+	DefaultTaskbarScope       = "all"
+	DefaultTaskbarColor       = "#FF8A1F"
 	DefaultLANPort            = 18443
 	DefaultBatchMode          = BatchModeAtomic
 	DefaultSingleImageMode    = SingleImageBitmap
@@ -38,14 +40,19 @@ const (
 // Config represents the persistent desktop client configuration.
 type Config struct {
 	MacNetworkInitialized  bool              `json:"mac_network_initialized,omitempty"` // Distinguishes an intentional omitted false from a pre-server Mac install.
+	MacRemovedDeviceIDs    map[string]bool   `json:"mac_removed_device_ids,omitempty"`  // Current Mac group only; not a transport blocklist.
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`
-	GroupGeneration        uint64            `json:"-"` // Process-local generation for authenticated, in-flight work.
+	GroupGeneration        uint64            `json:"-"`                               // Process-local generation for authenticated, in-flight work.
+	ReceiptEpoch           uint64            `json:"windows_receipt_epoch,omitempty"` // Windows LAN ledger only; persists across process restarts.
 	JoinedGroup            bool              `json:"joined_group,omitempty"`
 	ReceiveDir             string            `json:"receive_dir,omitempty"`
 	Theme                  string            `json:"theme,omitempty"`
+	DropPosition           DropPosition      `json:"windows_drop_position,omitzero"`
 	Accent                 string            `json:"accent,omitempty"`
+	TaskbarScope           string            `json:"taskbar_scope,omitempty"`
+	TaskbarColor           string            `json:"taskbar_color,omitempty"`
 	DeviceID               string            `json:"device_id"`
 	DeviceName             string            `json:"device_name"`
 	ServerURL              string            `json:"server_url"`
@@ -56,17 +63,27 @@ type Config struct {
 	CacheRetentionDays     int               `json:"cache_retention_days"`
 	CacheMaxMB             int               `json:"cache_max_mb"`
 	DefaultTargetID        string            `json:"default_target_id,omitempty"`
+	DefaultPullID          string            `json:"default_pull_id,omitempty"`
+	PullBinding            string            `json:"pull_binding,omitempty"`
+	PullFingerprint        string            `json:"pull_fingerprint,omitempty"`
 	SendLANOnly            bool              `json:"send_lan_only,omitempty"`
 	HiddenDeviceIDs        []string          `json:"hidden_device_ids,omitempty"`
 	Aliases                map[string]string `json:"device_aliases,omitempty"`
 	Pinned                 map[string]bool   `json:"pinned_devices,omitempty"`
 	FilesKey               string            `json:"files_key,omitempty"`
 	ClipboardKey           string            `json:"clipboard_key,omitempty"`
+	PullKey                string            `json:"pull_key"`
+	HotkeysGlobal          bool              `json:"hotkeys_global"`
 	AutoSyncClipboardText  bool              `json:"auto_sync_clipboard_text"`
 	AutoSyncClipboardImage bool              `json:"auto_sync_clipboard_image"`
 	HotkeyEnabled          bool              `json:"hotkey_enabled"`
 	QuickSendHotkey        string            `json:"quick_send_hotkey"`
 	RelayMaxThreads        int               `json:"relay_max_threads"`
+
+	WindowsSendNotices *SendNoticePreferences `json:"windows_send_notices,omitempty"`
+	WindowsPeers       map[string]PeerState   `json:"windows_peers,omitempty"`
+	WindowsListVersion uint64                 `json:"windows_list_version,omitempty"`
+	WindowsConfirm     uint64                 `json:"windows_confirm,omitempty"`
 }
 
 // AppDataDir uses LocalAppData on Windows and Application Support on macOS.
@@ -152,7 +169,7 @@ func defaultDeviceName() string {
 
 // DefaultConfig creates a fresh config with sensible defaults.
 func DefaultConfig() Config {
-	return Config{
+	cfg := Config{
 		Accent:             DefaultAccent,
 		DeviceID:           GenerateDeviceID(),
 		DeviceName:         defaultDeviceName(),
@@ -172,6 +189,39 @@ func DefaultConfig() Config {
 		QuickSendHotkey:        DefaultQuickSendHotkey,
 		RelayMaxThreads:        DefaultRelayMaxThreads,
 	}
+	cfg.normalizeDropPosition()
+	cfg.normalizeTaskbar()
+	cfg.normalizeSendNotices()
+	return cfg
+}
+
+func validTaskbarScope(scope string) bool {
+	return scope == DefaultTaskbarScope || scope == "send" || scope == "receive"
+}
+
+func validTaskbarColor(color string) bool {
+	if len(color) != 7 || color[0] != '#' {
+		return false
+	}
+	_, err := hex.DecodeString(color[1:])
+	return err == nil
+}
+
+// ValidTaskbarSettings checks both values without trimming or applying defaults.
+func ValidTaskbarSettings(scope, color string) bool {
+	return validTaskbarScope(scope) && validTaskbarColor(color)
+}
+
+func (c *Config) normalizeTaskbar() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if !validTaskbarScope(c.TaskbarScope) {
+		c.TaskbarScope = DefaultTaskbarScope
+	}
+	if !validTaskbarColor(c.TaskbarColor) {
+		c.TaskbarColor = DefaultTaskbarColor
+	}
 }
 
 // ValidAccent reports whether the desktop supports this accent ID.
@@ -185,6 +235,9 @@ func ValidAccent(id string) bool {
 
 // Normalize enforces defaults and strips accidental trailing slashes/whitespace.
 func (c *Config) Normalize() {
+	c.normalizeDropPosition()
+	c.normalizeTaskbar()
+	c.normalizeSendNotices()
 	if !ValidAccent(c.Accent) {
 		c.Accent = DefaultAccent
 	}
@@ -201,8 +254,11 @@ func (c *Config) Normalize() {
 	if c.Token == "" {
 		c.Token = GenerateToken()
 	}
+	if runtime.GOOS == "windows" {
+		c.validatePullSource()
+	}
 	c.DefaultTargetID = strings.TrimSpace(c.DefaultTargetID)
-	if c.Hidden(c.DefaultTargetID) {
+	if c.Hidden(c.DefaultTargetID) || c.WindowsRemoved(c.DefaultTargetID) {
 		c.DefaultTargetID = ""
 	}
 
@@ -263,10 +319,16 @@ func unmarshalConfigWithDefaults(data []byte) (Config, bool, error) {
 	_, hasHotkey := rawMap["hotkey_enabled"]
 	_, hasQuickHotkey := rawMap["quick_send_hotkey"]
 	_, hasRelayThreads := rawMap["relay_max_threads"]
+	_, hasHotkeysGlobal := rawMap["hotkeys_global"]
 
 	before := cfg
 	cfg.Normalize()
-	changed := !reflect.DeepEqual(cfg, before) || !hasHotkey || !hasQuickHotkey || !hasRelayThreads
+	// Previously only Windows registered these non-empty keys globally. Infer that
+	// state after legacy quick-send migration; never override an explicit choice.
+	if !hasHotkeysGlobal && runtime.GOOS == "windows" {
+		cfg.HotkeysGlobal = cfg.FilesKey != "" || cfg.ClipboardKey != ""
+	}
+	changed := !reflect.DeepEqual(cfg, before) || !hasHotkey || !hasQuickHotkey || !hasRelayThreads || !hasHotkeysGlobal
 	return cfg, changed, nil
 }
 
@@ -376,6 +438,11 @@ func (s *Store) Path() string {
 func (c Config) Hidden(id string) bool { return id != "" && slices.Contains(c.HiddenDeviceIDs, id) }
 
 func (c Config) clone() Config {
+	if c.WindowsSendNotices != nil {
+		c.SetSendNotices(*c.WindowsSendNotices)
+	}
+	c.MacRemovedDeviceIDs = maps.Clone(c.MacRemovedDeviceIDs)
+	c.WindowsPeers = maps.Clone(c.WindowsPeers)
 	c.HiddenDeviceIDs = slices.Clone(c.HiddenDeviceIDs)
 	c.Aliases = maps.Clone(c.Aliases)
 	c.Pinned = maps.Clone(c.Pinned)
@@ -410,6 +477,16 @@ func (s *Store) updateIf(fn func(*Config) bool) (Config, error) {
 		return current, nil
 	}
 	next.Normalize()
+	if runtime.GOOS == "windows" {
+		// Save the ledger namespace together with a group switch, not from a
+		// later listener: leaving and rejoining a group must not revive old work.
+		next.updatePeerVersions(s.cfg)
+		next.ReceiptEpoch = s.cfg.ReceiptEpoch
+		if next.Token != s.cfg.Token || next.DeviceID != s.cfg.DeviceID {
+			next.ReceiptEpoch++
+		}
+		next.validatePullSource()
+	}
 	if err := SaveToPath(s.path, next); err != nil {
 		previous := s.cfg.clone()
 		s.mu.Unlock()

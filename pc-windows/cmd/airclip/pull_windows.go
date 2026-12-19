@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/p2p"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/sender"
@@ -27,9 +27,11 @@ type windowsPull struct {
 // Retain only the authenticated identity across asynchronous discovery, not
 // the full config or a cached route. A -> B -> A must invalidate the request.
 type pullRequest struct {
+	notice       *sendAttempt
 	store        *config.Store
 	peer, device string
 	generation   uint64
+	peerVersion  uint64
 	channel      int
 	server       string
 	live         func() bool
@@ -37,7 +39,7 @@ type pullRequest struct {
 
 func (r pullRequest) allowed(c config.Config) bool {
 	return c.Token != "" && c.GroupGeneration == r.generation && c.DeviceID == r.device &&
-		r.peer != "" && r.peer != c.DeviceID && !c.Hidden(r.peer) && c.Routes[r.peer].Conflict == 0 && c.Allowed(r.peer)&r.channel != 0 &&
+		r.peer != "" && r.peer != c.DeviceID && !c.Hidden(r.peer) && !c.WindowsRemoved(r.peer) && c.WindowsPeerVersion(r.peer) == r.peerVersion && c.Routes[r.peer].Conflict == 0 && c.Allowed(r.peer)&r.channel != 0 &&
 		(r.channel == config.Local || r.server != "" && c.ServerURL == r.server && !c.Disconnect && (r.live == nil || r.live()))
 }
 
@@ -73,6 +75,7 @@ func (r pullRequest) sendFiles(ctx context.Context, client *sender.Sender, targe
 	default:
 		return sender.PushResult{}, sender.ErrNoAllowedRoute
 	}
+	r.notice.observe(client)
 	return client.SendSelectedFiles(ctx, target, paths, protocol.SyncSourceShare, approved)
 }
 
@@ -84,22 +87,29 @@ func (p *windowsPull) authenticatedSnapshot(peer string, local bool, auth config
 	if !local {
 		return protocol.ClipboardSnapshot{Kind: "error", Message: "无法确认请求来源"}
 	}
-	return p.readRequest(context.Background(), peer, auth, nil)
+	return p.liveSnapshot(context.Background(), peer, auth, lan.LivePullOptions{}).ClipboardSnapshot
+}
+
+func (p *windowsPull) liveSnapshot(ctx context.Context, peer string, auth config.Config, options lan.LivePullOptions) lan.LiveClipboardResult {
+	return p.readRequest(ctx, peer, auth, nil, options)
 }
 
 func (p *windowsPull) remoteSnapshot(ctx context.Context, peer string, auth config.Config, pending func() bool) protocol.ClipboardSnapshot {
 	if pending == nil || ctx.Err() != nil || !pending() {
 		return protocol.ClipboardSnapshot{Kind: "error", Message: "手机请求已失效"}
 	}
-	return p.readRequest(ctx, peer, auth, pending)
+	return p.readRequest(ctx, peer, auth, pending, lan.LivePullOptions{}).ClipboardSnapshot
 }
 
-func (p *windowsPull) readRequest(ctx context.Context, peer string, auth config.Config, pending func() bool) protocol.ClipboardSnapshot {
+func (p *windowsPull) readRequest(ctx context.Context, peer string, auth config.Config, pending func() bool, options lan.LivePullOptions) lan.LiveClipboardResult {
 	local := pending == nil
-	refuse := func(msg string) protocol.ClipboardSnapshot {
-		return protocol.ClipboardSnapshot{Kind: "error", Message: msg}
+	snapshot := func(kind, msg string) lan.LiveClipboardResult {
+		return lan.LiveClipboardResult{ClipboardSnapshot: protocol.ClipboardSnapshot{Kind: kind, Message: msg}}
 	}
-	r := pullRequest{store: p.store, peer: peer, device: auth.DeviceID, generation: auth.GroupGeneration, channel: config.Local}
+	refuse := func(msg string) lan.LiveClipboardResult {
+		return snapshot("error", msg)
+	}
+	r := pullRequest{store: p.store, peer: peer, device: auth.DeviceID, generation: auth.GroupGeneration, peerVersion: auth.WindowsPeerVersion(peer), channel: config.Local}
 	if !local {
 		r.channel = auth.Allowed(peer) & (config.Direct | config.Relay)
 		r.server = auth.ServerURL
@@ -115,12 +125,15 @@ func (p *windowsPull) readRequest(ctx context.Context, peer string, auth config.
 			return false
 		}
 	}
-	if peer == "" || strings.TrimSpace(peer) != peer || !r.allowed(auth) || r.network().Token != auth.Token {
+	valid := func(c config.Config) bool {
+		return c.Token == auth.Token && (!options.AcceptFile || lan.LivePullAllowed(c, auth, peer)) && liveReadPending(ctx)
+	}
+	if peer == "" || strings.TrimSpace(peer) != peer || !r.allowed(auth) || !valid(r.network()) {
 		return refuse("设备不可用或当前通道未启用，无法拉取剪贴板")
 	}
 	content, err := p.read()
 	current := r.network()
-	if current.Token == "" || ctx.Err() != nil || !local && current.Allowed(peer)&(config.Direct|config.Relay) != r.channel {
+	if !valid(current) || !local && current.Allowed(peer)&(config.Direct|config.Relay) != r.channel {
 		return refuse("设备或配对信息已更改，请重新请求")
 	}
 	if err != nil {
@@ -128,7 +141,7 @@ func (p *windowsPull) readRequest(ctx context.Context, peer string, auth config.
 	}
 	if content.Kind == clipboard.ContentText {
 		text := strings.ToLower(content.Text)
-		if strings.Contains(text, "airclip://pair") || strings.Contains(content.Text, auth.Token) || strings.HasPrefix(strings.TrimSpace(text), "file://") {
+		if strings.Contains(text, "airclip://pair") || strings.Contains(content.Text, auth.Token) || livePathText(text) {
 			return refuse("剪贴板含受保护的内容")
 		}
 	}
@@ -138,16 +151,16 @@ func (p *windowsPull) readRequest(ctx context.Context, peer string, auth config.
 		}
 		r.channel = config.Direct
 		go sendDirectSnapshot(r, p.relayPeers(), content)
-		return protocol.ClipboardSnapshot{Kind: "queued", Message: "正在通过 P2P 发送剪贴板"}
+		return snapshot("queued", "正在通过 P2P 发送剪贴板")
 	}
 	switch content.Kind {
 	case clipboard.ContentText:
-		return protocol.ClipboardSnapshot{Kind: protocol.KindText, MimeType: "text/plain; charset=utf-8", Filename: "clipboard.txt", Body: []byte(content.Text)}
+		return lan.LiveClipboardResult{ClipboardSnapshot: protocol.ClipboardSnapshot{Kind: protocol.KindText, MimeType: "text/plain; charset=utf-8", Filename: "clipboard.txt", Body: []byte(content.Text)}}
 	case clipboard.ContentImage:
-		return protocol.ClipboardSnapshot{Kind: protocol.KindImage, MimeType: "image/png", Filename: fmt.Sprintf("screenshot_%s.png", time.Now().Format("20060102_150405")), Body: content.PNGBytes}
+		return lan.LiveClipboardResult{ClipboardSnapshot: protocol.ClipboardSnapshot{Kind: protocol.KindImage, MimeType: "image/png", Filename: fmt.Sprintf("screenshot_%s.png", time.Now().Format("20060102_150405")), Body: content.PNGBytes}}
 	case clipboard.ContentFiles:
-		if p.dispatch == nil {
-			return refuse("无法确认请求设备，请升级手机端")
+		if len(content.Files) == 0 || len(content.Files) > lan.MaxLivePullFiles {
+			return refuse("请复制 1 至 1000 个普通文件后重试")
 		}
 		if !local {
 			r.live = func() bool {
@@ -162,45 +175,29 @@ func (p *windowsPull) readRequest(ctx context.Context, peer string, auth config.
 				return refuse("请求手机已离线")
 			}
 		}
-		for _, path := range content.Files {
-			if !shareablePullPath(p.store.Path(), path) {
-				return refuse("无法共享私有文件或链接")
-			}
-		}
-		approved, err := clipboard.ApproveFiles(content.Files)
+		approved, err := approveLiveFiles(ctx, p.store.Path(), content.Files)
 		if err != nil {
 			return refuse(err.Error())
 		}
-		if !local && !pending() || ctx.Err() != nil || r.network().Token == "" {
+		if !local && !pending() || !valid(r.network()) {
 			return refuse("设备或配对信息已更改，请重新请求")
 		}
+		if kind := options.FileKind(len(approved), approved[0].Size()); kind != "" {
+			result := snapshot(kind, "")
+			result.Files = liveSourceFiles(p.store.Path(), content.Files, approved)
+			return result
+		}
+		// A separate reverse transfer cannot be tied to the confirmed request.
+		if options.PullID != "" {
+			return refuse("请求设备仅支持拉取 25 MiB 以内的单个文件，请在电脑上主动发送")
+		}
+		if p.dispatch == nil {
+			return refuse("无法确认请求设备，请升级请求端")
+		}
 		go p.dispatch(r, content.Files, approved)
-		return protocol.ClipboardSnapshot{Kind: "queued", Message: fmt.Sprintf("已请求传输 %d 个文件", len(content.Files))}
+		return snapshot("queued", fmt.Sprintf("已请求传输 %d 个文件", len(content.Files)))
 	default:
-		return protocol.ClipboardSnapshot{Kind: "empty", Message: "电脑剪贴板为空"}
-	}
-}
-
-func shareablePullPath(cfg, path string) bool {
-	if !filepath.IsAbs(path) || strings.HasPrefix(filepath.Clean(path), `\\`) || strings.EqualFold(filepath.Clean(path), config.PortableConfigPath()) {
-		return false
-	}
-	root := filepath.Dir(cfg)
-	private, err := os.Stat(root)
-	if err != nil {
-		return false
-	}
-	for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
-		if strings.EqualFold(root, parent) {
-			return false
-		}
-		if parent == filepath.Dir(parent) {
-			return true
-		}
-		info, err := os.Lstat(parent)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || os.SameFile(private, info) {
-			return false
-		}
+		return snapshot("empty", "电脑剪贴板为空")
 	}
 }
 

@@ -85,11 +85,16 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 			if !otherDevice(&c, p.DeviceID) || containsPairLink(p.Name) {
 				continue
 			}
+			// A full directory snapshot repeats offline registrations even
+			// after local removal. Only live presence can undo that removal.
+			if !p.Online && c.MacRemovedDeviceIDs[p.DeviceID] {
+				continue
+			}
 			n.devices[p.DeviceID] = p
 		}
 		// Persist names only. A server registration never becomes a live LAN target.
 		for id, p := range n.devices {
-			if _, local := a.discovered[id]; local || c.Routes[id].Name == p.DisplayName() {
+			if _, local := a.discovered[id]; local || (!c.MacRemovedDeviceIDs[id] && c.Routes[id].Name == p.DisplayName()) {
 				continue
 			}
 			var err error
@@ -116,7 +121,7 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 }
 
 func (a *engine) extraHintsLocked(c config.Config) []protocol.DeviceInfo {
-	hints := make([]protocol.DeviceInfo, 0)
+	hints := a.recoveryHintsLocked(c)
 	for id, p := range a.netState.devices {
 		if p.Online && !c.Hidden(id) {
 			hints = append(hints, p)
@@ -141,6 +146,28 @@ func (a *engine) requestSyncLocked() {
 	}
 }
 
+// UDP can be silent on a hotspot while the existing HTTPS route exchange
+// still succeeds. Renew only the matching live entry; never import addresses,
+// revive a removed peer, or replace a newer discovery with a stale snapshot.
+func (a *engine) renewPresenceLocked(epoch uint64, cfg config.Config, confirmed []protocol.DeviceInfo) {
+	if epoch != a.discoveryEpoch || len(confirmed) == 0 {
+		return
+	}
+	current := a.store.Network()
+	now := time.Now()
+	for _, p := range confirmed {
+		id := p.DeviceID
+		entry, ok := a.recent[id]
+		if !ok || current.Hidden(id) || !current.SameRoutePeer(cfg, id) ||
+			entry.peer.LANCertFP != p.LANCertFP || len(p.LANAddrs) != 1 ||
+			!slices.Contains(entry.peer.LANAddrs, p.LANAddrs[0]) {
+			continue
+		}
+		entry.seen = now
+		a.recent[id] = entry
+	}
+}
+
 func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 	defer a.workers.Done()
 	ticker := time.NewTicker(6 * time.Second)
@@ -159,6 +186,7 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 		}
 		c := a.store.Network()
 		peers := slices.Collect(maps.Values(a.peers))
+		hints := a.recoveryHintsLocked(c)
 		epoch := a.discoveryEpoch
 		a.peerMu.Unlock()
 
@@ -166,6 +194,16 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 		// after HTTPS ping checks the saved certificate and any reported peer ID.
 		s := sender.New(func() config.Config { return c }, a.store)
 		local, stop := context.WithTimeout(ctx, 2*time.Second)
+		// A slow expired endpoint must not consume the live peers' sync budget.
+		var recovered []protocol.DeviceInfo
+		var recoveryDone chan struct{}
+		if len(hints) != 0 {
+			recoveryDone = make(chan struct{})
+			go func() {
+				defer close(recoveryDone)
+				recovered = a.recheckHints(local, s, hints)
+			}()
+		}
 		var found []protocol.DeviceInfo
 		results := make(chan protocol.DeviceInfo, len(c.Routes))
 		pending := 0
@@ -197,7 +235,22 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 			}
 			a.peerMu.Unlock()
 		}
-		s.SyncLANRoutes(local, peers)
+		confirmed := s.SyncLANRoutes(local, peers)
+		if len(confirmed) > 0 {
+			a.peerMu.Lock()
+			if ctx.Err() == nil {
+				a.renewPresenceLocked(epoch, c, confirmed)
+			}
+			a.peerMu.Unlock()
+		}
+		if recoveryDone != nil {
+			<-recoveryDone
+			a.peerMu.Lock()
+			if ctx.Err() == nil {
+				a.recoverLocked(epoch, c, recovered)
+			}
+			a.peerMu.Unlock()
+		}
 		stop()
 		if ctx.Err() != nil {
 			return

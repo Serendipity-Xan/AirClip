@@ -1,0 +1,333 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/protocol"
+)
+
+// Only presentation data survives discovery expiry. Never cache an address,
+// a credential, an online flag or a transport permission in the picker.
+type peerIdentity struct{ ID, Name, Platform string }
+type peerOrder struct {
+	Group       string
+	Known       []peerIdentity
+	Confirm     bool
+	ListVersion uint64 `json:",omitempty"`
+}
+type peerBook struct {
+	mu         sync.Mutex
+	path       string
+	order      peerOrder
+	generation uint64
+	dirty      bool
+}
+
+func groupKey(c config.Config) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(c.DeviceID+"\x00"+c.Token)))
+}
+func openPeerBook(path string, c config.Config) *peerBook {
+	b := &peerBook{path: path, generation: c.GroupGeneration}
+	data, err := os.ReadFile(path)
+	if err == nil {
+		err = json.Unmarshal(data, &b.order)
+	}
+	if err != nil || b.order.Group != groupKey(c) {
+		b.order = peerOrder{Group: groupKey(c), Confirm: !errors.Is(err, os.ErrNotExist)}
+	}
+	b.syncConfig(c)
+	return b
+}
+func (b *peerBook) save() error {
+	if !b.dirty || b.path == "" {
+		return nil
+	}
+	data, err := json.Marshal(b.order)
+	if err != nil {
+		return err
+	}
+	tmp := b.path + ".tmp"
+	if err = os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, b.path); err != nil {
+		return err
+	}
+	b.dirty = false
+	return nil
+}
+
+// Caller holds the book lock. An older poll must never revive a previous group.
+func (b *peerBook) syncConfig(c config.Config) bool {
+	if c.GroupGeneration < b.generation || c.WindowsListVersion < b.order.ListVersion {
+		return false
+	}
+	key := groupKey(c)
+	if key != b.order.Group || b.generation != c.GroupGeneration {
+		b.order = peerOrder{Group: key}
+		b.dirty = true
+		b.generation = c.GroupGeneration
+	}
+	// Reconcile from the durable removal revision, not the latest visibility.
+	// Even an old file recovered after re-pair cannot restore a deleted slot.
+	if c.WindowsListVersion != b.order.ListVersion {
+		b.order.Known = slices.DeleteFunc(b.order.Known, func(p peerIdentity) bool {
+			return c.WindowsRemoved(p.ID) || c.WindowsPeers[p.ID].LastRemoval > b.order.ListVersion
+		})
+		b.order.ListVersion = c.WindowsListVersion
+		b.dirty = true
+	}
+	if c.DefaultTargetID != "" && b.order.Confirm {
+		b.order.Confirm = false
+		b.dirty = true
+	}
+	return true
+}
+func (b *peerBook) changed(c config.Config) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.syncConfig(c) {
+		_ = b.save()
+	}
+}
+func (b *peerBook) confirmed(c config.Config) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.generation != c.GroupGeneration || b.order.Group != groupKey(c) || b.order.ListVersion != c.WindowsListVersion {
+		return errSendChanged
+	}
+	if b.order.Confirm {
+		b.order.Confirm = false
+		b.dirty = true
+	}
+	return b.save()
+}
+
+// All rows in one picker share a single authority snapshot per refresh tick.
+type pickerGuard struct {
+	store *config.Store
+	auth  config.Config
+}
+
+func (g *pickerGuard) valid(now config.Config, id string) bool {
+	return !now.Hidden(id) && !now.WindowsRemoved(id) && now.SameRoutePeer(g.auth, id) && now.ServerURL == g.auth.ServerURL && now.Disconnect == g.auth.Disconnect
+}
+
+type numberedPeer struct {
+	protocol.DeviceInfo
+	Number int
+}
+
+func (b *peerBook) list(c config.Config, peers []protocol.DeviceInfo) ([]numberedPeer, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.syncConfig(c) {
+		return nil, true
+	}
+	fresh := map[string]protocol.DeviceInfo{}
+	for _, p := range desktopPeers(c, peers) {
+		if p.DeviceID != "" && p.DeviceID != c.DeviceID && !c.Hidden(p.DeviceID) {
+			fresh[p.DeviceID] = p
+		}
+	}
+	var out []numberedPeer
+	appendPeer := func(i int) {
+		old := b.order.Known[i]
+		id := old.ID
+		if c.Hidden(id) || c.WindowsRemoved(id) || id == c.DeviceID || id == "" {
+			return
+		}
+		d := fresh[id]
+		delete(fresh, id)
+		d.DeviceID = id
+		if d.Name == "" || d.Name == id {
+			d.Name = old.Name
+		}
+		if d.Platform == "" {
+			d.Platform = old.Platform
+		}
+		if entry := (peerIdentity{id, d.Name, d.Platform}); entry != old {
+			b.order.Known[i] = entry
+			b.dirty = true
+		}
+		if alias := c.Aliases[id]; alias != "" {
+			d.Name = alias
+		}
+		out = append(out, numberedPeer{d, i + 1})
+	}
+	for i := range b.order.Known {
+		appendPeer(i)
+	}
+	added := make([]string, 0, len(fresh))
+	for id := range fresh {
+		added = append(added, id)
+	}
+	slices.Sort(added)
+	for _, id := range added {
+		b.order.Known = append(b.order.Known, peerIdentity{ID: id})
+		b.dirty = true
+		appendPeer(len(b.order.Known) - 1)
+	}
+	err := b.save()
+	return out, c.WindowsConfirm != 0 || b.order.Confirm || err != nil
+}
+func (q *windowsSends) candidates(c config.Config, local []protocol.DeviceInfo) ([]numberedPeer, bool) {
+	st := q.status()
+	peers := peerList(c, st.Devices, local, true)
+	for i := range peers {
+		peers[i].Online = peers[i].Online && st.Connected
+	}
+	book := q.book
+	if book == nil {
+		book = &peerBook{order: peerOrder{Group: groupKey(c)}, generation: c.GroupGeneration}
+	}
+	return book.list(c, peers)
+}
+func (q *windowsSends) selectPeer(ctx context.Context, c config.Config, force bool) (string, error) {
+	return q.selectSend(ctx, c, force, &sendSelection{auth: c})
+}
+
+func hasSendPeer(peers []numberedPeer, except string) bool {
+	return slices.ContainsFunc(peers, func(p numberedPeer) bool {
+		return p.DeviceID != except && (p.Online || p.LANFound)
+	})
+}
+
+// force is an explicit request for the full list (including offline rows).
+// Reuse a default's initial check in dispatch, never after a manual pick.
+func (q *windowsSends) selectSend(ctx context.Context, c config.Config, force bool, w *sendSelection) (string, error) {
+	var local []protocol.DeviceInfo
+	if q.local != nil {
+		local = q.local()
+	}
+	peers, confirm := q.candidates(c, local)
+	title := "选择接收设备"
+	if id := c.DefaultTargetID; !force && id != "" {
+		w.peer = id
+		if c.Routes[id].Conflict != 0 || c.Allowed(id) == 0 {
+			return "", errSendPermission
+		}
+		if !w.valid(q.store.Network()) || q.store.Network().DefaultTargetID != id {
+			return "", errSendChanged
+		}
+		if slices.ContainsFunc(peers, func(p numberedPeer) bool { return p.DeviceID == id && p.Online }) {
+			return id, nil
+		}
+		attempt, cancel := context.WithTimeout(ctx, time.Second)
+		p, route := q.probe(attempt, w)
+		cancel()
+		now := q.store.Network()
+		if ctx.Err() != nil || !w.valid(now) || now.DefaultTargetID != id {
+			return "", errSendChanged
+		}
+		if p.DeviceID != id {
+			return "", errSendChanged
+		}
+		peers, confirm = q.candidates(c, w.discovered)
+		if route == config.Local || p.Online || !hasSendPeer(peers, id) {
+			w.first = &sendProbe{p, route}
+			return id, nil
+		}
+		title = "选择接收设备 · 默认设备已离线"
+		for i := range peers {
+			if peers[i].DeviceID == id {
+				peers[i].LANFound = false
+			}
+		}
+		w.discovered = nil
+		w.pin = ""
+	} else {
+		if len(peers) == 1 && !confirm && !force {
+			return peers[0].DeviceID, nil
+		}
+		if !hasSendPeer(peers, "") && q.discover != nil && (!force || len(peers) == 0) {
+			attempt, cancel := context.WithTimeout(ctx, time.Second)
+			local = q.discover(attempt, c)
+			cancel()
+			peers, confirm = q.candidates(c, local)
+		}
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
+		}
+		if len(peers) == 1 && !confirm && !force {
+			w.discovered = local
+			return peers[0].DeviceID, nil
+		}
+		if len(peers) == 0 || !force && !hasSendPeer(peers, "") {
+			return "", q.noSendTarget(c, peers)
+		}
+	}
+	if q.pick == nil {
+		return "", errors.New("请明确选择接收设备")
+	}
+	var rows []pickerRow
+	hints := map[string]int{}
+	for _, p := range peers {
+		hints[p.Hint()]++
+	}
+	guard := &pickerGuard{store: q.store, auth: c}
+	for _, p := range peers {
+		hint := p.Hint()
+		if hints[hint] > 1 {
+			hint = p.DeviceID
+		}
+		label := strings.Join(strings.Fields(p.DisplayName()+" "+p.Platform), " ") + " · " + hint
+		rows = append(rows, pickerRow{ID: p.DeviceID, Label: label, Number: p.Number, Online: p.Online || p.LANFound,
+			guard: guard, ctx: ctx, Platform: p.Platform, pin: p.LANCertFP,
+		})
+	}
+	id, remember := q.pick(title, rows, true)
+	if ctx.Err() != nil || id == "" {
+		return "", context.Canceled
+	}
+	w.peer = id
+	for _, p := range peers {
+		if p.DeviceID == id {
+			w.pin = p.LANCertFP
+		}
+	}
+	if c.Routes[id].Conflict != 0 || c.Allowed(id) == 0 {
+		return "", errSendPermission
+	}
+	if !slices.ContainsFunc(peers, func(d numberedPeer) bool { return d.DeviceID == id }) || !w.valid(q.store.Network()) {
+		return "", errSendChanged
+	}
+	if remember || c.WindowsConfirm != 0 {
+		saved := false
+		_, err := q.store.Update(func(v *config.Config) {
+			check := *v
+			if check.Disconnect {
+				check.ServerURL = ""
+			}
+			if w.valid(check) && v.DefaultTargetID == c.DefaultTargetID && v.WindowsConfirm == c.WindowsConfirm {
+				if remember {
+					v.DefaultTargetID = id
+				}
+				v.WindowsConfirm = 0
+				saved = true
+			}
+		})
+		if err != nil {
+			return "", err
+		}
+		if !saved {
+			return "", errSendChanged
+		}
+	}
+	if q.book != nil && confirm {
+		if err := q.book.confirmed(c); err != nil {
+			return "", err
+		}
+	}
+	return id, nil
+}

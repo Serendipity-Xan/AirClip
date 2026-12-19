@@ -36,7 +36,7 @@ void main() {
     expect(ProbeSummary.fromMap({}).directProbeMessage, isNull);
   });
 
-  testWidgets('Dashboard shows LAN status for the selected peer', (
+  testWidgets('Dashboard shows LAN status for the sole peer', (
     tester,
   ) async {
     final devices = [DeviceInfo.fromMap(lan), DeviceInfo.fromMap(offline)];
@@ -48,7 +48,7 @@ void main() {
               token: 'test',
               defaultTargetId: id,
             ),
-            devices: devices,
+            devices: devices.where((peer) => peer.deviceId == id).toList(),
             lastProbe: null,
             probing: false,
             receiverState: const ReceiverState(
@@ -60,12 +60,11 @@ void main() {
             pullingClipboard: false,
             pushingClipboard: false,
             onProbe: () {},
-            onPullClipboardFromPc: (_) {},
-            onPushClipboardToPc: (_) {},
+            onPullClipboard: () {},
+            onPushClipboardToPc: () {},
             onPinShortcutMenu: () {},
-            onSelectDefaultTarget: (_) {},
-            onPickMedia: (_, _) {},
-            onPickFiles: (_) {},
+            onPickMedia: () {},
+            onPickFiles: () {},
             onOpenPairing: () {},
           ),
         ),
@@ -76,7 +75,6 @@ void main() {
     expect(find.textContaining('同一局域网'), findsOneWidget);
     await showPeer('lan');
     expect(find.widgetWithText(StatusPill, '局域网直连'), findsOneWidget);
-    expect(find.byIcon(Icons.lan_rounded), findsOneWidget);
     expect(find.textContaining('本机前台监听'), findsOneWidget);
   });
 }

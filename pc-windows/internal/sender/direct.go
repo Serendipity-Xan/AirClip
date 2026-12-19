@@ -52,6 +52,7 @@ type directPeer struct {
 	generation                    uint64
 	setupDeadline                 time.Time
 	admitted                      bool
+	onlineFallback                bool // Opt-in only; storage handoffs must not change intent.
 	get                           func() config.Config
 }
 
@@ -200,7 +201,7 @@ func (s *Sender) offerStorage(ctx context.Context, target protocol.DeviceInfo, b
 	next := s.OnDirectUnavailable(prompt)
 	interrupted := prompt.Err() != nil
 	stop()
-	if next != nil && (next.storage == nil || next.storage.onlineOnly || !next.storage.claim(batch, target)) {
+	if next != nil && (next.storage == nil || next.storage.onlineOnly != s.direct.onlineFallback || !next.storage.claim(batch, target)) {
 		return PushResult{}, ErrStorageDenied
 	}
 	if interrupted || ctx.Err() != nil {

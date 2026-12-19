@@ -30,6 +30,7 @@ type pendingBatch struct {
 	total   int
 	seen    map[int]receipt
 	items   []receivedItem // not yet delivered
+	lanOnly bool           // all items in the batch used Windows LAN receipt validation
 	timer   *time.Timer
 	expires time.Time
 }
@@ -195,9 +196,10 @@ func (a *Aggregator) record(k batchKey, cfg config.Config, item *receivedItem) (
 	}
 	item.check = nil // do not retain a request or task until clipboard delivery
 	if b == nil {
-		b = &pendingBatch{total: m.BatchTotal, seen: make(map[int]receipt)}
+		b = &pendingBatch{total: m.BatchTotal, seen: make(map[int]receipt), lanOnly: true}
 		a.batches[k] = b
 	}
+	b.lanOnly = b.lanOnly && item.lanReceipt
 	b.seen[m.BatchIndex] = r
 	b.expires = time.Now().Add(receiptLifetime)
 	if cfg.BatchMode == config.BatchModeImmediate || b.total == 1 {
@@ -214,15 +216,19 @@ func (a *Aggregator) record(k batchKey, cfg config.Config, item *receivedItem) (
 	}
 	// After a partial delivery, late unique items retain the normal partial
 	// timeout. Old items remain in seen, never in the next clipboard write.
-	a.arm(k, b)
+	gap := a.inactivityTimeout
+	if b.lanOnly && len(b.seen) == len(b.items) {
+		gap = max(gap, a.lanBatchGap)
+	}
+	a.arm(k, b, gap)
 	return nil, false, nil
 }
 
-func (a *Aggregator) arm(k batchKey, b *pendingBatch) {
+func (a *Aggregator) arm(k batchKey, b *pendingBatch, gap time.Duration) {
 	// Stop may lose to a callback already in flight. Match the exact timer
 	// under mu, so no older callback can flush a newly armed bucket.
 	var timer *time.Timer
-	timer = time.AfterFunc(a.inactivityTimeout, func() {
+	timer = time.AfterFunc(gap, func() {
 		if a.groupLock != nil {
 			a.groupLock.Lock()
 			defer a.groupLock.Unlock()
@@ -240,7 +246,7 @@ func (a *Aggregator) arm(k batchKey, b *pendingBatch) {
 			return
 		}
 		if a.active[k] > 0 || active {
-			a.arm(k, b)
+			a.arm(k, b, gap)
 			a.mu.Unlock()
 			return
 		}

@@ -27,19 +27,37 @@ internal object LiveClipboardReader {
         } else if (window?.get() === activity) window = null
     }
 
-    fun responder(context: Context, pull: ClipboardPull, cfg: AirClipConfig, allowed: () -> Boolean): PullResponder {
+    fun currentWindow(activity: Activity): () -> Boolean {
         val ticket = window
+        return { ticket?.get() === activity && window === ticket }
+    }
+
+    fun unlocked(context: Context): Boolean {
         val power = context.getSystemService(PowerManager::class.java)
         val lock = context.getSystemService(KeyguardManager::class.java)
-        val focused = {
-            ticket?.get() != null && power?.isInteractive == true && lock?.isDeviceLocked == false &&
-                !lock.isKeyguardLocked && window === ticket
+        return power?.isInteractive == true && lock?.isDeviceLocked == false && !lock.isKeyguardLocked
+    }
+
+    // Only MainActivity publishes a global ticket. A notification window is private to its grant.
+    fun foreground(context: Context): (() -> Boolean)? {
+        val ticket = window ?: return null
+        val focused = { ticket.get() != null && unlocked(context) && window === ticket }
+        return focused.takeIf { it() }
+    }
+
+    fun responder(context: Context, pull: ClipboardPull, cfg: AirClipConfig,
+                  inTime: () -> Boolean = { true }, grant: PendingPulls.Grant? = null,
+                  allowed: () -> Boolean): PullResponder {
+        val focused: () -> Boolean = when {
+            pull.confirmId != null && grant != null && grant.claim(pull) -> grant::valid
+            pull.confirmId == null && grant == null -> foreground(context) ?: { false }
+            else -> { { false } }
         }
-        return PullResponder(pull, cfg, allowed, focused) { guard ->
+        return PullResponder(pull, cfg, allowed, focused, inTime) { guard ->
             if (!busy.compareAndSet(false, true)) {
                 PullReply.error("手机正在读取剪贴板，请稍后重试")
             } else try {
-                read(context, cfg.token, guard)
+                read(context, cfg.token, pull.acceptsFile && pull.requestId == null, guard)
             } catch (_: SecurityException) {
                 PullReply.error(PullReply.FOCUS)
             } catch (_: Exception) {
@@ -55,7 +73,7 @@ internal object LiveClipboardReader {
     // The literal also works on API 24–32, before ClipDescription exposed the constant.
     private fun ClipDescription.sensitive() = extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
 
-    private fun read(context: Context, token: String, guard: () -> Boolean): PullReply {
+    private fun read(context: Context, token: String, acceptsFile: Boolean, guard: () -> Boolean): PullReply {
         val manager = context.getSystemService(ClipboardManager::class.java) ?: return PullReply.error(PullReply.FOCUS)
         if (!guard()) return PullReply.error(PullReply.FOCUS)
         if (manager.primaryClipDescription?.sensitive() == true) return PullReply.error(PullReply.PRIVATE)
@@ -75,9 +93,17 @@ internal object LiveClipboardReader {
             }
             return PullReply.text(text.toString(), token, clip.description.sensitive())
         }
-        if (uri.scheme != "content" || uri.authority.isNullOrBlank() || !clip.description.hasMimeType("image/*") ||
-            item.text != null || item.htmlText != null || !guard()) return PullReply.error(PullReply.UNSUPPORTED)
-        return image(context, uri, clip.description, guard)
+        if (uri.scheme != "content" || uri.authority.isNullOrBlank() || item.text != null ||
+            item.htmlText != null || !guard()) return PullReply.error(PullReply.FILE_DENIED)
+        return try {
+            when {
+                clip.description.hasMimeType("image/*") -> image(context, uri, clip.description, guard)
+                !acceptsFile -> PullReply.error(PullReply.FILE_UNAVAILABLE)
+                else -> LivePullFile.read(context, uri, token, guard)
+            }
+        } catch (_: Exception) {
+            PullReply.error(PullReply.FILE_DENIED)
+        }
     }
 
     private fun image(context: Context, uri: Uri, description: ClipDescription, guard: () -> Boolean): PullReply {

@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -50,15 +51,23 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
+        <activity
+            android:name=".PendingPullActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:noHistory="true" />
+        <receiver android:name=".PendingPullRejectReceiver" android:exported="false" />
+
         <!-- Pure native Kotlin Share receiver: zero Flutter engine wakeup on share -->
         <activity
             android:name=".ShareReceiverActivity"
             android:label="AirClip"
             android:exported="true"
             android:theme="@style/Theme.AirClip.Translucent"
-            android:excludeFromRecents="true"
-            android:taskAffinity=""
-            android:noHistory="true">
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden"
+            android:taskAffinity="">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -101,9 +110,8 @@
             android:name=".ClipboardQuickSyncActivity"
             android:exported="true"
             android:theme="@style/Theme.AirClip.Translucent"
-            android:excludeFromRecents="true"
-            android:taskAffinity=""
-            android:noHistory="true">
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden"
+            android:taskAffinity="">
             <intent-filter>
                 <action android:name="com.airclip.ACTION_SHORTCUT_PULL_CLIPBOARD" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -114,6 +122,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Paired-device LAN discovery and connectivity; uses CHANGE_WIFI_MULTICAST_STATE. -->
+        <service
+            android:name=".BackgroundOnlineService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="connectedDevice" />
         <service android:name=".ReceiveProgressService" android:exported="false" android:foregroundServiceType="dataSync" />
         <!-- On-demand low-power native streaming upload service; stops itself immediately after queue drains -->
         <service
@@ -136,6 +150,10 @@
     </application>
 
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />

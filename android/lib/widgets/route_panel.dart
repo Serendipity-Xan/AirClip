@@ -18,6 +18,14 @@ class RoutePanel extends StatelessWidget {
   static final state = ValueNotifier<Map>(const {});
   static int _revision = 0;
   static bool _busy = false;
+  static void removeLocalRow(String id) {
+    // A reply started before removal must not put the old address back.
+    _revision++;
+    _busy = false;
+    final rows = Map.of(state.value['rows'] as Map? ?? const {})..remove(id);
+    state.value = {...state.value, 'rows': rows};
+  }
+
   static Future<bool> sync([Map? change]) async {
     if (_busy && change == null) return false;
     final request = ++_revision;

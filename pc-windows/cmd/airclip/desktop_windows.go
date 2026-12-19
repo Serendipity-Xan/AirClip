@@ -3,6 +3,7 @@ package main
 import (
 	"airclip/pc-windows/assets"
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/receiver"
 	"airclip/pc-windows/internal/tray"
 	"airclip/pc-windows/internal/version"
@@ -46,6 +47,7 @@ type command struct {
 	Action, ID, Address, State, Value, Alias, Token string
 	Mask                                            int
 	Version                                         int64
+	PeerVersion, ListVersion                        uint64
 	Flag, Whole                                     bool
 	IDs, Files                                      []string
 	Rect                                            [4]int
@@ -57,17 +59,29 @@ type response struct {
 }
 type desktop struct {
 	sync.Mutex
-	cache  *receiver.Staging
-	active bool
-	page   string
-	handle func(command) (any, error)
-	sends  *windowsSends
-	phone  desktopPhonePull
+	cache           *receiver.Staging
+	active          bool
+	page            string
+	sendNotice      *sendNoticeTarget
+	handle          func(command) (any, error)
+	sends           *windowsSends
+	phone           desktopPhonePull
+	received        func() []lan.ReceiveSummary
+	taskbarWindow   func(uintptr, uint32)
+	dropPreview     desktopDropPreview
+	startDark       func() bool
+	shortcutApply   func(config.Config, func() error) error
+	shortcutCapture func(bool) error
+	shortcutMu      sync.Mutex
 }
 
 func (d *desktop) open(ctx context.Context, page string) {
+	d.navigate(ctx, page, nil)
+}
+
+func (d *desktop) navigate(ctx context.Context, page string, notice *sendNoticeTarget) {
 	d.Lock()
-	d.page = page
+	d.page, d.sendNotice = page, notice
 	if d.active {
 		d.Unlock()
 		return
@@ -81,6 +95,8 @@ func (d *desktop) open(ctx context.Context, page string) {
 			return
 		}
 		child := exec.CommandContext(ctx, exe, "--desktop-ui")
+		dark := d.startDark == nil || d.startDark()
+		child.Env = append(os.Environ(), startupBackground+"="+startupARGB(dark))
 		in, err := child.StdinPipe()
 		if err != nil {
 			return
@@ -95,6 +111,9 @@ func (d *desktop) open(ctx context.Context, page string) {
 			tray.ShowMessageBox("AirClip", err.Error(), true)
 			return
 		}
+		if d.taskbarWindow != nil {
+			defer d.taskbarWindow(0, 0)
+		}
 		dec, enc := json.NewDecoder(out), json.NewEncoder(in)
 		var writeMu sync.Mutex
 		var wg sync.WaitGroup
@@ -102,6 +121,12 @@ func (d *desktop) open(ctx context.Context, page string) {
 			var req command
 			if dec.Decode(&req) != nil {
 				break
+			}
+			if req.Action == "nativeWindow" {
+				if d.taskbarWindow != nil && req.Version > 0 {
+					d.taskbarWindow(uintptr(req.Version), uint32(child.Process.Pid))
+				}
+				continue
 			}
 			wg.Add(1)
 			reply := func(req command) {
@@ -117,20 +142,25 @@ func (d *desktop) open(ctx context.Context, page string) {
 			}
 			// Register pulls in pipe order before EOF can close the session.
 			// Network work runs asynchronously in desktopPhonePull.start.
-			if req.Action == "pullPhone" || req.Action == "cancelPhone" {
+			if req.Action == "pullPhone" || req.Action == "cancelPhone" || req.Action == "dropPreview" {
 				reply(req)
 			} else {
 				go reply(req)
 			}
 		}
+		if d.dropPreview.active {
+			_, _ = d.handle(command{Action: "dropPreview", State: "end"})
+		}
 		d.phone.stop(0)
 		wg.Wait()
+		if d.shortcutCapture != nil {
+			_ = d.shortcutCapture(false)
+		}
 		if child.Wait() != nil && ctx.Err() == nil {
 			tray.ShowMessageBox("AirClip", "无法启动桌面窗口，请检查 Microsoft Edge WebView2 运行时。托盘仍可使用。", true)
 		}
 	}()
 }
-func (d *desktop) takePage() string { d.Lock(); defer d.Unlock(); p := d.page; d.page = ""; return p }
 
 var uiUser = windows.NewLazySystemDLL("user32.dll")
 var uiShell = windows.NewLazySystemDLL("shell32.dll")
@@ -177,6 +207,8 @@ func desktopDocument(key string) string {
 func runDesktop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	startup := beginDesktopStartup()
+	defer startup.finish()
 	dir, _ := config.AppDataDir()
 	w := webview.NewWithOptions(webview.WebViewOptions{DataPath: filepath.Join(dir, "WebView"), AutoFocus: true, WindowOptions: webview.WindowOptions{Title: "AirClip", Width: 1040, Height: 740, Center: true, IconId: 1}})
 	if w == nil {
@@ -185,8 +217,16 @@ func runDesktop() {
 	defer w.Destroy()
 	w.SetSize(680, 510, webview.HintMin)
 	hwnd := uintptr(w.Window())
-	themeCaption(hwnd, true)
+	startup.unhook()
+	if startup.host == 0 {
+		startup.attach(hwnd)
+	}
+	startup.resize() // Bring the cover above the newly embedded WebView.
+	themeCaption(hwnd, startup.dark)
 	dec, enc := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	if enc.Encode(command{Action: "nativeWindow", Version: int64(hwnd)}) != nil {
+		return
+	}
 	var writeMu, pendingMu sync.Mutex
 	var nextSeq atomic.Int64
 	pending := map[int64]chan response{}
@@ -249,7 +289,7 @@ func runDesktop() {
 		if len(paths) == 0 {
 			return
 		}
-		_, err := request(command{Action: "drop", ID: selection.ID, Version: selection.Version, Value: selection.Value, Files: paths})
+		_, err := request(command{Action: "drop", ID: selection.ID, Version: selection.Version, PeerVersion: selection.PeerVersion, ListVersion: selection.ListVersion, Value: selection.Value, Files: paths})
 		if err != nil {
 			tray.ShowMessageBox("AirClip", err.Error(), true)
 		} else {
@@ -261,11 +301,18 @@ func runDesktop() {
 	_, _ = rand.Read(b[:])
 	key := hex.EncodeToString(b[:])
 	err := w.Bind("airclip", func(token string, q command) (any, error) {
-		if token != key || q.Action == "drop" {
+		if token != key || q.Action == "drop" || q.Action == "nativeWindow" {
 			return nil, errors.New("无效的窗口请求")
 		}
 		switch q.Action {
+		case "firstFrame":
+			startup.finish()
+			return nil, nil
 		case "theme":
+			if startup.cover != 0 && startup.dark != q.Flag {
+				startup.dark = q.Flag
+				uiUser.NewProc("InvalidateRect").Call(startup.cover, 0, 0)
+			}
 			themeCaption(hwnd, q.Flag)
 			return nil, nil
 		case "picker":
@@ -307,7 +354,7 @@ func runDesktop() {
 	if err != nil {
 		os.Exit(2)
 	}
-	w.SetHtml(desktopDocument(key))
+	w.SetHtml(startupDocument(key, startup.dark))
 	w.Run()
 }
 

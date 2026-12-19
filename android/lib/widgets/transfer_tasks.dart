@@ -13,6 +13,31 @@ String _bytes(int n) => n >= 1048576
     : '$n B';
 
 bool _live(_Row row) => row['state'] == 'running' || row['state'] == 'paused';
+bool _gap(_Row row) => row['gap'] == true;
+bool _sendGap(_Row row) => row['sendGap'] == true && _live(row);
+bool _inGap(_Row row) => _gap(row) || _sendGap(row);
+bool _gapPaused(_Row row) =>
+    _inGap(row) && (row['state'] == 'paused' || row['remote'] == true);
+const _waitForPeer = '等待重新连接后再继续';
+bool _peerResume(_Row row) =>
+    row['remote'] == true &&
+    row['route'] == 'lan' &&
+    row['canResumePeer'] == true;
+bool _canPause(_Row row) =>
+    _live(row) && (!_gap(row) || row['state'] == 'running');
+bool _canResume(_Row row) =>
+    _live(row) &&
+    (!_inGap(row) ||
+        (row['gapOnline'] == true &&
+            (row['state'] == 'paused' || _peerResume(row))));
+
+// A send gap belongs to the real next file. Only its live handshake may
+// release siblings paused by the same batch action, never a queued click.
+Iterable<_Row> _resumeTargets(List<_Row> items) {
+  final gated = items.where(_sendGap).map((row) => row['batch']).toSet();
+  return items.where((row) =>
+      _canResume(row) && (_sendGap(row) || !gated.contains(row['batch'])));
+}
 
 class TransferTasks extends StatefulWidget {
   const TransferTasks({super.key, this.batch, this.sending});
@@ -135,23 +160,27 @@ class _TransferTasksState extends State<TransferTasks>
     String state, {
     bool confirm = false,
   }) async {
-    final ids = items
+    final targets = state == 'running' ? _resumeTargets(items) : items;
+    final ids = targets
         .where(
           (e) => switch (state) {
             'retry' => e['state'] == 'failed' && e['canRetry'] == true,
             'dismiss' => e['state'] == 'failed',
             'cancelled' => _live(e) || e['state'] == 'failed',
-            _ => _live(e),
+            'running' => true,
+            'paused' => _canPause(e),
+            _ => false,
           },
         )
         .map((e) => e['id'] as String)
         .toList();
     if (ids.isEmpty) return;
-    if (confirm && state == 'cancelled') {
+    final hasGap = items.any(_gap);
+    if ((confirm || hasGap) && state == 'cancelled') {
       final yes = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: Text('停止剩余 ${ids.length} 项？'),
+          title: Text(hasGap ? '停止所选批次的剩余传输？' : '停止剩余 ${ids.length} 项？'),
           content: const Text('未完成的临时文件和对应暂存将清理。原文件和已完成的文件会保留。'),
           actions: [
             TextButton(
@@ -169,7 +198,7 @@ class _TransferTasksState extends State<TransferTasks>
     }
     await _bridge.invokeMethod('controlTransfers', {
       'ids': ids,
-      'whole': !detail,
+      'whole': !detail || hasGap,
       'state': state,
     });
     if (!mounted) return;
@@ -178,6 +207,46 @@ class _TransferTasksState extends State<TransferTasks>
       opened = null;
     });
     await refresh();
+  }
+
+  Widget _gapHeader(_Row gap) {
+    final resume = _gapPaused(gap);
+    final blocked = resume && !_canResume(gap);
+    final note = gap['note'] as String? ?? '';
+    final status = gap['remote'] == true
+        ? '对方已暂停'
+        : gap['state'] == 'paused'
+        ? '已暂停'
+        : '';
+    return ListTile(
+      title: Text('${gap['name']} · 共 ${gap['total']} 项'),
+      subtitle: Text([
+        '已完成 ${gap['index']} 项',
+        if (status.isNotEmpty) status,
+        if (blocked) _waitForPeer,
+        if (note.isNotEmpty && note != status && note != gap['name']) note,
+      ].join(' · ')),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: blocked ? _waitForPeer : (resume ? '全部继续' : '全部暂停'),
+            onPressed: blocked
+                ? null
+                : () => control([gap], resume ? 'running' : 'paused'),
+            icon: Icon(resume ? Icons.play_arrow : Icons.pause),
+          ),
+          IconButton(
+            tooltip: '取消剩余传输',
+            onPressed: () => control([gap], 'cancelled'),
+            icon: Icon(
+              Icons.delete_outline,
+              color: Theme.of(context).colorScheme.error,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   void toggle(String id) {
@@ -191,9 +260,18 @@ class _TransferTasksState extends State<TransferTasks>
   Widget build(BuildContext context) {
     final groups = <String, List<_Row>>{};
     final done = <_Row>[];
+    _Row? gapControl;
     for (final row in rows) {
       if (detail && row['batch'] != widget.batch) continue;
       if (widget.sending != null && row['sending'] != widget.sending) continue;
+      // A gap owns batch controls only. Never list it as a file in details.
+      if (_gap(row)) {
+        if (!_live(row)) continue;
+        if (detail) {
+          gapControl = row;
+          continue;
+        }
+      }
       if (detail && row['state'] == 'done') {
         done.add(row);
         continue;
@@ -247,14 +325,14 @@ class _TransferTasksState extends State<TransferTasks>
           ),
           IconButton(
             tooltip: '暂停',
-            onPressed: chosen.any(_live)
+            onPressed: chosen.any(_canPause)
                 ? () => control(chosen, 'paused')
                 : null,
             icon: const Icon(Icons.pause),
           ),
           IconButton(
             tooltip: '继续',
-            onPressed: chosen.any(_live)
+            onPressed: _resumeTargets(chosen).isNotEmpty
                 ? () => control(chosen, 'running')
                 : null,
             icon: const Icon(Icons.play_arrow),
@@ -271,27 +349,46 @@ class _TransferTasksState extends State<TransferTasks>
     Widget card(int i) {
       final e = entries[i];
       final files = e.value;
-      final first = files.first;
+      final gap = files.where(_gap).firstOrNull;
+      final first = gap ?? files.first;
       final unfinished = files.where((v) => v['state'] != 'done').toList();
       final active = unfinished.where(_live).toList();
       final failed = unfinished.where((v) => v['state'] == 'failed').toList();
       final retryable = failed.any((v) => v['canRetry'] == true);
-      final primary = active.firstOrNull ?? unfinished.first;
+      final gate = gap ?? active.where(_sendGap).firstOrNull;
+      final primary = gate ?? active.firstOrNull ?? unfinished.first;
       final error = failed.firstOrNull?['error'] as String? ?? '';
       final fallback = primary['fallback'] as String? ?? '';
       final note = primary['note'] as String? ?? '';
       final batch =
           !detail && ((first['total'] as int) > 1 || files.length > 1);
-      final paused =
-          active.isNotEmpty && active.every((v) => v['state'] == 'paused');
-      final remote =
-          active.isNotEmpty && active.every((v) => v['remote'] == true);
+      final paused = gate != null
+          ? gate['state'] == 'paused'
+          : active.isNotEmpty && active.every((v) => v['state'] == 'paused');
+      final remote = gate != null
+          ? gate['remote'] == true
+          : active.isNotEmpty && active.every((v) => v['remote'] == true);
+      final resume = gate != null
+          ? _gapPaused(gate)
+          : paused || (!batch && _peerResume(primary));
+      final blocked = gate != null && resume && !_canResume(gate);
       int sum(String k) => files.fold(
         0,
         (s, v) => s + ((v[k] as int?) ?? 0).clamp(0, 1 << 60).toInt(),
       );
       final size = sum('size'), bytes = sum('bytes'), speed = sum('speed');
-      final percent = size > 0 ? (bytes / size).clamp(0.0, 1.0) : null;
+      // A receiver only knows sizes for files already announced. Never divide
+      // completed bytes by that partial sum as if it were the batch total.
+      final total = first['total'] as int? ?? files.length;
+      final completed =
+          gap?['index'] as int? ?? files.length - unfinished.length;
+      final byCount =
+          gap != null ||
+          (batch && gate != null && bytes >= size) ||
+          (batch && first['sending'] == false && files.length < total);
+      final percent = !byCount && size > 0
+          ? (bytes / size).clamp(0.0, 1.0)
+          : null;
       final direction = first['sending'] == true ? '发往' : '来自';
       final status = active.isEmpty && failed.isNotEmpty
           ? '传输失败'
@@ -303,11 +400,13 @@ class _TransferTasksState extends State<TransferTasks>
           ? '已暂停'
           : active.any((v) => v['state'] == 'paused' || v['remote'] == true)
           ? '部分暂停'
+          : gap != null
+          ? gap['name'] as String
           : speed > 0
           ? '${_bytes(speed)}/s'
           : '准备中';
       final label = batch
-          ? '${first['total']} 个文件 · 已完成 ${files.length - unfinished.length} 项'
+          ? '$total 个文件 · 已完成 $completed 项'
           : first['name'] as String;
       void tap() {
         if (opened != null) {
@@ -373,10 +472,13 @@ class _TransferTasksState extends State<TransferTasks>
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             action(
-                              '${batch ? '全部' : ''}${paused ? '继续' : '暂停'}',
-                              paused ? Colors.teal : Colors.orange.shade800,
-                              () =>
-                                  control(files, paused ? 'running' : 'paused'),
+                              '${batch ? '全部' : ''}${resume ? '继续' : '暂停'}',
+                              blocked
+                                  ? Colors.grey
+                                  : resume ? Colors.teal : Colors.orange.shade800,
+                              blocked
+                                  ? null
+                                  : () => control(files, resume ? 'running' : 'paused'),
                             ),
                             action(
                               batch ? '全部删除' : '删除',
@@ -413,7 +515,9 @@ class _TransferTasksState extends State<TransferTasks>
                             else
                               TransferFileIcon(
                                 sending: first['sending'] == true,
-                                icon: Icons.insert_drive_file_rounded,
+                                icon: gap != null
+                                    ? Icons.hourglass_empty_rounded
+                                    : Icons.insert_drive_file_rounded,
                                 color: scheme.primary,
                               ),
                             const SizedBox(width: 12),
@@ -454,9 +558,13 @@ class _TransferTasksState extends State<TransferTasks>
                         ),
                         const SizedBox(height: 10),
                         LinearProgressIndicator(
-                          value:
-                              percent ??
-                              (active.isEmpty || paused || remote ? 0 : null),
+                          value: byCount && total > 0
+                              ? completed / total
+                              : percent ??
+                                  (active.isEmpty || paused || remote ? 0 : null),
+                          semanticsValue: byCount
+                              ? '已完成 $completed / $total 项'
+                              : null,
                           borderRadius: BorderRadius.circular(8),
                           minHeight: 4,
                           color: active.isEmpty && failed.isNotEmpty
@@ -467,10 +575,16 @@ class _TransferTasksState extends State<TransferTasks>
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          '${_bytes(bytes)} / ${size > 0 ? _bytes(size) : '未知大小'} · $status',
+                          gap != null
+                              ? status
+                              : byCount
+                              ? '已传 ${_bytes(bytes)} · $status'
+                              : '${_bytes(bytes)} / ${size > 0 ? _bytes(size) : '未知大小'} · $status',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
-                        if (note.isNotEmpty && _live(primary)) Text(note),
+                        if (blocked) const Text(_waitForPeer),
+                        if (note.isNotEmpty && note != status && _live(primary))
+                          Text(note),
                         if (fallback.isNotEmpty) Text('回退原因 · $fallback'),
                         if (failed.isNotEmpty) ...[
                           const SizedBox(height: 8),
@@ -511,10 +625,12 @@ class _TransferTasksState extends State<TransferTasks>
     if (detail) {
       return Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: controls,
-          ),
+          if (gapControl != null) _gapHeader(gapControl),
+          if (groups.isNotEmpty || gapControl == null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: controls,
+            ),
           Expanded(
             child: ListView.builder(
               padding: const EdgeInsets.all(16),
@@ -534,7 +650,7 @@ class _TransferTasksState extends State<TransferTasks>
                           ),
                       ],
                     )
-                  : groups.isEmpty
+                  : groups.isEmpty && gapControl == null
                   ? const Center(child: Text('没有进行中的文件'))
                   : const SizedBox.shrink(),
             ),

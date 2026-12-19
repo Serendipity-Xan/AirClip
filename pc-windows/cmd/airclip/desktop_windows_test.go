@@ -80,6 +80,12 @@ func TestDesktopRenderer(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Log(q.Action)
+		if q.Action == "nativeWindow" {
+			if q.Seq != 0 || q.Version == 0 {
+				t.Fatal("invalid native window registration")
+			}
+			continue // one-way notification, never a WebView request
+		}
 		var v any
 		switch q.Action {
 		case "snapshot":

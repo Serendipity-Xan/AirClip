@@ -48,6 +48,7 @@ type View struct {
 	Retryable                           bool
 }
 type Task struct {
+	lan                    *lanControlState
 	v                      View
 	peerID, localID        string
 	groupCommand           string // receiver's latest command, repeated on each poll
@@ -62,6 +63,9 @@ type Task struct {
 	cancel                 context.CancelFunc
 	retry, cleanup         func()
 	retrying               bool
+	onReconnect            func(bool)
+	uploadStarted          chan<- struct{}
+	reconnecting           bool
 }
 
 var registry = struct {
@@ -80,6 +84,10 @@ func Begin(batch string, index, total int, name, peer string, size int64, sendin
 func BeginForPeer(batch string, index, total int, name, peer string, size int64, sending bool, peerID, localID string) *Task {
 	registry.Lock()
 	defer registry.Unlock()
+	return beginLocked(batch, index, total, name, peer, size, sending, peerID, localID)
+}
+
+func beginLocked(batch string, index, total int, name, peer string, size int64, sending bool, peerID, localID string) *Task {
 	active := false
 	for t := range registry.tasks.all {
 		if t.live() {
@@ -119,11 +127,24 @@ func Incoming(m protocol.TransferMeta) *Task {
 }
 
 func (t *Task) live() bool { return t.local == Running || t.local == Paused }
-func (t *Task) signal()    { close(t.changed); t.changed = make(chan struct{}) }
+func (t *Task) signal() {
+	if !t.live() {
+		t.onReconnect = nil
+		t.uploadStarted = nil
+	}
+	close(t.changed)
+	t.changed = make(chan struct{})
+}
 func (t *Task) Route(route string) {
 	registry.Lock()
 	defer registry.Unlock()
 	if t.v.Route != route {
+		if t.v.Route == protocol.ModeLAN && t.lan != nil {
+			t.lan = nil
+		}
+		if route == protocol.ModeLAN && t.lan != nil && t.local == Paused {
+			t.lan.newPause()
+		}
 		t.v.Route, t.v.Note = route, ""
 		t.lastChange = time.Now()
 		t.v.Bytes, t.v.Speed, t.lastBytes, t.lastProgress = 0, 0, 0, time.Now()
@@ -150,7 +171,30 @@ func (t *Task) SetBytes(n int64) {
 	t.position(n)
 }
 
+// NotifyUpload signals the first payload progress (or empty-file receipt).
+// No user callbacks run under the registry lock. One buffered channel per batch.
+func (t *Task) NotifyUpload(ch chan<- struct{}) {
+	registry.Lock()
+	defer registry.Unlock()
+	if t.live() && t.v.Sending {
+		t.uploadStarted = ch
+	}
+}
+
+func (t *Task) signalUpload() {
+	if t.uploadStarted != nil {
+		select {
+		case t.uploadStarted <- struct{}{}:
+		default:
+		}
+		t.uploadStarted = nil
+	}
+}
+
 func (t *Task) position(n int64) {
+	if n > 0 {
+		t.signalUpload()
+	}
 	if n < t.v.Bytes {
 		t.v.Speed, t.lastBytes, t.lastProgress = 0, n, time.Now()
 	}
@@ -185,7 +229,9 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 	}
 	registry.Lock()
 	defer registry.Unlock()
-	if !t.live() {
+	// A confirmed publication wins for this file only. The batch marker
+	// still closes all subsequent admissions, even if the click won first.
+	if !t.live() && !(ok && t.local == Cancelled && !t.v.Sending && t.lan != nil && t.lan.cancelBatch != nil) {
 		return
 	}
 	if !ok {
@@ -197,6 +243,7 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 	// Publish the actual per-item route together with completion. A stream
 	// can end in authorized offline storage. Route() would reset byte counts.
 	if t.v.Sending && receipt.Mode != "" {
+		t.signalUpload()
 		t.v.Route = receipt.Mode
 	}
 	t.local = Done
@@ -264,6 +311,9 @@ func (t *Task) change(state string, remote bool) {
 	if !t.live() {
 		return
 	}
+	if t.lan != nil && !remote && t.v.Route == protocol.ModeLAN && t.lan.localAction(t, state) {
+		return
+	}
 	t.timeSeen = time.Now()
 	if state == Cancelled {
 		t.local = Cancelled
@@ -292,16 +342,18 @@ func (t *Task) change(state string, remote bool) {
 	}
 	t.signal()
 }
-func Control(ids []string, state string) { Apply(ids, state, false) }
-func Apply(ids []string, state string, whole bool) {
+func Control(ids []string, state string) error { return Apply(ids, state, false) }
+func Apply(ids []string, state string, whole bool) error {
 	registry.Lock()
 	defer registry.Unlock()
 	var stamp int64
+	var err error
 	for _, id := range ids {
 		if t := registry.tasks.unique(id); t != nil {
-			t.apply(state, whole, &stamp)
+			err = errors.Join(err, t.apply(state, whole, &stamp))
 		}
 	}
+	return err
 }
 func LastSuccessful() bool {
 	registry.Lock()
@@ -340,10 +392,14 @@ func (t *Task) view() View {
 }
 
 // Control applies only to this instance. A retry can reuse the wire key.
-func (t *Task) Control(state string) {
+func (t *Task) Control(state string) error {
 	registry.Lock()
 	defer registry.Unlock()
+	if err := t.persistLocalGapCancel(state); err != nil {
+		return err
+	}
 	t.change(state, false)
+	return nil
 }
 
 // Release drops retry closures (which can own clipboard bytes) when a native
@@ -379,6 +435,10 @@ func Snapshot() []View {
 
 // Requests run over the same pinned TLS client or authenticated relay as data.
 func (t *Task) remoteGroup(command string) {
+	t.applyRemoteGroup(command, false)
+}
+
+func (t *Task) applyRemoteGroup(command string, confirmedCancel bool) {
 	if !t.v.Sending || !t.live() || !t.current() {
 		return
 	}
@@ -393,6 +453,11 @@ func (t *Task) remoteGroup(command string) {
 	if ver == t.lastGroup {
 		t.groupSource = value == Paused
 		return
+	}
+	// An authenticated, current v1 job can carry the receiver's explicit
+	// group command even if the subsequent receipt query goes offline.
+	if value == Cancelled && confirmedCancel && t.lan != nil && t.lan.batchControl && t.lan.stopSend != nil {
+		t.lan.stopErr = t.lan.stopSend(true)
 	}
 	for other := range registry.tasks.all {
 		if !t.sameBatch(other) || !other.live() || other.lastGroup >= ver {
@@ -418,10 +483,23 @@ func LANControl(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
+	// Once negotiated, an unversioned poll must not bypass the current
+	// identity and permission checks or clear a peer's pause.
+	if t.lan != nil && t.lan.negotiated {
+		w.WriteHeader(409)
+		return
+	}
 	t.change(r.Header.Get("X-AirClip-State"), true)
 	_ = json.NewEncoder(w).Encode(map[string]string{"state": t.local, "group": t.groupCommand})
 }
 func (t *Task) Sync(ctx context.Context, client *http.Client, endpoint, token string) func() {
+	registry.Lock()
+	lan := t.lan
+	enabled := lan != nil && t.v.Sending && t.v.Route == protocol.ModeLAN
+	registry.Unlock()
+	if enabled {
+		return t.syncLAN(ctx, client, endpoint, token, lan)
+	}
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {

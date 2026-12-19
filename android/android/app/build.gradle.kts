@@ -175,6 +175,19 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Kotlin compiles Android unit tests against the Android boot classpath.
+    // Supply JDK HttpServer only to the host-side loopback test compiler.
+    val httpServer = tasks.register<Jar>("prepareTestHttpServer") {
+        val module = File(System.getProperty("java.home"), "jmods/jdk.httpserver.jmod")
+        from(zipTree(module)) {
+            include("classes/com/sun/net/httpserver/**")
+            eachFile { path = path.removePrefix("classes/") }
+            includeEmptyDirs = false
+        }
+        archiveFileName.set("test-httpserver.jar")
+        destinationDirectory.set(layout.buildDirectory.dir("test-libs"))
+    }
+    testCompileOnly(files(httpServer))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

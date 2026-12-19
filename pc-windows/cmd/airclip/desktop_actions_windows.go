@@ -20,28 +20,73 @@ import (
 type objectMap = map[string]any
 
 func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, root, cache string, h *journal, peers func() []protocol.DeviceInfo, refresh func(), send func(config.Config, string, []string), push func(config.Config, string), pair func() string, shutdown func(), online func() bool, outSender *sender.Sender, dropzone func()) func(command) (any, error) {
+	desk.phone.root, desk.phone.cache, desk.phone.history = root, cache, h
 	store.OnChange(desk.phone.changed)
+	desk.phone.serverOnline = online
+	sources := func() []protocol.DeviceInfo {
+		all := peers()
+		if desk.sends == nil || desk.sends.book == nil {
+			return all
+		}
+		// Match the visible list, including known LAN peers between observations.
+		rows, _ := desk.sends.book.list(store.Network(), all)
+		out := make([]protocol.DeviceInfo, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, row.DeviceInfo)
+		}
+		return out
+	}
 	var outgoing outbox
 	return func(q command) (any, error) {
 		if q.Action == "pullPhone" {
-			return desk.phone.start(ctx, store, peers, q)
+			if q.State == "pick" || q.State == "multi" {
+				return desk.phone.selectSource(ctx, store, sources, q)
+			}
+			return desk.phone.start(ctx, store, sources, q)
 		}
 		c := store.Get()
 		dir := receiveDir(root, c)
 		switch q.Action {
 		case "snapshot":
-			rows := desktopDevices(c, peers())
+			all := peers()
+			confirm := false
+			numbers := map[string]int{}
+			if desk.sends != nil && desk.sends.book != nil {
+				var numbered []numberedPeer
+				numbered, confirm = desk.sends.book.list(c, all)
+				all = nil
+				for _, n := range numbered {
+					numbers[n.DeviceID] = n.Number
+					all = append(all, n.DeviceInfo)
+				}
+			}
+			rows := desktopDevices(c, all)
+			desk.phone.annotate(c, all, rows)
+			for i, d := range desktopPeers(c, all) {
+				if reason := desk.phone.sourceBlocked(c, d); reason != "" {
+					rows[i]["pullReason"] = reason
+				}
+			}
+			for _, row := range rows {
+				row["number"] = numbers[row["id"].(string)]
+			}
 			h.Lock()
 			version := h.version
 			h.Unlock()
+			tasks, wait, drafts, preparations, displayBatches := desk.sends.transferDisplay()
+			var received any
+			if desk.received != nil {
+				received = desk.received()
+			}
 			return objectMap{
-				"devices": rows, "target": c.DefaultTargetID, "id": c.DeviceID, "name": c.DeviceName,
-				"sendWait": desk.sends.waiting(), "sendGroup": c.GroupGeneration,
-				"theme": c.Theme, "accent": c.Accent,
-				"phoneGroup": c.GroupGeneration, "phonePull": desk.phone.status(),
+				"confirmTarget": confirm, "canRepair": hasRemovedPeers(c), "listVersion": c.WindowsListVersion, "devices": rows, "target": c.DefaultTargetID, "id": c.DeviceID, "name": c.DeviceName,
+				"lanReceived": received, "lanBatches": desk.sends.deliveries(), "unsent": drafts, "sendWait": wait, "sendPreparations": preparations, "displayBatches": displayBatches, "sendGroup": c.GroupGeneration,
+				"sendNotices": c.SendNotices(), "taskbarScope": c.TaskbarScope, "taskbarColor": c.TaskbarColor,
+				"theme": c.Theme, "accent": c.Accent, "dropPosition": c.DropPosition,
+				"phoneGroup": c.GroupGeneration, "phonePull": desk.phone.status(), "pullSource": c.DefaultPullID,
 				"server": c.ServerURL, "disconnect": c.Disconnect, "online": !c.Disconnect && c.ServerURL != "" && online(),
-				"dir": dir, "configPath": store.Path(), "tasks": transfer.Snapshot(), "page": desk.takePage(), "version": version,
-				"filesKey": c.FilesKey, "clipboardKey": c.ClipboardKey, "dragKey": c.QuickSendHotkey, "dragEnabled": c.HotkeyEnabled,
+				"dir": dir, "configPath": store.Path(), "tasks": tasks, "page": desk.takePage(), "version": version,
+				"filesKey": c.FilesKey, "clipboardKey": c.ClipboardKey, "pullKey": c.PullKey, "hotkeysGlobal": c.HotkeysGlobal, "dragKey": c.QuickSendHotkey, "dragEnabled": c.HotkeyEnabled,
 				"lanOnly": c.SendLANOnly, "atomic": c.BatchMode == config.BatchModeAtomic, "bitmap": c.SingleImageMode == config.SingleImageBitmap,
 				"lanPort": c.LANPort, "cacheDays": c.CacheRetentionDays, "cacheMB": c.CacheMaxMB, "relayThreads": c.RelayMaxThreads,
 			}, nil
@@ -69,7 +114,7 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			return nil, transfer.Resolve(q.ID, q.State)
 		case "control":
 			if q.State == transfer.Running || q.State == transfer.Paused || q.State == transfer.Cancelled {
-				transfer.Apply(q.IDs, q.State, q.Whole)
+				return nil, transfer.Apply(q.IDs, q.State, q.Whole)
 			}
 		case "cancelPhone":
 			if q.Version > 0 {
@@ -77,20 +122,30 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			}
 		case "refresh":
 			go refresh()
-		case "sendChoice":
-			return nil, desk.sends.decide(q.ID, q.Flag)
+		case "checkLAN", "continueLAN", "resumeLAN", "removeLAN":
+			return nil, desk.sends.deliveryAction(ctx, q.ID, q.Action)
+		case "resumeDraft", "discardDraft":
+			return nil, desk.sends.draftAction(ctx, q.ID, q.Action == "resumeDraft")
+		case "useWAN", "sendChoice", "storeWait", "cancelWait":
+			// WebView cards, including stale ones, have no channel authority.
+			return nil, errSendChanged
 		case "drop", "push":
 			auth := store.Network()
-			if q.Version < 0 || uint64(q.Version) != auth.GroupGeneration || q.Value != auth.ServerURL {
+			if q.Version < 0 || !currentPeerChoice(auth, uint64(q.Version), q.PeerVersion, q.ID) || q.Value != auth.ServerURL || (q.ID == "" && q.ListVersion != auth.WindowsListVersion) {
+				return nil, errSendChanged
+			}
+			// Home carries the displayed default to detect stale drops and file
+			// dialogs. It is not an explicit destination like a tray card.
+			if q.ID != auth.DefaultTargetID {
 				return nil, errSendChanged
 			}
 			if q.Action == "push" {
-				go push(auth, q.ID)
+				go push(auth, "")
 			} else {
 				if err := checkClipboardFiles(q.Files); err != nil {
 					return nil, err
 				}
-				go send(auth, q.ID, q.Files)
+				go send(auth, "", q.Files)
 			}
 		case "pair":
 			b, err := qr.EncodePNG(pair(), 320)
@@ -101,8 +156,12 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			return c.Token, nil
 		case "openConfig":
 			return nil, tray.OpenShell(filepath.Dir(store.Path()))
+		case "dropPreview":
+			return desk.dropPreview.apply(store, q)
 		case "dropzone":
-			dropzone()
+			if dropzone != nil {
+				dropzone()
+			}
 		case "limits":
 			if err := setDesktopPreference(store, q); err != nil {
 				return nil, err
@@ -111,22 +170,47 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			if _, err := desk.cache.PruneStaging(limits.CacheRetentionDays, limits.CacheMaxMB, time.Now()); err != nil {
 				return nil, errors.New("设置已保存，临时缓存未能全部清理，请检查目录权限")
 			}
-		case "keys", "toggle", "hide", "appearance":
+		case "shortcutSettings":
+			return nil, desk.saveShortcuts(store, q.Value)
+		case "shortcutCapture":
+			if desk.shortcutCapture == nil {
+				return nil, errors.New("快捷键服务不可用")
+			}
+			return nil, desk.shortcutCapture(q.Flag)
+		case "keys":
+			if desk.shortcutApply != nil {
+				return nil, errors.New("请在快捷键设置中修改")
+			}
+			return nil, setDesktopPreference(store, q)
+		case "dragSettings", "toggle", "hide", "appearance", "taskbarSettings", "sendNoticeSettings":
 			return nil, setDesktopPreference(store, q)
 		case "system":
 			return desktopSystemSettings()
 		case "vps", "pending", "revoke":
 			return desktopRelayAction(ctx, store, &outgoing, outSender, q)
+		case "exitStatus":
+			return desk.sends.exitStatus(), nil
 		case "quit":
+			if shutdown == nil || desk.sends == nil {
+				return nil, errExiting
+			}
+			if err := desk.sends.prepareExit(q.Flag); err != nil {
+				return nil, err
+			}
 			go shutdown()
 		case "open":
 			return nil, openReceiveDir(cache, dir)
+		case "removeDevice":
+			return nil, removeDesktopPeer(store, desk.sends, peers, q)
+		case "findRemoved", "repairDevice":
+			return repairDesktopPeer(ctx, store, q, discoverForRepair)
+		case "defaultPull":
+			return nil, desk.phone.setSource(store, sources, q)
 		case "default":
 			if q.ID == c.DeviceID || c.Hidden(q.ID) {
 				return nil, errors.New("请选择可见的其他设备")
 			}
-			_, e := store.Update(func(v *config.Config) { v.DefaultTargetID = q.ID })
-			return nil, e
+			return nil, updateDesktopPeer(store, q, func(v *config.Config) { v.DefaultTargetID = q.ID })
 		case "device":
 			if q.ID == "" || q.ID == c.DeviceID || q.Mask < 1 || q.Mask > 7 {
 				return nil, errors.New("至少保留一个通道")
@@ -150,7 +234,7 @@ func desktopHandler(ctx context.Context, desk *desktop, store *config.Store, roo
 			if peer.DeviceID == "" {
 				return nil, errors.New("设备已离线")
 			}
-			_, e := store.Update(func(v *config.Config) {
+			e := updateDesktopPeer(store, q, func(v *config.Config) {
 				if v.Aliases == nil {
 					v.Aliases = map[string]string{}
 				}

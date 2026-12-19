@@ -27,6 +27,7 @@ type entry struct {
 	Fallback                                 string `json:",omitempty"`
 	Size                                     int64
 	Sending                                  bool
+	Ordinal                                  int `json:",omitempty"`
 	At                                       time.Time
 }
 type journal struct {
@@ -82,7 +83,17 @@ func (h *journal) add(items ...entry) {
 	}
 }
 func (h *journal) sent(v transfer.View) {
-	h.add(entry{Batch: v.Batch, Name: v.Name, Peer: v.Peer, Route: v.Route, Fallback: v.Fallback, Size: v.Size, Sending: true, At: time.Now()})
+	h.Lock()
+	defer h.Unlock()
+	for _, old := range h.entries {
+		if old.Sending && old.Batch == v.Batch && old.Ordinal == v.Index+1 {
+			return
+		}
+	}
+	h.entries = append(h.entries, entry{Ordinal: v.Index + 1, Batch: v.Batch, Name: v.Name, Peer: v.Peer, Route: v.Route, Fallback: v.Fallback, Size: v.Size, Sending: true, At: time.Now()})
+	if h.save() != nil {
+		log.Print("history: outgoing record could not be saved")
+	}
 }
 func (h *journal) received(ev receiver.DeliveryEvent) {
 	row := entry{Batch: ev.BatchID, Peer: ev.FromDeviceName, Route: ev.Mode, At: time.Now()}

@@ -79,8 +79,8 @@ class ActiveSendTest {
             init -> 200 to """{"ok":true,"mode":"legacy"}"""
             else -> 202 to stored
         } }) { base ->
-            val choice = SendWindow(batch, true, valid::get)
-            assertTrue(choice.choose(true))
+            val choice = SendWindow(batch, SendOption.STORAGE, valid::get)
+            assertTrue(choice.choose(SendOption.STORAGE))
             batch.forEach { assertEquals("offline", send(base, it, choice).mode) }
             assertEquals(listOf(auth, init, push, auth, init, push), requests.map { it.path })
             assertTrue(requests.all { if (it.path == auth) it.storage == "allow" else it.permit == it.index!!.repeat(64) })
@@ -97,8 +97,8 @@ class ActiveSendTest {
     } }) { base ->
         val batch = List(2) { i -> item.copy(batchIndex = i, batchTotal = 2, kind = "file", filename = "$i.bin",
             mimeType = "application/octet-stream", size = 3L + 2 * i, syncSource = "share") }
-        val choice = SendWindow(batch, true, valid::get)
-        assertTrue(choice.choose(true))
+        val choice = SendWindow(batch, SendOption.STORAGE, valid::get)
+        assertTrue(choice.choose(SendOption.STORAGE))
         val receipts = batch.map { req ->
             AirClipNet.streamPushRelaySmart(base, "synthetic", req, { ByteArray(req.size.toInt()).inputStream() },
                 consent = choice) {}
@@ -168,8 +168,8 @@ class ActiveSendTest {
         val data = ByteArray(3 * 1024 * 1024)
         val req = item.copy(kind = "file", size = data.size.toLong())
         val root = "/api/v1/relay/multipart"
-        val choice = SendWindow(listOf(req), true, valid::get)
-        assertTrue(choice.choose(true))
+        val choice = SendWindow(listOf(req), SendOption.STORAGE, valid::get)
+        assertTrue(choice.choose(SendOption.STORAGE))
         loopback({ r -> when (r.path) {
             auth -> 200 to """{"ok":true,"permit":"$ticket"}"""
             init -> 200 to """{"ok":true,"mode":"legacy"}"""
@@ -223,16 +223,75 @@ class ActiveSendTest {
         assertFalse(stale.readyFor("pc", LAN or DIRECT, "old"))
         assertFalse(stale.readyFor("other", LAN or DIRECT))
         assertTrue(stale.readyFor("pc", LAN))
-        assertTrue(stale.copy(vpsFresh = true).readyFor("pc", DIRECT, "old"))
+        assertFalse(stale.copy(vpsFresh = true).readyFor("pc", DIRECT, "old"))
         assertFalse(stale.copy(vpsFresh = true, address = null).readyFor("pc", RELAY))
         assertFalse(stale.copy(vpsFresh = true).readyFor("pc", LAN or RELAY, "old"))
         assertFalse(stale.copy(vpsFresh = true, address = null).readyFor("pc", LAN))
     }
 
+    @Test fun presenceOnlyChangesWhatCanBeOffered() {
+        val peer = DeviceInfo("pc", "PC", "macos", true, emptyList(), "", 0L)
+        val online = AirClipClipboardSync.ResolvedTarget(peer, null, true)
+        val offline = online.copy(device = peer.copy(online = false))
+        for (mask in 0..7) {
+            assertFalse(online.readyFor("pc", mask))
+            assertFalse(offline.readyFor("pc", mask))
+            assertEquals(SendOption.NONE, online.offerFor("other", mask))
+            assertEquals(SendOption.NONE, online.copy(vpsFresh = false).offerFor("pc", mask))
+            assertEquals(SendOption.NONE, offline.copy(vpsFresh = false).offerFor("pc", mask))
+            assertEquals(if (mask and (DIRECT or RELAY) != 0) SendOption.ONLINE else SendOption.NONE,
+                online.offerFor("pc", mask))
+            assertEquals(if (mask and RELAY != 0) SendOption.STORAGE else SendOption.NONE,
+                offline.offerFor("pc", mask))
+        }
+    }
+
+    @Test fun onlineChoiceCannotAuthorizeStorageOrReplay() = loopback({
+        if (it.path == auth) 200 to approved else 202 to stored
+    }) { base ->
+        val choice = SendWindow(listOf(item), SendOption.ONLINE, valid::get)
+        assertFalse(choice.choose(SendOption.STORAGE))
+        assertFalse(choice.permitsBatch(listOf(item)))
+        assertFalse(send(base, choice = choice).ok)
+        assertTrue(requests.isEmpty())
+        assertTrue(choice.choose(SendOption.ONLINE))
+        assertFalse(choice.choose(SendOption.STORAGE))
+        assertTrue(choice.permitsBatch(listOf(item)))
+        assertFalse(choice.permitsBatch(listOf(item.copy(batchId = "new"))))
+        assertEquals("DELIVERY_UNCONFIRMED", send(base, choice = choice).errorCode)
+        assertFalse(choice.permitsBatch(listOf(item)))
+        assertFalse(send(base, choice = choice).ok)
+        assertEquals(listOf(auth, push), requests.map { it.path })
+        assertEquals("online", requests.first().storage)
+        assertEquals(1, opens)
+    }
+
+    @Test fun onlineChoiceRejectsMissingGuaranteeBeforeReading() = loopback({
+        200 to """{"ok":true,"permit":"$ticket"}"""
+    }) { base ->
+        val choice = SendWindow(listOf(item), SendOption.ONLINE, valid::get)
+        assertTrue(choice.choose(SendOption.ONLINE))
+        assertEquals("PERMIT_REQUIRED", send(base, choice = choice).errorCode)
+        assertEquals(listOf(auth), requests.map { it.path })
+        assertEquals("online", requests.single().storage)
+        assertEquals(0, opens)
+    }
+
+    @Test fun onlyPreTransferFailuresCanFallBack() {
+        val setup = AirClipP2P.BatchSendResult(false, 0, 0, errorCode = "P2P_PUNCH_TIMEOUT")
+        assertTrue(setup.canTryOnlineRelay())
+        assertFalse(setup.copy(completedCount = 1).canTryOnlineRelay())
+        assertFalse(setup.copy(bytesTransferred = 1).canTryOnlineRelay())
+        assertFalse(setup.copy(targetOffline = true).canTryOnlineRelay())
+        for (code in listOf("P2P_TRANSFER_ERROR", "TARGET_OFFLINE", "ROUTE_DISABLED", "UNKNOWN")) {
+            assertFalse(setup.copy(errorCode = code).canTryOnlineRelay())
+        }
+    }
+
     @Test fun appendAndDuplicateInvalidateStorageChoice() {
         val batch = mutableListOf(item)
-        val window = SendWindow(batch, true, valid::get)
-        assertTrue(window.choose(true))
+        val window = SendWindow(batch, SendOption.STORAGE, valid::get)
+        assertTrue(window.choose(SendOption.STORAGE))
         assertTrue(window.claim(item))
         assertFalse(window.claim(item))
         batch.add(item.copy(batchIndex = 1, batchTotal = 2))
@@ -241,32 +300,48 @@ class ActiveSendTest {
         assertFalse(window.permits(item))
     }
 
-    @Test fun directHandoffKeepsOriginalDeadline() {
-        var now = 14_990L
-        val window = SendWindow(listOf(item), true, valid::get, 15_000L) { now }
-        assertTrue(window.waiting())
-        now += 10L
-        assertFalse(window.choose(true))
+    @Test fun lanOnlyNeverWaitsOrOffersStorage() {
+        val peer = DeviceInfo("pc", "PC", "windows", false, emptyList(), "", 0L)
+        val unknown = AirClipClipboardSync.ResolvedTarget(peer, null, false)
+        val window = SendWindow(listOf(item), unknown.offerFor("pc", LAN), valid::get)
+        assertFalse(window.waiting())
+        assertFalse(window.choose(SendOption.STORAGE))
         assertFalse(window.permits(item))
     }
 
-    @Test fun deadlineCancellationAndRevocationAreFinal() {
-        var clock = 0L
-        fun window(canStore: Boolean = true) = SendWindow(listOf(item), canStore, valid::get) { clock }
+    @Test fun longOnlineWaitNeverGrantsOrCarriesAuthorization() {
+        val peer = DeviceInfo("pc", "PC", "macos", true, emptyList(), "", 0L)
+        val online = AirClipClipboardSync.ResolvedTarget(peer, null, true)
+        val choice = SendWindow(listOf(item), SendOption.ONLINE, valid::get)
+        repeat(100) { assertTrue(choice.waiting()) }
+        assertFalse(choice.permits(item))
+        assertTrue(online.copy(address = "lan").readyFor("pc", LAN))
+        assertTrue(choice.choose(SendOption.ONLINE))
+        val next = item.copy(batchId = "next")
+        assertFalse(choice.permits(next))
+        val second = SendWindow(listOf(next), SendOption.ONLINE, valid::get)
+        assertFalse(second.permits(next))
+        valid.set(false)
+        assertFalse(second.waiting())
+        assertFalse(choice.permits(item))
+    }
+
+    @Test fun noImplicitDeadlineAndCancellationAndRevocationAreFinal() {
+        fun window(option: SendOption = SendOption.STORAGE) = SendWindow(listOf(item), option, valid::get)
         val waiting = window()
-        assertFalse(waiting.permits(item))
-        clock = 14_999
-        assertTrue(waiting.waiting())
-        clock++
-        assertFalse(waiting.choose(true))
+        repeat(100) {
+            assertTrue(waiting.waiting())
+            assertFalse(waiting.permits(item))
+        }
+        assertTrue(waiting.choose(SendOption.STORAGE))
         assertFalse(waiting.waiting())
-        val direct = window(false)
-        assertFalse(direct.choose(true))
+        val direct = window(SendOption.NONE)
+        assertFalse(direct.choose(SendOption.STORAGE))
         val cancelled = window()
-        assertTrue(cancelled.choose(false))
-        assertFalse(cancelled.choose(true))
+        assertTrue(cancelled.choose(SendOption.NONE))
+        assertFalse(cancelled.choose(SendOption.STORAGE))
         val granted = window()
-        assertTrue(granted.choose(true))
+        assertTrue(granted.choose(SendOption.STORAGE))
         assertTrue(granted.permits(item))
         assertFalse(granted.permits(item.copy(filename = "new.txt")))
         assertFalse(granted.permits(item.copy(toDeviceId = "other")))

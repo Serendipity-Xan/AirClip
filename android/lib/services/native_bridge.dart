@@ -4,6 +4,32 @@ import 'package:flutter/services.dart';
 
 import '../models/airclip_models.dart';
 
+/// [active] describes the local foreground service, not peer connectivity.
+typedef BackgroundOnlineState = ({bool enabled, bool active, String message});
+
+typedef LanReceiveSummary = ({
+  String key,
+  String historyId,
+  int failed,
+  String reason,
+  int total,
+  int saved,
+  int pending,
+  bool cancelled,
+  bool unconfirmed,
+});
+
+typedef LanOutboxCard = ({
+  String id,
+  String title,
+  List<String> items,
+  bool canResume,
+  bool hasPartial,
+  String hint,
+});
+
+enum LanOutboxAction { check, resume, resumePartial, remove }
+
 class NativeBridge {
   NativeBridge._();
 
@@ -53,6 +79,83 @@ class NativeBridge {
     );
   }
 
+  static Future<List<LanReceiveSummary>> lanReceiveSummaries() async {
+    final rows = await _method.invokeListMethod<Object?>('lanReceiveSummaries');
+    final summaries = <LanReceiveSummary>[];
+    final shortKey = RegExp(r'^[0-9a-f]{12}$');
+    final identity = RegExp(r'^[0-9a-f]{64}$');
+    final seen = <String>{};
+    for (final row in (rows ?? const []).take(20)) {
+      if (row is! Map<Object?, Object?>) continue;
+      if (row case {
+        'key': String key,
+        'total': int total,
+        'saved': int saved,
+        'pending': int pending,
+        'cancelled': bool cancelled,
+        'unconfirmed': bool unconfirmed,
+      } when shortKey.hasMatch(key) && total > 0 && saved >= 0 &&
+          saved < total && pending >= 0 && pending <= total - saved) {
+        final historyId = row['history_id'];
+        final failed = row['failed'] ?? 0;
+        final reason = row['reason'] ?? '';
+        if (failed is! int || failed < 0 || failed > total - saved - pending ||
+            saved + pending + failed == 0 || reason is! String ||
+            (failed > 0 && reason.isEmpty) || historyId is! String ||
+            !identity.hasMatch(historyId) || !seen.add(historyId)) {
+          continue;
+        }
+        summaries.add((
+          key: key,
+          historyId: historyId,
+          failed: failed,
+          reason: reason,
+          total: total,
+          saved: saved,
+          pending: pending,
+          cancelled: cancelled,
+          unconfirmed: unconfirmed,
+        ));
+      }
+    }
+    return summaries;
+  }
+
+  static Future<List<LanOutboxCard>> lanOutboxCards() async {
+    final rows = await _method.invokeListMethod<Object?>('lanOutboxCards');
+    final cards = <LanOutboxCard>[];
+    final ids = <String>{};
+    for (final row in rows ?? const []) {
+      if (row case {
+        'id': String id,
+        'title': String title,
+        'items': List<Object?> items,
+      } when id.isNotEmpty && title.isNotEmpty && items.isNotEmpty && ids.add(id)) {
+        cards.add((
+          id: id,
+          title: title,
+          items: List<String>.from(items),
+          canResume: row['canResume'] == true,
+          hasPartial: row['hasPartial'] == true,
+          hint: row['hint'] as String? ?? '',
+        ));
+      } else {
+        throw const FormatException('无法识别局域网发送记录');
+      }
+    }
+    return cards;
+  }
+
+  static Future<String> lanOutboxAction(String id, LanOutboxAction action) async {
+    final message = await _method.invokeMethod<String>('lanOutboxAction', {
+      'id': id,
+      'action': action.name,
+    });
+    return (message == null || message.trim().isEmpty)
+        ? '操作结果不明，请先核对，不要重复发送'
+        : message;
+  }
+
   static Future<AirClipConfig> getConfig() async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>('getConfig');
     if (res == null) return AirClipConfig.empty();
@@ -96,6 +199,25 @@ class NativeBridge {
     );
   }
 
+  static Future<BackgroundOnlineState> getBackgroundOnline() async =>
+      _backgroundOnlineState(await _method.invokeMethod('getBackgroundOnline'));
+
+  static Future<BackgroundOnlineState> setBackgroundOnline(bool enabled) async =>
+      _backgroundOnlineState(
+        await _method.invokeMethod('setBackgroundOnline', {'enabled': enabled}),
+      );
+
+  static BackgroundOnlineState _backgroundOnlineState(Object? result) {
+    if (result case {
+      'enabled': bool enabled,
+      'active': bool active,
+      'message': String message,
+    }) {
+      return (enabled: enabled, active: active, message: message.trim());
+    }
+    throw const FormatException('无法识别后台服务状态');
+  }
+
   static Future<bool> setExcludeFromRecents(bool enabled) async {
     final res = await _method.invokeMethod<bool>('setExcludeFromRecents', {
       'enabled': enabled,
@@ -137,8 +259,25 @@ class NativeBridge {
         .toList();
   }
 
-  static Future<void> clearHistory() async {
-    await _method.invokeMethod<void>('clearHistory');
+  static Future<void> removeHistory({
+    required bool received,
+    required List<String> records,
+    required List<String> batches,
+  }) async {
+    final removed = await _method.invokeMethod<bool>('removeHistory', {
+      'received': received,
+      'records': records,
+      'batches': batches,
+    });
+    if (removed != true) throw StateError('移除记录失败');
+  }
+
+  static Future<String?> checkSendTargets() async {
+    try {
+      return await _method.invokeMethod<String>('checkSendTargets');
+    } on PlatformException {
+      return '无法确认设备状态，请重新选择';
+    }
   }
 
   static Future<Map<Object?, Object?>> sendText(
@@ -163,32 +302,76 @@ class NativeBridge {
     return ReceiverState.fromMap(res);
   }
 
-  static Future<ClipboardActionResult> pullClipboardFromPc({
-    String? targetDeviceId,
+  static Future<void> cancelClipboardPull() async {
+    try {
+      await _method.invokeMethod<void>('cancelClipboardPull');
+    } on MissingPluginException {
+      // Older hosts have no pending consent to discard.
+    } on PlatformException {
+      // The native consent deadline still applies if the channel closes.
+    }
+  }
+
+  static Map<String, Object?> _pullBinding(DeviceInfo peer) => {
+    'lan_cert_fp': peer.lanCertFp,
+    'epoch': peer.pullEpoch,
+    'revision': peer.pullRevision,
+  };
+
+  static Future<bool> setDefaultPullSource(DeviceInfo peer, bool enabled) async =>
+      await _method.invokeMethod<bool>('setDefaultPullSource', {
+        'target_device_id': peer.deviceId,
+        ..._pullBinding(peer),
+        'enabled': enabled,
+      }) == true;
+
+  static Future<String> checkPullSources() async =>
+      await _method.invokeMethod<String>('checkPullSources') ?? '无法确认设备状态，本次未拉取';
+
+  static Future<ClipboardActionResult> pullClipboard({
+    required String targetDeviceId,
+    DeviceInfo? source,
+    bool automatic = false,
+    bool allowWan = false,
   }) async {
+    if (targetDeviceId.isEmpty || targetDeviceId != targetDeviceId.trim() ||
+        source != null && source.deviceId != targetDeviceId) {
+      throw ArgumentError('请选择剪贴板来源设备');
+    }
+    // Preserve the Android channel name for all source platforms.
     final res = await _method
         .invokeMethod<Map<Object?, Object?>>('pullClipboardFromPc', {
-          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-            'target_device_id': targetDeviceId,
+          'target_device_id': targetDeviceId,
+          if (source != null) ..._pullBinding(source),
+          if (automatic) 'automatic': true,
+          if (allowWan) 'allow_wan': true,
         });
     if (res == null) {
       return const ClipboardActionResult(
         ok: false,
         direction: 'pull',
         kind: 'error',
-        message: '获取电脑剪贴板失败',
+        message: '拉取剪贴板失败',
         error: '无法调用原生传输引擎',
       );
     }
     return ClipboardActionResult.fromMap(res);
   }
 
+  static Map<String, Object?> _sendBinding(DeviceInfo peer) => {
+    'send_fp': peer.lanCertFp,
+    'send_epoch': peer.pullEpoch,
+    'send_revision': peer.pullRevision,
+  };
+
   static Future<ClipboardActionResult> pushClipboardToPc({
+    DeviceInfo? target,
     String? text,
     String? targetDeviceId,
   }) async {
     final res = await _method
         .invokeMethod<Map<Object?, Object?>>('pushClipboardToPc', {
+          if (target != null) ..._sendBinding(target),
           if (text != null) 'text': text,
           if (targetDeviceId != null && targetDeviceId.isNotEmpty)
             'target_device_id': targetDeviceId,
@@ -296,10 +479,12 @@ class NativeBridge {
   }
 
   static Future<Map<Object?, Object?>> pickMediaAndSend({
+    DeviceInfo? target,
     String? targetDeviceId,
   }) async {
     final res = await _method
         .invokeMethod<Map<Object?, Object?>>('pickMediaAndSend', {
+          if (target != null) ..._sendBinding(target),
           if (targetDeviceId != null && targetDeviceId.isNotEmpty)
             'target_device_id': targetDeviceId,
         });
@@ -307,10 +492,12 @@ class NativeBridge {
   }
 
   static Future<Map<Object?, Object?>> pickFilesAndSend({
+    DeviceInfo? target,
     String? targetDeviceId,
   }) async {
     final res = await _method
         .invokeMethod<Map<Object?, Object?>>('pickFilesAndSend', {
+          if (target != null) ..._sendBinding(target),
           if (targetDeviceId != null && targetDeviceId.isNotEmpty)
             'target_device_id': targetDeviceId,
         });
@@ -385,10 +572,12 @@ class NativeBridge {
 
   static Future<Map<Object?, Object?>> sendMediaUris(
     List<String> uris, {
+    DeviceInfo? target,
     String? targetDeviceId,
   }) async {
     final res = await _method
         .invokeMethod<Map<Object?, Object?>>('sendMediaUris', {
+          if (target != null) ..._sendBinding(target),
           'uris': uris,
           if (targetDeviceId != null && targetDeviceId.isNotEmpty)
             'target_device_id': targetDeviceId,

@@ -29,42 +29,70 @@ var (
 // Only this summary goes to the desktop. The paths and captured clipboard
 // stay in the tray. Every replacement selection gets a new decision ID.
 type sendOffer struct {
-	ID, Target, Summary string
-	CanStore            bool
-	Seconds             int
+	ID, DisplayID, Target, Summary string
+	CanStore, CanWAN, Online       bool
+	WANMask                        int
+	Seconds                        int // legacy wire field, always zero
+	Detail, Reason                 string
 }
 
 type windowsSends struct {
-	store    *config.Store
-	status   func() relay.Status
-	local    func() []protocol.DeviceInfo
-	discover func(context.Context, config.Config) []protocol.DeviceInfo
-	show     func()
-	stun     []string
-	loopback bool
-	mu       sync.Mutex
-	seq      uint64
-	pending  *sendSelection
-	active   map[*sendSelection]context.CancelCauseFunc
+	notices        *sendNoticeHub
+	ledger         *deliveryShelf
+	drafts         *draftShelf
+	restoring      string
+	notify         func(string, string)
+	book           *peerBook
+	pick           func(string, []pickerRow, bool) (string, bool)
+	store          *config.Store
+	status         func() relay.Status
+	local          func() []protocol.DeviceInfo
+	discover       func(context.Context, config.Config) []protocol.DeviceInfo
+	stun           []string
+	loopback       bool
+	setupTimeout   time.Duration
+	prompt         func(*windowsSends, *sendSelection) error
+	noOnline       func()
+	verifyServer   func(context.Context, config.Config, string, bool) (protocol.ServerConfigResponse, error)
+	mu             sync.Mutex
+	exiting        bool
+	seq            uint64
+	pending        *sendSelection
+	active         map[*sendSelection]context.CancelCauseFunc
+	displayBatches map[string]string // actual tracked batch -> local-only display identity
 }
 
 type sendSelection struct {
+	notice   *sendAttempt
+	noticeID string
 	auth     config.Config
 	peer     string
 	content  clipboard.Content
 	approved []os.FileInfo
 	deadline time.Time
+	expires  time.Time
+	draftID  string
 	// Protected by windowsSends.mu. Direct handoff owns an immutable batch.
-	offer   sendOffer
-	handoff bool
-	stop    context.CancelFunc
-	choice  chan bool
+	offer        sendOffer
+	displayID    string
+	exitDraft    string // temporary owner during a multi-record exit checkpoint
+	draftable    bool   // under q.mu, between admission and exclusive handoff
+	displayPhase string // non-actionable preparation only; guarded by q.mu
+
+	pin           string // authenticated identity frozen for this selection
+	first         *sendProbe
+	discovered    []protocol.DeviceInfo
+	promptDone    chan struct{}
+	closeOnce     sync.Once
+	uploadStarted chan struct{}
+	stop          context.CancelFunc
+	choice        chan int
 }
 
 func (w *sendSelection) valid(c config.Config) bool {
 	return c.Token != "" && c.Token == w.auth.Token && c.DeviceID == w.auth.DeviceID && c.GroupGeneration == w.auth.GroupGeneration &&
-		c.ServerURL == w.auth.ServerURL && c.Disconnect == w.auth.Disconnect && !c.Hidden(w.peer) && c.Routes[w.peer].Conflict == 0 &&
-		c.Allowed(w.peer) != 0 && c.Allowed(w.peer) == w.auth.Allowed(w.peer)
+		c.ServerURL == w.auth.ServerURL && c.Disconnect == w.auth.Disconnect && !c.Hidden(w.peer) && !c.WindowsRemoved(w.peer) && c.Routes[w.peer].Conflict == 0 &&
+		c.SameRoutePeer(w.auth, w.peer) && c.Allowed(w.peer) != 0 && c.Allowed(w.peer) == w.auth.Allowed(w.peer)
 }
 
 func (w *sendSelection) summary() string {
@@ -84,34 +112,62 @@ func (q *windowsSends) waiting() *sendOffer {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.waitingLocked()
+}
+
+func (q *windowsSends) waitingLocked() *sendOffer {
 	w := q.pending
-	if w == nil || w.offer.ID == "" || !time.Now().Before(w.deadline) {
+	if w == nil || w.offer.ID == "" || w.expired() {
 		return nil
 	}
 	o := w.offer
-	o.Seconds = int((time.Until(w.deadline) + time.Second - 1) / time.Second)
 	return &o
 }
 
 // The click, expiry, append and route selection compete for the same slot.
 // Cancel the probe only. The transfer itself keeps the caller's context.
 func (q *windowsSends) decide(id string, store bool) error {
+	if store {
+		return q.chooseRoute(id, explicitStorage)
+	}
+	return q.chooseRoute(id, 0)
+}
+
+func onlinePeer(st relay.Status, id string) bool {
+	return st.Connected && slices.ContainsFunc(st.Devices, func(d protocol.DeviceInfo) bool { return d.DeviceID == id && d.Online })
+}
+func (w *sendSelection) expired() bool {
+	now := time.Now()
+	return (!w.deadline.IsZero() && !now.Before(w.deadline)) || (!w.expires.IsZero() && !now.Before(w.expires))
+}
+func (q *windowsSends) chooseRoute(id string, route int) error {
 	if q == nil {
 		return errSendChanged
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	w := q.pending
-	if w == nil || id == "" || w.offer.ID != id || !time.Now().Before(w.deadline) || store && !w.offer.CanStore {
+	if w == nil || id == "" || w.offer.ID != id || w.expired() || route == explicitStorage && !w.offer.CanStore || route == explicitWAN && !w.offer.CanWAN || route != 0 && route != explicitStorage && route != explicitWAN {
 		return errSendChanged
 	}
-	if store && (!w.valid(q.store.Network()) || !knownSendPeer(q.status(), w.peer)) {
+	st := q.status()
+	if route != 0 && !w.valid(q.store.Network()) {
 		q.pending = nil
 		w.stop()
 		return errSendChanged
 	}
+	if route != 0 && (!knownSendPeer(st, w.peer) || onlinePeer(st, w.peer) != (route == explicitWAN)) {
+		q.disableOfferLocked(w, errSendUnknown)
+		return errSendChanged
+	}
 	q.pending = nil
-	w.choice <- store
+	if route == 0 {
+		w.draftable = false
+		w.displayPhase = ""
+	} else {
+		w.displayPhase = "正在建立传输"
+	}
+	w.choice <- route
 	w.stop()
 	return nil
 }
@@ -128,6 +184,7 @@ func (q *windowsSends) changed(c config.Config) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.ledger.changed(c)
 	for w, cancel := range q.active {
 		if !w.valid(c) {
 			cancel(errSendChanged)
@@ -142,17 +199,28 @@ func (q *windowsSends) changed(c config.Config) {
 func (q *windowsSends) begin(w *sendSelection) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.exiting {
+		return errExiting
+	}
 	c := q.store.Network()
+	if c.Routes[w.peer].Conflict != 0 || c.Allowed(w.peer) == 0 {
+		return errSendPermission
+	}
 	if !w.valid(c) {
 		return errSendChanged
 	}
+	if q.restoring != "" && q.restoring != w.draftID {
+		return errors.New("正在核对未发送任务，请稍候")
+	}
 	// Expansion may finish after a newer selection has already started waiting.
-	now := time.Now()
-	if !now.Before(w.deadline) {
+	if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
 		return context.DeadlineExceeded
 	}
-	if old := q.pending; old != nil && now.Before(old.deadline) && old.valid(c) {
-		if old.peer != w.peer || old.handoff || w.handoff || old.content.Kind != clipboard.ContentFiles || w.content.Kind != clipboard.ContentFiles {
+	if w.expired() {
+		return errDraftUnavailable
+	}
+	if old := q.pending; old != nil && !old.expired() && old.valid(c) {
+		if old.draftID != "" || w.draftID != "" || old.peer != w.peer || old.content.Kind != clipboard.ContentFiles || w.content.Kind != clipboard.ContentFiles {
 			return errors.New("请先完成或取消当前发送等待")
 		}
 		files := slices.Clone(old.content.Files)
@@ -171,31 +239,48 @@ func (q *windowsSends) begin(w *sendSelection) error {
 		if len(files) == len(old.content.Files) {
 			return errSendMerged
 		}
-		if !time.Now().Before(w.deadline) {
+		if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
 			return context.DeadlineExceeded
 		}
 		w.content.Files, w.approved = files, approved
+		w.displayID = old.displayID
+		if w.notice != nil {
+			w.notice.total = len(files)
+		}
+		old.draftable = false
+		old.displayPhase = ""
 		old.stop()
 	}
+	if w.displayID == "" {
+		id, err := newDisplayID()
+		if err != nil {
+			return err
+		}
+		w.displayID = id
+	}
+	w.deadline = time.Time{} // The legacy admission deadline cannot time out consent.
+	w.draftable = true
+	w.displayPhase = "正在探测局域网"
 	q.pending = w
 	return nil
 }
 
+// A change in meaning always rotates the decision ID, even for the same peer.
 func (q *windowsSends) publish(w *sendSelection, p protocol.DeviceInfo, canStore bool) {
 	q.mu.Lock()
-	if q.pending != w {
-		q.mu.Unlock()
+	defer q.mu.Unlock()
+	if q.pending != w || w.expired() {
 		return
 	}
-	first := w.offer.ID == ""
 	target := p.DisplayName() + " · " + protocol.IDHint(w.peer)
-	if first || w.offer.CanStore != canStore || w.offer.Target != target {
-		q.seq++
-		w.offer = sendOffer{ID: strconv.FormatUint(q.seq, 10), Target: target, Summary: w.summary(), CanStore: canStore}
+	wan := w.auth.Allowed(w.peer) & (config.Direct | config.Relay)
+	canStore = canStore && !p.Online && wan&config.Relay != 0
+	if !canStore && (!p.Online || wan == 0) {
+		return
 	}
-	q.mu.Unlock()
-	if first && q.show != nil {
-		q.show()
+	if w.offer.ID == "" || w.offer.Reason != "" || w.offer.Online != p.Online || w.offer.CanStore != canStore || w.offer.Target != target {
+		q.seq++
+		w.offer = sendOffer{ID: strconv.FormatUint(q.seq, 10), DisplayID: w.displayID, Target: target, Summary: w.summary(), Detail: w.detail(), CanStore: canStore, Online: p.Online, CanWAN: p.Online, WANMask: wan}
 	}
 }
 
@@ -209,12 +294,18 @@ func (q *windowsSends) probe(ctx context.Context, w *sendSelection) (protocol.De
 	mask := c.Allowed(w.peer)
 	var local []protocol.DeviceInfo
 	if mask&config.Local != 0 {
-		if q.discover != nil {
+		if w.discovered != nil {
+			local = w.discovered
+		} else if q.discover != nil {
 			local = q.discover(ctx, c)
 		}
-		if q.local != nil && !slices.ContainsFunc(local, func(d protocol.DeviceInfo) bool { return d.DeviceID == w.peer }) {
-			local = q.local()
-		}
+	}
+	if q.local != nil {
+		local = append(slices.Clone(q.local()), local...)
+	}
+	w.discovered = local
+	if mask&config.Local == 0 {
+		local = nil
 	}
 	st := q.status()
 	p := protocol.DeviceInfo{DeviceID: w.peer, Name: c.Routes[w.peer].Name}
@@ -227,10 +318,13 @@ func (q *windowsSends) probe(ctx context.Context, w *sendSelection) (protocol.De
 	if alias := c.Aliases[w.peer]; alias != "" {
 		p.Name = alias
 	}
-	p.Online = p.Online && st.Connected
+	p.Online = p.Online && st.Connected && c.ServerURL != "" && !c.Disconnect
 	p.LANOnly = false
 	if mask&config.Local != 0 {
 		r := c.Routes[w.peer]
+		if r.Fingerprint != "" && p.LANCertFP != "" && !strings.EqualFold(r.Fingerprint, p.LANCertFP) {
+			return protocol.DeviceInfo{}, 0
+		}
 		if r.Address != "" {
 			p.LANAddrs = append(slices.Clone(p.LANAddrs), r.Address)
 			p.LANCertFP = r.Fingerprint
@@ -238,76 +332,86 @@ func (q *windowsSends) probe(ctx context.Context, w *sendSelection) (protocol.De
 		if ctx.Err() != nil || !w.valid(q.store.Network()) {
 			return p, 0
 		}
-		if sender.New(func() config.Config { return c }).LANReachable(ctx, p) {
+		if w.pin != "" && p.LANCertFP != "" && !strings.EqualFold(w.pin, p.LANCertFP) {
+			return protocol.DeviceInfo{}, 0
+		}
+		if w.pin == "" && p.LANCertFP != "" {
+			w.pin = p.LANCertFP
+		}
+		p.LANOnly = true
+		if !w.valid(q.store.Network()) || ctx.Err() != nil || p.DeviceID != w.peer {
+			return protocol.DeviceInfo{}, 0
+		}
+		if sender.New(func() config.Config { return c }).RecheckLAN(ctx, p) != "" && ctx.Err() == nil && w.valid(q.store.Network()) {
 			return p, config.Local
 		}
 	}
-	if p.Online && mask&config.Direct != 0 {
-		return p, config.Direct
-	}
-	// An online-only permit is reserved for an explicit reverse pull.
-	// Active sends wait for direct connectivity or the user's batch choice.
-	q.publish(w, p, knownSendPeer(st, w.peer) && mask&config.Relay != 0)
+	p.LANOnly = false
 	return p, 0
 }
 
 const explicitStorage = 8
+const explicitWAN = 16
 
-func (q *windowsSends) waitRoute(ctx context.Context, w *sendSelection, p protocol.DeviceInfo) (protocol.DeviceInfo, int, error) {
-	probe, stop := context.WithDeadline(ctx, w.deadline)
+func (q *windowsSends) waitRoute(ctx context.Context, w *sendSelection, p protocol.DeviceInfo) (_ protocol.DeviceInfo, selectedRoute int, routeErr error) {
+	probe, stop := context.WithCancel(ctx)
 	defer stop()
 	w.stop = stop
-	w.choice = make(chan bool, 1)
+	w.choice = make(chan int, 1)
 	if err := q.begin(w); err != nil {
 		return p, 0, err
 	}
-	var route int
-	for probe.Err() == nil && w.valid(q.store.Network()) {
-		if w.handoff {
-			if !knownSendPeer(q.status(), w.peer) {
-				break
-			}
-			q.publish(w, p, true)
-		} else {
-			p, route = q.probe(probe, w)
-			if route != 0 {
-				break
-			}
-		}
-		select {
-		case <-probe.Done():
-		case <-time.After(350 * time.Millisecond):
-		}
-	}
+	p, route, checkErr := q.checkSend(probe, w)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer func() {
+		if routeErr == nil && selectedRoute != 0 {
+			w.displayPhase = "正在建立传输"
+		} else {
+			w.draftable = false
+			w.displayPhase = ""
+		}
+	}()
 	if q.pending == w {
 		q.pending = nil
 	}
 	if ctx.Err() != nil {
 		return p, 0, context.Cause(ctx)
 	}
-	if !time.Now().Before(w.deadline) {
-		return p, 0, context.DeadlineExceeded
-	}
+	// A click and local recovery can finish together. Only the owner of
+	// q.pending may commit a route, and a consumed click takes precedence.
 	if !w.valid(q.store.Network()) {
 		return p, 0, errSendChanged
 	}
 	select {
-	case allow := <-w.choice:
-		if !allow {
+	case choice := <-w.choice:
+		if choice == 0 {
 			return p, 0, context.Canceled
 		}
-		if !knownSendPeer(q.status(), w.peer) {
+		st := q.status()
+		if !knownSendPeer(st, w.peer) || onlinePeer(st, w.peer) != (choice == explicitWAN) {
 			return p, 0, errSendChanged
 		}
 		// A concurrent discovery may have been cancelled halfway through.
 		p.DeviceID = w.peer
 		p.LANOnly = false
+		p.Online = choice == explicitWAN
+		if p.Online {
+			if w.auth.Allowed(w.peer)&config.Direct != 0 {
+				return p, config.Direct, nil
+			}
+			return p, config.Relay, nil
+		}
 		return p, explicitStorage, nil
 	default:
 		if probe.Err() != nil {
 			return p, 0, errSendMerged
+		}
+		if checkErr != nil {
+			return p, 0, checkErr
+		}
+		if w.expired() {
+			return p, 0, errDraftUnavailable
 		}
 		if route == 0 {
 			return p, 0, errSendChanged
@@ -316,28 +420,28 @@ func (q *windowsSends) waitRoute(ctx context.Context, w *sendSelection, p protoc
 	}
 }
 
-func (q *windowsSends) send(ctx context.Context, c config.Config, id string, content clipboard.Content, deadline time.Time) (sender.PushResult, error) {
-	if id == "" {
-		id = c.DefaultTargetID
+func (q *windowsSends) send(ctx context.Context, c config.Config, id string, content clipboard.Content, deadline time.Time) (result sender.PushResult, retErr error) {
+	admitted := false
+	defer func() {
+		if !admitted {
+			q.noticeError(retErr)
+		}
+	}()
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return sender.PushResult{}, context.DeadlineExceeded
 	}
+	w := &sendSelection{auth: c, peer: id, content: content}
 	if id == "" {
-		var local []protocol.DeviceInfo
-		if q.local != nil {
-			local = q.local()
+		var err error
+		id, err = q.selectSend(ctx, c, false, w)
+		if err != nil {
+			return sender.PushResult{}, err
 		}
-		if len(local) == 0 && q.discover != nil {
-			local = q.discover(ctx, c)
-		}
-		peer, ok := chooseTarget(c, q.status().Devices, local, "")
-		if !ok {
-			return sender.PushResult{}, errors.New(targetHint(c, ""))
-		}
-		id = peer.DeviceID
+		w.peer = id
 	}
 	if id == c.DeviceID || strings.TrimSpace(id) != id || id == "" {
 		return sender.PushResult{}, errSendChanged
 	}
-	w := &sendSelection{auth: c, peer: id, content: content, deadline: deadline}
 	switch content.Kind {
 	case clipboard.ContentFiles:
 		files, err := sender.ExpandFilePaths(content.Files)
@@ -349,12 +453,38 @@ func (q *windowsSends) send(ctx context.Context, c config.Config, id string, con
 			return sender.PushResult{}, err
 		}
 		w.content.Files = files
-	case clipboard.ContentText, clipboard.ContentImage:
+	case clipboard.ContentImage:
+		w.content.PNGBytes = slices.Clone(content.PNGBytes)
+	case clipboard.ContentText:
 	default:
 		return sender.PushResult{}, errors.New("剪贴板中没有可发送的内容")
 	}
+	admitted = true
+	return q.dispatch(ctx, w)
+}
+
+func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result sender.PushResult, retErr error) {
+	c, id := w.auth, w.peer
+	w.notice = q.notices.begin(c, id, w.content, w.noticeID, w.draftID != "")
+	defer func() {
+		if errors.Is(retErr, errSendOffline) || errors.Is(retErr, errSendChanged) && !w.valid(q.store.Network()) {
+			// A revoked identity may no longer own a clickable notice.
+			q.noticeError(retErr)
+		} else if w.notice != nil {
+			w.notice.finish(retErr)
+		} else if q.notify != nil {
+			q.noticeError(retErr)
+		}
+	}()
+	w.promptDone = make(chan struct{})
+	defer w.closePrompt()
 	ctx, cancel := context.WithCancelCause(ctx)
 	q.mu.Lock()
+	if q.exiting {
+		q.mu.Unlock()
+		cancel(nil)
+		return sender.PushResult{}, errExiting
+	}
 	if q.active == nil {
 		q.active = make(map[*sendSelection]context.CancelCauseFunc)
 	}
@@ -368,7 +498,89 @@ func (q *windowsSends) send(ctx context.Context, c config.Config, id string, con
 	}()
 	p, route, err := q.waitRoute(ctx, w, protocol.DeviceInfo{DeviceID: id})
 	if err != nil {
+		if w.draftID != "" && errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			if e := q.drafts.discard(w.draftID); e != nil {
+				return sender.PushResult{}, e
+			}
+		}
 		return sender.PushResult{}, err
+	}
+	if err = w.checkContent(); err != nil {
+		return sender.PushResult{}, err
+	}
+	if route != config.Local && c.Allowed(id)&config.Local != 0 {
+		// A click may have interrupted the probe just as LAN recovered.
+		// Recheck before any signalling or permit and consume a single route.
+		w.discovered = nil
+		attempt, stop := context.WithTimeout(ctx, time.Second)
+		local, via := q.probe(attempt, w)
+		stop()
+		if local.DeviceID != id {
+			return sender.PushResult{}, errSendChanged
+		}
+		if via == config.Local {
+			p, route = local, via
+		}
+	}
+	if route != config.Local {
+		if err = q.checkPublic(ctx, w, route != explicitStorage); err != nil {
+			if ctx.Err() != nil {
+				return sender.PushResult{}, context.Cause(ctx)
+			}
+			return sender.PushResult{}, err
+		}
+	}
+	if ctx.Err() != nil || w.expired() || !w.valid(q.store.Network()) {
+		return sender.PushResult{}, errSendChanged
+	}
+	stopWatching := w.watchStart(route)
+	defer stopWatching()
+	if route == config.Local && w.content.Kind == clipboard.ContentFiles && q.ledger != nil {
+		lan := lanSendOnly(func() config.Config {
+			now := q.store.Network()
+			if ctx.Err() != nil || !w.valid(now) {
+				return config.Config{}
+			}
+			return now
+		})
+		supported, err := lan.SupportsLANReceipts(ctx, p)
+		if err != nil {
+			return sender.PushResult{}, errNotAvailable
+		}
+		if supported {
+			w.observeUpload(lan)
+			return q.initDelivery(ctx, w, p, lan)
+		}
+		if w.notice != nil {
+			w.notice.emit(noticeFailure, "对方版本不支持重启后核对收件", "回执不明时请勿重复发送")
+		} else if q.notify != nil {
+			q.notify("AirClip 局域网直传", "对方版本不支持重启后核对收件，请勿在回执不明时重复发送")
+		}
+	}
+	q.mu.Lock()
+	if q.exiting || ctx.Err() != nil {
+		q.mu.Unlock()
+		return sender.PushResult{}, context.Canceled
+	}
+	w.draftable = false
+	q.mu.Unlock()
+	// Remove the resumable record BEFORE any legacy dispatch. A lost ACK or
+	// process interruption after this point is not proof the item was unsent.
+	if w.draftID != "" {
+		if !w.valid(q.store.Network()) || ctx.Err() != nil {
+			return sender.PushResult{}, errSendChanged
+		}
+		if !time.Now().Before(w.expires) {
+			return sender.PushResult{}, errDraftUnavailable
+		}
+		if err := q.drafts.discard(w.draftID); err != nil {
+			return sender.PushResult{}, err
+		}
+		q.mu.Lock()
+		if q.restoring == w.draftID {
+			q.restoring = ""
+		}
+		q.mu.Unlock()
 	}
 	current := func() config.Config {
 		now := q.store.Network()
@@ -387,33 +599,48 @@ func (q *windowsSends) send(ctx context.Context, c config.Config, id string, con
 	case config.Local:
 		client = lanSendOnly(func() config.Config {
 			now := q.store.Network()
-			if !w.valid(now) {
+			if !w.valid(now) || ctx.Err() != nil {
 				return config.Config{}
 			}
 			return now
 		})
 	case config.Direct:
-		if !q.status().Connected {
+		if !onlinePeer(q.status(), id) {
 			return sender.PushResult{}, errSendChanged
 		}
 		client = sender.NewDirectSender(q.store, c, id, q.stun, q.loopback)
-		client.SetDirectSetupDeadline(deadline)
-		if c.Allowed(id)&config.Relay != 0 {
-			// Only the sender can prove that signalling failed before FILE_START.
-			// Its continuation reuses the original tasks, files and deadline.
-			client.OnDirectUnavailable = func(prompt context.Context) *sender.Sender {
-				next := &sendSelection{auth: c, peer: id, content: w.content, approved: w.approved, deadline: deadline, handoff: true}
-				if _, via, e := q.waitRoute(prompt, next, p); e == nil && via == explicitStorage {
-					return storage()
-				}
-				return nil
-			}
+		setup := q.setupTimeout
+		if setup <= 0 {
+			setup = sendWait
 		}
+		client.SetDirectSetupDeadline(time.Now().Add(setup))
+		if c.Allowed(id)&config.Relay != 0 {
+			client.UseOnlineFallback(func(prompt context.Context) *sender.Sender {
+				if prompt.Err() != nil || !onlinePeer(q.status(), id) {
+					return nil
+				}
+				return sender.NewOnlineSender(current, c, id)
+			})
+		}
+	case config.Relay:
+		if !onlinePeer(q.status(), id) {
+			return sender.PushResult{}, errSendChanged
+		}
+		client = sender.NewOnlineSender(current, c, id)
 	case explicitStorage:
+		if st := q.status(); !knownSendPeer(st, id) || onlinePeer(st, id) {
+			return sender.PushResult{}, errSendChanged
+		}
 		client = storage()
 	default:
 		return sender.PushResult{}, errSendChanged
 	}
+	// Bind only to the actual tasks created by this sender, never a UI key.
+	w.observeUpload(client)
+	w.notice.observe(client)
+	q.mu.Lock()
+	w.displayPhase = ""
+	q.mu.Unlock()
 	switch w.content.Kind {
 	case clipboard.ContentFiles:
 		return client.SendSelectedFiles(ctx, p, w.content.Files, protocol.SyncSourceShare, w.approved)
@@ -427,22 +654,7 @@ func (q *windowsSends) send(ctx context.Context, c config.Config, id string, con
 // A per-device route can override SendLANOnly. Removing the server from the
 // sender's view also prevents legacy fallback on an interrupted LAN upload.
 func lanSendOnly(get func() config.Config) *sender.Sender {
-	return sender.New(func() config.Config { c := get(); c.ServerURL = ""; return c })
-}
-
-func sendNotice(notify func(string, string), res sender.PushResult, err error) {
-	switch {
-	case errors.Is(err, errSendMerged), errors.Is(err, context.Canceled):
-		return
-	case errors.Is(err, context.DeadlineExceeded):
-		notify("AirClip 等待超时", "15 秒内未建立直连，未自动上传")
-	case err != nil:
-		notify("AirClip 发送失败", sender.FriendlyError(err))
-	case res.Mode == protocol.ModeOffline:
-		notify("AirClip 已暂存", fmt.Sprintf("本批含公网暂存内容，等待 %s 领取", res.TargetName))
-	case res.Mode == protocol.ModeStream:
-		notify("AirClip 在线转发", fmt.Sprintf("已向 %s 在线转发 %d 项，请在接收端确认", res.TargetName, res.Count))
-	default:
-		notify("AirClip 已发送", fmt.Sprintf("已向 %s 发送 %d 项（%s）", res.TargetName, res.Count, sender.RouteLabel(res.Mode)))
-	}
+	s := sender.New(func() config.Config { c := get(); c.ServerURL = ""; return c })
+	s.EnableLANRecovery()
+	return s
 }

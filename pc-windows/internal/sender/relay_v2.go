@@ -254,6 +254,7 @@ func (u *relayUpload) run(ctx context.Context) (PushResult, error) {
 			if *state.Next < u.next {
 				return PushResult{}, errRelayInvalid
 			}
+			u.item.task.ReportReconnect(false)
 			u.acknowledge(*state.Next)
 			u.note("")
 			err = u.stream(ctx)
@@ -266,6 +267,9 @@ func (u *relayUpload) run(ctx context.Context) (PushResult, error) {
 		}
 		if u.next > before {
 			backoff = 300 * time.Millisecond
+		}
+		if ctx.Err() == nil {
+			u.item.task.ReportReconnect(true)
 		}
 		u.note("等待网络，正在自动重试 · " + FriendlyError(err))
 		select {

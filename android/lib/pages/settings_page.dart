@@ -5,11 +5,12 @@ import 'package:flutter/services.dart';
 import '../models/airclip_models.dart';
 import '../theme/airclip_page_route.dart';
 import '../theme/airclip_theme.dart';
+import '../widgets/background_online_card.dart';
 import '../widgets/fl_card.dart';
 import '../widgets/route_panel.dart';
 import 'devices_page.dart';
 
-const String kAirClipVersion = '1.6.0';
+const String kAirClipVersion = '1.7.0';
 
 class _SettingsSnapshot {
   const _SettingsSnapshot({
@@ -49,6 +50,7 @@ class SettingsPage extends StatefulWidget {
     required this.hasNotificationPermission,
     required this.serverBufferConfig,
     required this.savingServerBuffer,
+    this.onDeviceRemoved,
     required this.onSaveServerSettings,
     required this.onSaveVpsBufferMb,
     required this.onScanQr,
@@ -56,7 +58,9 @@ class SettingsPage extends StatefulWidget {
     required this.onPinShortcut,
     required this.onChangeThemeMode,
     required this.onChangeSeedColor,
-    required this.onToggleAskWhenMultiple,
+    required this.onChoosePinnedDevice,
+    this.onDeviceEdited,
+    this.onPullFromDevice,
     required this.onToggleExcludeFromRecents,
     required this.onChangeLanTimeout,
     required this.onChangeRelayMaxThreads,
@@ -80,11 +84,14 @@ class SettingsPage extends StatefulWidget {
   final ValueChanged<String> onPinShortcut; // "pull" | "push"
   final ValueChanged<ThemeMode> onChangeThemeMode;
   final ValueChanged<Color> onChangeSeedColor;
-  final ValueChanged<bool> onToggleAskWhenMultiple;
+  final VoidCallback onChoosePinnedDevice;
+  final VoidCallback? onDeviceEdited;
+  final Future<void> Function(DeviceInfo)? onPullFromDevice;
   final ValueChanged<bool> onToggleExcludeFromRecents;
   final ValueChanged<int> onChangeLanTimeout;
   final ValueChanged<int> onChangeRelayMaxThreads;
   final VoidCallback onRequestNotificationPermission;
+  final ValueChanged<String>? onDeviceRemoved;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -139,8 +146,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   String _generalSubtitle(AirClipConfig cfg, bool hasNotif) {
     final notif = hasNotif ? '通知已开启' : '未授通知权限';
-    final share = cfg.askWhenMultiple ? '多设备弹窗' : '直发默认设备';
-    return '$notif · $share';
+    return '$notif · 后台保持在线 · 多设备每次选择';
   }
 
   String _themeModeLabel(ThemeMode mode) => switch (mode) {
@@ -196,7 +202,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                       Text(
-                        'v$kAirClipVersion · 零后台跨端快传',
+                        'v$kAirClipVersion · 跨端快传',
                         style: TextStyle(
                           fontSize: 12.5,
                           color: scheme.onSurfaceVariant,
@@ -319,6 +325,18 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 ),
                 const _FlSettingsDivider(),
+                if (cfg.isConfigured) ...[
+                  _FlSettingsTile(
+                    icon: Icons.push_pin_outlined,
+                    accent: scheme.primary,
+                    title: '置顶设备',
+                    subtitle: cfg.defaultTargetId.isEmpty
+                        ? '未置顶 · 多设备每次选择'
+                        : '${cfg.defaultTargetId} · 仅影响排序',
+                    onTap: widget.onChoosePinnedDevice,
+                  ),
+                  const _FlSettingsDivider(),
+                ],
                 _FlSettingsTile(
                   icon: Icons.alt_route_rounded,
                   accent: AirClipTheme.lanGreen,
@@ -349,7 +367,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   icon: Icons.add_to_home_screen_rounded,
                   accent: AirClipTheme.clipboardPurple,
                   title: '剪贴板桌面快捷方式',
-                  subtitle: '零后台耗电 · 添加桌面一键图标',
+                  subtitle: '无需常驻后台 · 添加桌面一键图标',
                   onTap: () => _pushSubPage(
                     _ShortcutsSubPage(onPinShortcut: widget.onPinShortcut),
                   ),
@@ -376,7 +394,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   onTap: () => _pushSubPage(
                     _GeneralSettingsSubPage(
                       snapshot: _snapshot,
-                      onToggleAskWhenMultiple: widget.onToggleAskWhenMultiple,
                       onToggleExcludeFromRecents:
                           widget.onToggleExcludeFromRecents,
                       onRequestNotificationPermission:
@@ -422,8 +439,11 @@ class _SettingsPageState extends State<SettingsPage> {
               icon: Icons.devices_rounded,
               accent: scheme.primary,
               title: '设备管理',
-              subtitle: '别名与离线发送',
-              onTap: () => _pushSubPage(const DevicesPage()),
+              subtitle: '别名、离线发送与移除离线设备',
+              onTap: () => _pushSubPage(
+                DevicesPage(onRemoved: widget.onDeviceRemoved, onEdited: widget.onDeviceEdited,
+                    onPull: widget.onPullFromDevice),
+              ),
             ),
           ),
           const SizedBox(height: 18),
@@ -435,7 +455,7 @@ class _SettingsPageState extends State<SettingsPage> {
               icon: Icons.bolt_rounded,
               accent: AirClipTheme.offlineAmber,
               title: '关于 AirClip',
-              subtitle: 'v$kAirClipVersion · 零后台跨端快传',
+              subtitle: 'v$kAirClipVersion · 跨端快传',
               onTap: _showAboutDialog,
             ),
           ),
@@ -1079,7 +1099,7 @@ class _ShortcutsSubPage extends StatelessWidget {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
-                    '添加到手机桌面后，点击图标即可一键同步最新剪贴板（支持文本与电脑截图），无需打开 App 或常驻后台；也可长按桌面 AirClip 图标直接触发。',
+                    '点击桌面快捷方式或长按 AirClip 图标即可发起操作。有多台设备且未设默认拉取来源时，请先选择来源。',
                     style: TextStyle(
                       fontSize: 13,
                       height: 1.5,
@@ -1119,7 +1139,7 @@ class _ShortcutsSubPage extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '取电脑剪贴板',
+                            '拉取剪贴板',
                             style: TextStyle(
                               fontSize: 14.5,
                               fontWeight: FontWeight.w700,
@@ -1128,7 +1148,7 @@ class _ShortcutsSubPage extends StatelessWidget {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '一键拉取电脑最新复制的文字或截图到手机',
+                            '从其他设备拉取',
                             style: TextStyle(
                               fontSize: 12,
                               color: scheme.onSurfaceVariant,
@@ -1212,13 +1232,11 @@ class _ShortcutsSubPage extends StatelessWidget {
 class _GeneralSettingsSubPage extends StatefulWidget {
   const _GeneralSettingsSubPage({
     required this.snapshot,
-    required this.onToggleAskWhenMultiple,
     required this.onToggleExcludeFromRecents,
     required this.onRequestNotificationPermission,
   });
 
   final ValueListenable<_SettingsSnapshot> snapshot;
-  final ValueChanged<bool> onToggleAskWhenMultiple;
   final ValueChanged<bool> onToggleExcludeFromRecents;
   final VoidCallback onRequestNotificationPermission;
 
@@ -1228,7 +1246,6 @@ class _GeneralSettingsSubPage extends StatefulWidget {
 }
 
 class _GeneralSettingsSubPageState extends State<_GeneralSettingsSubPage> {
-  late bool _askWhenMultiple;
   late bool _excludeFromRecents;
   late _SettingsSnapshot _lastSnap;
 
@@ -1236,16 +1253,12 @@ class _GeneralSettingsSubPageState extends State<_GeneralSettingsSubPage> {
   void initState() {
     super.initState();
     _lastSnap = widget.snapshot.value;
-    _askWhenMultiple = _lastSnap.config.askWhenMultiple;
     _excludeFromRecents = _lastSnap.config.excludeFromRecents;
     widget.snapshot.addListener(_handleSnapshotChanged);
   }
 
   void _handleSnapshotChanged() {
     final next = widget.snapshot.value;
-    if (next.config.askWhenMultiple != _lastSnap.config.askWhenMultiple) {
-      _askWhenMultiple = next.config.askWhenMultiple;
-    }
     if (next.config.excludeFromRecents != _lastSnap.config.excludeFromRecents) {
       _excludeFromRecents = next.config.excludeFromRecents;
     }
@@ -1270,50 +1283,13 @@ class _GeneralSettingsSubPageState extends State<_GeneralSettingsSubPage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
         children: [
-          const SectionHeader(title: '分享与多任务'),
+          const SectionHeader(title: '多任务'),
+          const BackgroundOnlineCard(),
+          const SizedBox(height: 12),
           FlCard(
             padding: const EdgeInsets.all(16),
             child: Column(
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '≥3 台设备时分享前询问目标',
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '关闭后系统分享直接发往默认设备',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Switch(
-                      value: _askWhenMultiple,
-                      onChanged: (v) {
-                        HapticFeedback.selectionClick();
-                        setState(() => _askWhenMultiple = v);
-                        widget.onToggleAskWhenMultiple(v);
-                      },
-                    ),
-                  ],
-                ),
-                Divider(
-                  height: 24,
-                  color: scheme.outlineVariant.withValues(alpha: 0.42),
-                ),
                 Row(
                   children: [
                     Expanded(

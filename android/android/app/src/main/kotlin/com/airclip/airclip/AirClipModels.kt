@@ -14,7 +14,9 @@ data class DeviceInfo(
     val lastSeen: Long,
     val lanReachable: Boolean = false,
     val lanLatencyMs: Long = -1L,
-    val bestLanAddr: String = ""
+    val bestLanAddr: String = "",
+    val clipboardPullSupported: Boolean? = null,
+    val lanProbeFailed: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("device_id", deviceId)
@@ -27,6 +29,8 @@ data class DeviceInfo(
         put("lan_reachable", lanReachable)
         put("lan_latency_ms", lanLatencyMs)
         put("best_lan_addr", bestLanAddr)
+        put("clipboard_pull_supported", clipboardPullSupported)
+        put("lan_probe_failed", lanProbeFailed)
     }
 
     fun toMap(): Map<String, Any?> = mapOf(
@@ -39,7 +43,9 @@ data class DeviceInfo(
         "last_seen" to lastSeen,
         "lan_reachable" to lanReachable,
         "lan_latency_ms" to lanLatencyMs,
-        "best_lan_addr" to bestLanAddr
+        "best_lan_addr" to bestLanAddr,
+        "clipboard_pull_supported" to clipboardPullSupported,
+        "lan_probe_failed" to lanProbeFailed
     )
 
     internal fun mergeUdp(previous: DeviceInfo?): DeviceInfo {
@@ -82,7 +88,9 @@ data class DeviceInfo(
                 lastSeen = obj.optLong("last_seen", 0L),
                 lanReachable = obj.optBoolean("lan_reachable", false),
                 lanLatencyMs = obj.optLong("lan_latency_ms", -1L),
-                bestLanAddr = obj.optString("best_lan_addr", "").trim()
+                bestLanAddr = obj.optString("best_lan_addr", "").trim(),
+                clipboardPullSupported = obj.opt("clipboard_pull_supported") as? Boolean,
+                lanProbeFailed = obj.opt("lan_probe_failed") == true
             )
         }
     }
@@ -109,7 +117,10 @@ data class AirClipConfig(
     val routes: Map<String,PairRoute> = emptyMap(),
     val disconnected: Boolean = false,
     // Local only. Returning to the same credentials cannot revive old work.
-    val connectionEpoch: Long = 0
+    val connectionEpoch: Long = 0,
+    // Device-list changes must not restart sockets or unrelated transfers.
+    val deviceRevision: Long = 0,
+    val needsTargetSelection: Boolean = false
 ) {
     val isConfigured: Boolean
         get() = token.trim().isNotEmpty()
@@ -139,6 +150,7 @@ data class AirClipConfig(
         "token" to token,
         "manual_lan_addr" to manualLanAddr,
         "default_target_id" to defaultTargetId,
+        "needs_target_selection" to needsTargetSelection,
         "ask_when_multiple" to askWhenMultiple,
         "lan_probe_timeout_ms" to lanProbeTimeoutMs,
         "exclude_from_recents" to excludeFromRecents,
@@ -209,10 +221,12 @@ data class TransferHistoryEntry(
     val syncSource: String = "share", // "share" | "clipboard"
     val textPreview: String? = null,
     val savedUri: String? = null,
-    val fallback: String? = null
+    val fallback: String? = null,
+    val historyId: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
+        put("history_id", historyId)
         put("timestamp", timestamp)
         put("target_id", targetId)
         put("target_name", targetName)
@@ -232,6 +246,7 @@ data class TransferHistoryEntry(
 
     fun toMap(): Map<String, Any?> = mapOf(
         "id" to id,
+        "history_id" to historyId,
         "timestamp" to timestamp,
         "target_id" to targetId,
         "target_name" to targetName,
@@ -252,6 +267,7 @@ data class TransferHistoryEntry(
     companion object {
         fun fromJson(obj: JSONObject): TransferHistoryEntry = TransferHistoryEntry(
             id = obj.optString("id", ""),
+            historyId = obj.optString("history_id", ""),
             timestamp = obj.optLong("timestamp", 0L),
             targetId = obj.optString("target_id", ""),
             targetName = obj.optString("target_name", "目标设备"),

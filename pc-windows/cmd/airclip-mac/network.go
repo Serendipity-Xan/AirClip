@@ -181,6 +181,12 @@ func (a *engine) saveConnectionLocked(req command, token string) error {
 			// Importing a group secret is not permission to forward it to a previous server.
 			if changed {
 				c.ServerURL, c.SendLANOnly, c.Disconnect = "", true, false
+			} else if u, err := url.Parse(strings.TrimSpace(req.URI)); err == nil {
+				// Reimporting a validated link only lifts the named removal.
+				// It does not select a target or establish presence.
+				if ids := u.Query()["target_id"]; len(ids) == 1 && otherDevice(c, ids[0]) {
+					delete(c.MacRemovedDeviceIDs, ids[0])
+				}
 			}
 		case "server":
 			c.ServerURL = req.ServerURL
@@ -207,6 +213,7 @@ func (a *engine) saveConnectionLocked(req command, token string) error {
 		a.cancelWaitLocked("")
 		a.discoveryEpoch++
 		a.recent, a.discovered, a.peers, a.refreshHints = nil, nil, nil, nil
+		a.recovery = nil
 		a.groupEpoch++
 		_ = a.emit(event{"event": "paired", "groupEpoch": a.groupEpoch, "groupChanged": changed})
 	}

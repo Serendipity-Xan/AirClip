@@ -22,13 +22,19 @@ import (
 // Include preferences saved before the device was last seen. In particular,
 // restoring a hidden device must not require it to be online.
 func desktopPeers(c config.Config, peers []protocol.DeviceInfo) []protocol.DeviceInfo {
+	filtered := make([]protocol.DeviceInfo, 0, len(peers))
 	seen := make(map[string]bool, len(peers))
 	for _, p := range peers {
+		if c.WindowsRemoved(p.DeviceID) {
+			continue
+		}
+		filtered = append(filtered, p)
 		seen[p.DeviceID] = true
 	}
+	peers = filtered
 	var missing []string
 	remember := func(id string) {
-		if id != "" && id != c.DeviceID && !seen[id] {
+		if id != "" && id != c.DeviceID && !seen[id] && !c.WindowsRemoved(id) {
 			missing = append(missing, id)
 			seen[id] = true
 		}
@@ -62,6 +68,7 @@ func desktopDevices(c config.Config, peers []protocol.DeviceInfo) []objectMap {
 			mask = c.Allowed(id)
 		}
 		rows = append(rows, objectMap{
+			"group": c.GroupGeneration, "peerVersion": c.WindowsPeerVersion(id),
 			"id": id, "name": p.DisplayName(), "platform": p.Platform, "alias": c.Aliases[id], "keep": c.Pinned[id], "hidden": c.Hidden(id),
 			"presence": p.Presence(), "online": p.Online, "lan": p.LANFound,
 			"available": !c.Hidden(id) && (p.Online || p.LANFound || r.Address != "" || c.Pinned[id] || id == c.DefaultTargetID),
@@ -88,6 +95,24 @@ func desktopSystemSettings() (objectMap, error) {
 func setDesktopPreference(store *config.Store, q command) error {
 	var update func(*config.Config)
 	switch q.Action {
+	case "dragSettings":
+		drag := strings.TrimSpace(q.Value)
+		if drag != "" {
+			spec, err := config.ParseHotkey(drag)
+			if err != nil || !spec.IsDragTrigger() {
+				return errors.New("请选择有效的鼠标拖拽组合")
+			}
+			drag = spec.Canonical()
+		}
+		if q.Flag && drag == "" {
+			return errors.New("请设置拖拽浮窗快捷键")
+		}
+		update = func(c *config.Config) {
+			c.HotkeyEnabled = q.Flag
+			if drag != "" {
+				c.QuickSendHotkey = drag
+			}
+		}
 	case "keys":
 		files, clip, drag, err := qr.ValidateKeys(strings.TrimSpace(q.Value), strings.TrimSpace(q.Alias), strings.TrimSpace(q.Address))
 		if err != nil {
@@ -160,6 +185,19 @@ func setDesktopPreference(store *config.Store, q command) error {
 		update = func(c *config.Config) {
 			c.LANPort, c.CacheRetentionDays, c.CacheMaxMB, c.RelayMaxThreads = v.LANPort, v.CacheDays, v.CacheMB, v.RelayThreads
 		}
+	case "sendNoticeSettings":
+		p, ok := config.ParseSendNoticeSettings(q.Value)
+		if !ok {
+			return errors.New("无效的发送通知设置")
+		}
+		update = func(c *config.Config) { c.SetSendNotices(p) }
+	case "taskbarSettings":
+		if !config.ValidTaskbarSettings(q.Value, q.State) {
+			return errors.New("无效的任务栏统计范围或颜色")
+		}
+		update = func(c *config.Config) {
+			c.TaskbarScope, c.TaskbarColor = q.Value, strings.ToUpper(q.State)
+		}
 	case "appearance":
 		if q.Value != "system" && q.Value != "dark" && q.Value != "light" {
 			return errors.New("无效的主题")
@@ -175,6 +213,9 @@ func setDesktopPreference(store *config.Store, q command) error {
 		}
 	default:
 		return errors.New("未知的设置操作")
+	}
+	if q.Action == "hide" {
+		return updateDesktopPeer(store, q, update)
 	}
 	_, err := store.Update(update)
 	return err

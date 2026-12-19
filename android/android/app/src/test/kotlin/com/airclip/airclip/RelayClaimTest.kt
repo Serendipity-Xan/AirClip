@@ -54,13 +54,15 @@ class RelayClaimTest {
     }
 
     @Test fun missingOfflineOrWrongComputerNeverDrainsInboxOrSwitchesPeer() {
-        val pc = DeviceInfo("pc", "PC", "macos", true, emptyList(), "", 0)
+        val pc = DeviceInfo("pc", "PC", "windows", true, emptyList(), "", 0)
         val target = AirClipClipboardSync.ResolvedTarget(pc, null, true)
         fun live(peer: AirClipClipboardSync.ResolvedTarget?, id: String?) =
-            AirClipClipboardSync.pullLive(cfg, peer, id) { cfg }
+            AirClipClipboardSync.pullLive(cfg, peer, id, allowWan = true) { cfg }
+        assertFalse(AirClipClipboardSync.pullLive(cfg, target, "pc") { cfg }.ok)
         assertFalse(live(null, "pc").ok)
         assertFalse(live(target, "other").ok)
         assertFalse(live(target.copy(device = pc.copy(deviceId = "other")), null).ok)
+        assertFalse(live(target.copy(device = pc.copy(platform = "macos")), "pc").ok)
         assertTrue(calls.isEmpty())
         respond = { it.reply(409, """{"code":"TARGET_OFFLINE"}""") }
         assertTrue(live(target, "pc").targetOffline)
@@ -75,9 +77,9 @@ class RelayClaimTest {
     }
 
     @Test fun wrongGroupOrMissingSourceRejectsLiveResponse() {
-        val pc = DeviceInfo("pc", "PC", "macos", true, emptyList(), "", 0)
+        val pc = DeviceInfo("pc", "PC", "windows", true, emptyList(), "", 0)
         val target = AirClipClipboardSync.ResolvedTarget(pc, null, true)
-        fun live(current: () -> AirClipConfig) = AirClipClipboardSync.pullLive(cfg, target, "pc", current)
+        fun live(current: () -> AirClipConfig) = AirClipClipboardSync.pullLive(cfg, target, "pc", true, current)
         assertFalse(live { cfg.copy(token = "changed") }.ok)
         assertFalse(live { cfg.copy(connectionEpoch = cfg.connectionEpoch + 2) }.ok)
         assertTrue(calls.isEmpty())

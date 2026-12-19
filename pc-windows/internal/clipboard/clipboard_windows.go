@@ -179,6 +179,14 @@ func (w *WinClipboard) WriteTextIfCurrent(text string, revision uint32) error {
 	return w.setBytesIfCurrent(cfUnicodeText, EncodeUTF16LE(text), &revision)
 }
 
+func (w *WinClipboard) WriteFilesIfCurrent(paths []string, revision uint32) error {
+	drop, err := EncodeDropFiles(paths)
+	if err != nil {
+		return err
+	}
+	return w.setBytesIfCurrent(cfHDrop, drop, &revision)
+}
+
 func (w *WinClipboard) WriteImageIfCurrent(data []byte, revision uint32) error {
 	dib, err := EncodeDIB(data)
 	if err != nil {

@@ -58,7 +58,11 @@ data class LanProbeResult(
     val addr: String,
     val latencyMs: Long,
     val deviceId: String,
-    val name: String
+    val name: String,
+    val receiptVersion: Int = 0,
+    val resumeVersion: Int = 0,
+    val gapVersion: Int = 0,
+    val clipboardPullSupported: Boolean? = null
 )
 
 data class PushItemRequest(
@@ -72,8 +76,16 @@ data class PushItemRequest(
     val filename: String,
     val mimeType: String,
     val size: Long, // -1 if unknown
-    val syncSource: String = "share" // "share" | "clipboard"
-)
+    val syncSource: String = "share", // "share" | "clipboard"
+    val receiptSha256: String = "", // negotiated LAN files only
+    val gapId: String = "", // transient: never persisted in the outbox
+    val previousGap: String = ""
+) {
+    internal var restartAfter = ""
+    internal var checkGap: (() -> Unit)? = null
+    internal var requireGap = false
+    internal var observeReceipt: ((String) -> Unit)? = null
+}
 
 data class PullPendingSummary(
     val ok: Boolean,
@@ -101,7 +113,8 @@ data class PushItemResult(
     val errorCode: String? = null,
     val errorMessage: String? = null,
     val networkFailure: Boolean = false,
-    val relayResumeId: String? = null
+    val relayResumeId: String? = null,
+    val verifiedLanAddr: String? = null
 )
 
 data class RefreshSummary(
@@ -561,7 +574,8 @@ object AirClipNet {
                     val devices = mutableListOf<DeviceInfo>()
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
-                        val d = DeviceInfo.fromJson(obj, fallbackPlatform = "")
+                        // A server roster cannot attest local LAN reachability.
+                        val d = DeviceInfo.fromJson(obj, fallbackPlatform = "").copy(lanReachable = false)
                         if (d.deviceId.isNotBlank()) devices.add(d)
                     }
                     Result.success(Pair(devices, elapsedMs))
@@ -645,6 +659,7 @@ object AirClipNet {
         return try {
             conn = (URL("https://$cleanAddr/api/v1/lan/ping").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = false
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 useCaches = false
@@ -666,13 +681,46 @@ object AirClipNet {
                 addr = cleanAddr,
                 latencyMs = elapsedMs,
                 deviceId = devId,
-                name = json.optString("name", "")
+                name = json.optString("name", ""),
+                receiptVersion = when (json.opt("receipt_version")) {
+                    null -> 0
+                    1, 1L -> 1
+                    else -> -1 // malformed or unsupported: never silently downgrade
+                },
+                resumeVersion = when (json.opt("resume_version")) { 1, 1L -> 1; else -> 0 },
+                gapVersion = when (json.opt("gap_version")) { 1, 1L -> 1; else -> 0 },
+                clipboardPullSupported = (json.opt("clipboard_pull_supported") as? Boolean)
+                    ?.takeIf { expectedDeviceId == devId && devId.isNotBlank() }
             )
         } catch (_: Exception) {
             null
         } finally {
             conn?.disconnect()
         }
+    }
+
+    // Each discovery nonce has one accumulator. After a certificate conflict,
+    // even a subsequent matching reply cannot restore that ID in this round.
+    internal class DiscoveryRound {
+        private val rows = linkedMapOf<String, DeviceInfo>()
+        private val conflicts = mutableSetOf<String>()
+
+        fun add(peer: DeviceInfo) {
+            val id = peer.deviceId
+            if (id in conflicts) return
+            val old = rows[id]
+            if (old != null && !old.lanCertFp.equals(peer.lanCertFp, true)) {
+                conflicts.add(id)
+                rows.remove(id)
+                return
+            }
+            rows[id] = if (old == null) peer else peer.copy(
+                platform = peer.platform.ifBlank { old.platform },
+                lanAddrs = (old.lanAddrs + peer.lanAddrs).distinct()
+            )
+        }
+
+        fun devices() = rows.values.toList()
     }
 
     fun discoverLanViaUdp(token: String, timeoutMs: Int = 650): List<DeviceInfo> {
@@ -682,7 +730,7 @@ object AirClipNet {
         val packetText = "AIRCLIP_DISCOVER_V1:$nonce:$mac"
         val packetBytes = packetText.toByteArray(Charsets.UTF_8)
 
-        val discovered = LinkedHashMap<String, DeviceInfo>()
+        val discovered = DiscoveryRound()
         var socket: DatagramSocket? = null
         try {
             socket = DatagramSocket().apply {
@@ -698,10 +746,10 @@ object AirClipNet {
                 }
             }
 
-            val deadline = System.currentTimeMillis() + timeoutMs
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
             val recvBuf = ByteArray(4096)
-            while (System.currentTimeMillis() < deadline) {
-                val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+            while (!Thread.currentThread().isInterrupted && deadline - System.nanoTime() > 0L) {
+                val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).toInt().coerceAtLeast(1)
                 socket.soTimeout = remaining.coerceAtMost(200)
                 val reply = DatagramPacket(recvBuf, recvBuf.size)
                 try {
@@ -728,29 +776,23 @@ object AirClipNet {
                     continue
                 }
                 val senderIp = reply.address?.hostAddress?.trim().orEmpty()
-                if (senderIp.isEmpty()) continue
+                if (senderIp.isEmpty() || lanPort !in 1..65535) continue
                 val lanAddr = "$senderIp:$lanPort"
-                val existing = discovered[deviceId]
-                val mergedAddrs = if (existing != null) {
-                    (existing.lanAddrs + lanAddr).distinct()
-                } else {
-                    listOf(lanAddr)
-                }
-                discovered[deviceId] = DeviceInfo(
+                discovered.add(DeviceInfo(
                     deviceId = deviceId,
                     name = json.optString("name", "局域网设备").ifBlank { "局域网设备" },
-                    platform = DeviceInfo.advertisedPlatform(json).ifBlank { existing?.platform.orEmpty() },
+                    platform = DeviceInfo.advertisedPlatform(json),
                     online = true,
-                    lanAddrs = mergedAddrs,
+                    lanAddrs = listOf(lanAddr),
                     lanCertFp = lanCertFp,
                     lastSeen = System.currentTimeMillis() / 1000L
-                )
+                ))
             }
         } catch (_: Exception) {
         } finally {
             socket?.close()
         }
-        return discovered.values.toList()
+        return discovered.devices()
     }
 
     private fun collectBroadcastAddresses(): List<InetAddress> {
@@ -798,7 +840,7 @@ object AirClipNet {
                 vpsReachable = true
                 vpsLatency = elapsed
                 for (d in devices) {
-                    if (d.deviceId == config.deviceId) continue
+                    if (d.deviceId == config.deviceId || (!d.online && prefs.isRemoved(d.deviceId))) continue
                     val prev = mergedById[d.deviceId] ?: cachedById[d.deviceId]
                     val mergedAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct()
                     val fp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() }
@@ -842,7 +884,9 @@ object AirClipNet {
                 dev.copy(
                     lanReachable = false,
                     lanLatencyMs = -1L,
-                    bestLanAddr = ""
+                    bestLanAddr = "",
+                    lanProbeFailed = false,
+                    clipboardPullSupported = null
                 )
             } else {
                 val manual = config.manual(dev.deviceId)
@@ -869,20 +913,25 @@ object AirClipNet {
                         lanReachable = true,
                         lanLatencyMs = result.latencyMs,
                         lanAddrs = dev.lanAddrs.sortedByDescending { it == result.addr },
-                        bestLanAddr = result.addr
+                        bestLanAddr = result.addr,
+                        lanProbeFailed = false,
+                        clipboardPullSupported = result.clipboardPullSupported
                     )
                 } else {
                     dev.copy(
                         online = if (vpsReachable) dev.online else false,
                         lanReachable = false,
                         lanLatencyMs = -1L,
-                        bestLanAddr = ""
+                        bestLanAddr = "",
+                        clipboardPullSupported = null,
+                        lanProbeFailed = dev.lanCertFp.length == 64 && config.token.isNotBlank() &&
+                            (candidateAddrs.any { it.isNotBlank() } || manual.isNotBlank())
                     )
                 }
             }
         }
 
-        if (prefs.saveCachedDevices(probedDevices, config.connectionEpoch)) {
+        if (prefs.saveCachedDevices(probedDevices, config.connectionEpoch, config.deviceRevision)) {
             probedDevices.filter { it.lanReachable }.forEach {
                 Routes.syncLan(prefs, it, it.bestLanAddr, config.connectionEpoch)
             }
@@ -898,6 +947,23 @@ object AirClipNet {
             devices = candidates
         )
     }
+
+    internal fun lanReceiptBody(lanAddr: String, certFp: String, token: String, req: PushItemRequest): String = runCatching {
+        val request = LanReceiptQuery.request(lanAddr, token, req)
+        val client = getLanHttp1Client(certFp).forSend().newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
+        client.newCall(request).execute().use { LanReceiptQuery.read(it) }
+    }.getOrDefault("")
+
+    fun queryLanReceipt(lanAddr: String, certFp: String, token: String, req: PushItemRequest): Boolean =
+        LanReceiptQuery.delivered(lanReceiptBody(lanAddr, certFp, token, req), req)
+
+    fun queryLanPartial(lanAddr: String, certFp: String, token: String, req: PushItemRequest): LanPartial? =
+        LanReceiptQuery.partial(lanReceiptBody(lanAddr, certFp, token, req), req)
+
+    fun resumeLanMultipart(lanAddr: String, certFp: String, token: String, req: PushItemRequest,
+                           chunkReader: RandomAccessChunkReader, enabled: () -> Boolean = { true },
+                           onProgress: (Long) -> Unit = {}): PushItemResult =
+        LanResumeSender.resume(lanAddr, certFp, token, req, chunkReader, enabled, onProgress)
 
     fun streamPushLan(
         lanAddr: String,
@@ -944,7 +1010,9 @@ object AirClipNet {
         req: PushItemRequest,
         chunkReader: RandomAccessChunkReader,
         fallbackStreamProvider: () -> InputStream,
-        onProgress: (bytesSent: Long) -> Unit
+        onProgress: (bytesSent: Long) -> Unit,
+        rediscover: (() -> List<DeviceInfo>)? = null,
+        enabled: () -> Boolean = { true }
     ): PushItemResult {
         if (!shouldUseLanMultipart(req.size, req.kind)) {
             return streamPushLan(lanAddr, certFp, token, req, fallbackStreamProvider, onProgress)
@@ -952,7 +1020,7 @@ object AirClipNet {
         val cleanAddr = lanAddr.removePrefix("https://").removePrefix("http://").trimEnd('/')
         val baseUrl = "https://$cleanAddr"
         val lanClient = try {
-            getLanHttp1Client(certFp)
+            getLanHttp1Client(certFp).forSend()
         } catch (e: Exception) {
             return PushItemResult(
                 ok = false,
@@ -960,30 +1028,43 @@ object AirClipNet {
                 mode = "failed",
                 bytesTransferred = 0L,
                 errorMessage = e.message ?: "TLS 证书指纹无效",
-                networkFailure = true
+                networkFailure = false
             )
         }
 
+        val task = TransferTasks.get(req)
+        val negotiate = rediscover != null && req.receiptSha256.isNotEmpty()
+        val reconnectable = if (negotiate) {
+            val probe = if (enabled() && LanPutReconnect.local(cleanAddr))
+                probeLanAddresses(listOf(cleanAddr), certFp, token, req.toDeviceId, 2000) else null
+            if (probe == null || probe.deviceId != req.toDeviceId || probe.receiptVersion != 1 ||
+                ((req.requireGap || req.gapId.isNotEmpty() || req.previousGap.isNotEmpty()) && probe.gapVersion != 1)) {
+                return LanReceiptQuery.unknown(-1, 0)
+            }
+            probe.resumeVersion == 1
+        } else false
         val proposedChunkSize = LAN_MULTIPART_CHUNK_SIZE
         val proposedChunkCount = ((req.size + proposedChunkSize - 1L) / proposedChunkSize).toInt().coerceAtLeast(1)
 
         // Step 1: POST /api/v1/lan/multipart/init
         val initReqBuilder = Request.Builder()
             .url("$baseUrl/api/v1/lan/multipart/init")
-            .post(ByteArray(0).toRequestBody(null))
+            .post(EmptySendBody)
         applyAirClipHeaders(initReqBuilder, token, req)
+        LanGapSender.headers(initReqBuilder, req)
         initReqBuilder.header("X-AirClip-Chunk-Size", proposedChunkSize.toString())
         initReqBuilder.header("X-AirClip-Chunk-Count", proposedChunkCount.toString())
 
-        val transferId: String
-        val chunkSize: Int
-        val chunkCount: Int
-        try {
-            lanClient.newCall(initReqBuilder.build()).execute().use { resp ->
+        val (transferId, chunkSize, chunkCount) = try {
+            task?.await(enabled)
+            check(enabled())
+            req.checkGap?.invoke()
+            lanClient.newCall(initReqBuilder.build()).useForSend(task) { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
-                if (code == 404) {
-                    // Older peer without /api/v1/lan/multipart/* -> seamless single-stream fallback
+                if (code == 404 && req.receiptSha256.isEmpty()) {
+                    // Older peer: no session or payload yet. Never fall back after a successful init.
+                    task?.await()
                     return streamPushLan(lanAddr, certFp, token, req, fallbackStreamProvider, onProgress)
                 }
                 if (code !in 200..299) {
@@ -997,16 +1078,19 @@ object AirClipNet {
                         bytesTransferred = 0L,
                         errorCode = errCode,
                         errorMessage = mapProtocolError(code, errCode, rawErr),
-                        networkFailure = code >= 500
+                        networkFailure = false
                     )
                 }
                 val json = JSONObject(respBody)
-                transferId = json.optString("transfer_id", "").trim()
-                if (transferId.isEmpty()) {
-                    return streamPushLan(lanAddr, certFp, token, req, fallbackStreamProvider, onProgress)
+                val transferId = (json.opt("transfer_id") as? String).orEmpty().trim()
+                check(json.optBoolean("ok") && transferId.isNotEmpty() && transferId != "." && transferId != "..") {
+                    "局域网分片会话无效"
                 }
-                chunkSize = json.optInt("chunk_size", proposedChunkSize).coerceIn(262_144, 16 * 1024 * 1024)
-                chunkCount = ((req.size + chunkSize - 1L) / chunkSize).toInt().coerceAtLeast(1)
+                val chunkSize = json.getInt("chunk_size")
+                check(chunkSize in 262_144..16 * 1024 * 1024) { "局域网分片大小无效" }
+                val expected = (req.size - 1L) / chunkSize + 1L
+                check(expected == json.getLong("chunk_count") && expected <= Int.MAX_VALUE) { "局域网分片数量无效" }
+                Triple(transferId, chunkSize, expected.toInt())
             }
         } catch (e: Exception) {
             return PushItemResult(
@@ -1015,7 +1099,7 @@ object AirClipNet {
                 mode = "failed",
                 bytesTransferred = 0L,
                 errorMessage = e.message ?: "初始化局域网并发分片失败",
-                networkFailure = true
+                networkFailure = false
             )
         }
 
@@ -1025,6 +1109,22 @@ object AirClipNet {
         val nextChunk = AtomicInteger(0)
         val bytesSent = AtomicLong(0L)
         val abortFailure = AtomicReference<PushItemResult?>(null)
+        val calls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
+        fun checkpoint() {
+            check(abortFailure.get() == null && !Thread.currentThread().isInterrupted) { "分片上传已停止" }
+            task?.await { abortFailure.get() == null && enabled() }
+            check(enabled())
+        }
+        val recovery = if (reconnectable && rediscover != null) try {
+            LanPutReconnect.create(cleanAddr, req, certFp, token, transferId, chunkSize, chunkCount, rediscover,
+                guard = {
+                    check(enabled() && abortFailure.get() == null)
+                    if (task != null) check(task === TransferTasks.get(req) && task.sending && task.state == "running" &&
+                        !task.heldForRemoval && task.remote == "running")
+                }, moved = { next ->
+                    task?.connectLan(lanClient, "https://$next/api/v1/lan/control", token, req, enabled)
+                })
+        } catch (_: Exception) { return LanReceiptQuery.unknown(-1, 0) } else null
         val workerPool = Executors.newFixedThreadPool(workerCount)
         val workersDone = CountDownLatch(workerCount)
 
@@ -1037,17 +1137,16 @@ object AirClipNet {
                             if (idx >= chunkCount) break
                             val offset = idx.toLong() * chunkSize.toLong()
                             val len = minOf(chunkSize.toLong(), req.size - offset).toInt()
-                            TransferTasks.get(req)?.await()
+                            checkpoint()
                             val chunkBytes = chunkReader.readChunk(offset, len)
+                            check(chunkBytes.size == len) { "局域网分片读取长度异常" }
                             val chunkRes = uploadSingleLanMultipartChunk(
-                                client = lanClient,
-                                baseUrl = baseUrl,
-                                encodedTransferId = encodedTrId,
-                                token = token,
-                                chunkIndex = idx,
-                                chunkBytes = chunkBytes,
-                                bytesSent = bytesSent,
-                                onProgress = onProgress
+                                lanClient, baseUrl, encodedTrId, token, idx, chunkBytes, bytesSent,
+                                calls, ::checkpoint, revalidate = {
+                                    // The supplied reader also enforces the live LAN route permission.
+                                    // Never replay a changed source at an already assigned index.
+                                    check(chunkBytes.contentEquals(chunkReader.readChunk(offset, len))) { "发送文件已更改" }
+                                }, recovery = recovery, owner = task, onProgress = onProgress
                             )
                             if (!chunkRes.ok) {
                                 abortFailure.compareAndSet(null, chunkRes)
@@ -1063,7 +1162,7 @@ object AirClipNet {
                                 mode = "failed",
                                 bytesTransferred = bytesSent.get(),
                                 errorMessage = e.message ?: "局域网并发分片线程异常",
-                                networkFailure = e !is IOException || e.message?.contains("EOF") != true
+                                networkFailure = false
                             )
                         )
                     } finally {
@@ -1071,8 +1170,12 @@ object AirClipNet {
                     }
                 }
             }
-            workersDone.await()
+            // A stalled socket cannot observe a cancelled task from writeTo alone.
+            while (!workersDone.await(150, TimeUnit.MILLISECONDS)) {
+                if (task?.active == false || task?.expiredSend == true || abortFailure.get() != null) calls.forEach { it.cancel() }
+            }
         } finally {
+            calls.forEach { it.cancel() }
             workerPool.shutdownNow()
         }
 
@@ -1080,23 +1183,25 @@ object AirClipNet {
 
         // Step 3: POST /api/v1/lan/multipart/{transfer_id}/complete
         return try {
-            TransferTasks.get(req)?.await()
+            checkpoint()
             val completeReq = Request.Builder()
-                .url("$baseUrl/api/v1/lan/multipart/$encodedTrId/complete")
+                .url("${recovery?.baseUrl ?: baseUrl}/api/v1/lan/multipart/$encodedTrId/complete")
                 .header("Authorization", "Bearer $token")
                 .post(EmptySendBody)
                 .build()
-            lanClient.forSend().newCall(completeReq).execute().use { resp ->
+            lanClient.newCall(completeReq).useForSend(task) { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
                 if (code in 200..299) {
                     val json = runCatching { JSONObject(respBody) }.getOrNull()
+                    if (code != 200 || !LanReceiptQuery.ack(respBody, req.size)) return LanReceiptQuery.unknown(code, bytesSent.get())
                     val serverBytes = json?.optLong("bytes", req.size) ?: req.size
                     PushItemResult(
                         ok = true,
                         httpCode = code,
                         mode = "lan",
-                        bytesTransferred = if (serverBytes > 0L) serverBytes else req.size
+                        bytesTransferred = if (serverBytes > 0L) serverBytes else req.size,
+                        verifiedLanAddr = recovery?.address
                     )
                 } else {
                     val json = runCatching { JSONObject(respBody) }.getOrNull()
@@ -1120,12 +1225,13 @@ object AirClipNet {
                 mode = "failed",
                 bytesTransferred = bytesSent.get(),
                 errorMessage = "局域网提交回执不明，请核对接收结果，未自动重投",
+                verifiedLanAddr = recovery?.address,
                 networkFailure = false
             )
         }
     }
 
-    private fun uploadSingleLanMultipartChunk(
+    internal fun uploadSingleLanMultipartChunk(
         client: OkHttpClient,
         baseUrl: String,
         encodedTransferId: String,
@@ -1133,86 +1239,115 @@ object AirClipNet {
         chunkIndex: Int,
         chunkBytes: ByteArray,
         bytesSent: AtomicLong,
+        calls: MutableSet<okhttp3.Call>,
+        checkpoint: () -> Unit,
+        revalidate: () -> Unit,
+        recovery: LanPutReconnect? = null,
+        owner: TransferTasks.Job? = null,
         onProgress: (bytesSent: Long) -> Unit
     ): PushItemResult {
-        val url = "$baseUrl/api/v1/lan/multipart/$encodedTransferId/$chunkIndex"
-        var lastError: PushItemResult? = null
-        for (attempt in 0..2) {
-            val attemptWritten = AtomicLong(0L)
-            try {
-                val body = object : RequestBody() {
-                    override fun contentType() = octetStreamMediaType
-                    override fun contentLength(): Long = chunkBytes.size.toLong()
-                    override fun writeTo(sink: BufferedSink) {
-                        var off = 0
-                        while (off < chunkBytes.size) {
-                            val step = minOf(LAN_STREAM_BUFFER_SIZE, chunkBytes.size - off)
-                            sink.write(chunkBytes, off, step)
-                            off += step
-                            attemptWritten.addAndGet(step.toLong())
-                            val totalNow = bytesSent.addAndGet(step.toLong())
-                            onProgress(totalNow)
-                        }
-                        sink.flush()
+        // Only this exact PUT may be replayed. Retries reuse the original bytes,
+        // session ID and authorization. Only a verified peer may change address.
+        var reported = 0
+        val body = object : RequestBody() {
+            override fun contentType() = octetStreamMediaType
+            override fun contentLength() = chunkBytes.size.toLong()
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) {
+                var off = 0
+                while (off < chunkBytes.size) {
+                    checkpoint()
+                    val step = minOf(LAN_STREAM_BUFFER_SIZE, chunkBytes.size - off)
+                    sink.write(chunkBytes, off, step)
+                    off += step
+                    if (off > reported) {
+                        val total = bytesSent.addAndGet((off - reported).toLong())
+                        reported = off
+                        onProgress(total)
                     }
                 }
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $token")
-                    .put(body)
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    val code = resp.code
-                    val respBody = resp.body?.string().orEmpty()
-                    if (code in 200..299) {
-                        return PushItemResult(
-                            ok = true,
-                            httpCode = code,
-                            mode = "lan",
-                            bytesTransferred = chunkBytes.size.toLong()
-                        )
-                    }
-                    // Roll back progress from failed attempt before retry/return
-                    val rollback = attemptWritten.getAndSet(0L)
-                    if (rollback > 0L) bytesSent.addAndGet(-rollback)
-                    val json = runCatching { JSONObject(respBody) }.getOrNull()
-                    val errCode = json?.optString("code", "").orEmpty().ifBlank { null }
-                    val rawErr = json?.optString("error", "").orEmpty().ifBlank { null }
-                    lastError = PushItemResult(
-                        ok = false,
-                        httpCode = code,
-                        mode = "failed",
-                        bytesTransferred = 0L,
-                        errorCode = errCode,
-                        errorMessage = mapProtocolError(code, errCode, rawErr),
-                        networkFailure = code >= 500
-                    )
-                    if (code in 400..499) return lastError!!
-                }
-            } catch (e: Exception) {
-                val rollback = attemptWritten.getAndSet(0L)
-                if (rollback > 0L) bytesSent.addAndGet(-rollback)
-                lastError = PushItemResult(
-                    ok = false,
-                    httpCode = -1,
-                    mode = "failed",
-                    bytesTransferred = 0L,
-                    errorMessage = e.message ?: "局域网分片 #$chunkIndex 传输中断",
-                    networkFailure = true
-                )
-            }
-            if (attempt < 2) {
-                runCatching { Thread.sleep(150L * (attempt + 1)) }
+                sink.flush()
             }
         }
-        return lastError ?: PushItemResult(
-            ok = false,
-            httpCode = -1,
-            mode = "failed",
-            bytesTransferred = 0L,
-            errorMessage = "局域网分片 #$chunkIndex 上传失败",
-            networkFailure = true
-        )
+        val started = System.nanoTime()
+        fun elapsedMs() = (System.nanoTime() - started) / 1_000_000L
+        var attempt = 0
+        while (true) {
+            checkpoint()
+            if (attempt > 0) {
+                revalidate()
+                if (recovery != null) {
+                    while (true) {
+                        val received = recovery.received(chunkIndex, ::elapsedMs)
+                        if (received == true) {
+                            checkpoint()
+                            if (reported < chunkBytes.size) onProgress(bytesSent.addAndGet((chunkBytes.size - reported).toLong()))
+                            return PushItemResult(true, 200, "lan", body.contentLength())
+                        }
+                        if (received == false) {
+                            // The source may have changed during address discovery or the receipt read.
+                            revalidate()
+                            break
+                        }
+                        var wait = lanRetryDelay(attempt++, elapsedMs()) ?: throw IOException("局域网分片恢复超时")
+                        while (wait > 0) {
+                            checkpoint()
+                            val step = minOf(wait, 100L)
+                            Thread.sleep(step)
+                            wait -= step
+                        }
+                        revalidate()
+                    }
+                }
+                if (elapsedMs() >= 90_000L) throw IOException("局域网分片恢复超时")
+            }
+            val request = Request.Builder()
+                .url("${recovery?.baseUrl ?: baseUrl}/api/v1/lan/multipart/$encodedTransferId/$chunkIndex")
+                .header("Authorization", "Bearer $token")
+                .put(body).build()
+            val call = client.newCall(request)
+            if (attempt > 0 && recovery != null) {
+                val remainingBudget = 90_000L - elapsedMs()
+                check(remainingBudget > 0)
+                call.timeout().timeout(remainingBudget, TimeUnit.MILLISECONDS)
+            }
+            calls.add(call)
+            try {
+                checkpoint()
+                call.useForSend(owner) { resp ->
+                    if (!resp.isSuccessful) {
+                        // Even a truncated error body must not turn a rejection into a retry.
+                        val json = runCatching { JSONObject(resp.peekBody(65536).string()) }.getOrNull()
+                        val code = json?.optString("code")?.ifBlank { null }
+                        return PushItemResult(false, resp.code, "failed", bytesSent.get(), code,
+                            mapProtocolError(resp.code, code, json?.optString("error")))
+                    }
+                    check(LanReceiptQuery.chunkAck(LanReceiptQuery.read(resp), chunkIndex, body.contentLength())) {
+                        "局域网分片回执不匹配"
+                    }
+                    return PushItemResult(true, resp.code, "lan", body.contentLength())
+                }
+            } catch (e: IOException) {
+                val disconnected = e is java.net.SocketException || e is java.net.SocketTimeoutException ||
+                    e is java.io.EOFException || e.cause is java.io.EOFException ||
+                    (e is java.net.ProtocolException && e.message == "unexpected end of stream")
+                // Some JDK/Android TLS stacks wrap a post-handshake reset as SSLException.
+                // Never treat a certificate, protocol or handshake failure as a short outage.
+                val wrappedReset = recovery != null && e.javaClass == javax.net.ssl.SSLException::class.java &&
+                    (e.cause is java.net.SocketException || e.cause is java.io.EOFException)
+                if ((!wrappedReset && (!disconnected || e is javax.net.ssl.SSLException)) || call.isCanceled() ||
+                    lanRetryDelay(attempt, elapsedMs()) == null) throw e
+            } finally {
+                calls.remove(call)
+            }
+            var remaining = lanRetryDelay(attempt++, elapsedMs()) ?: throw IOException("局域网分片恢复超时")
+            while (remaining > 0) {
+                checkpoint()
+                val slice = minOf(remaining, 100L)
+                Thread.sleep(slice)
+                remaining -= slice
+            }
+        }
     }
 
     private val sendClient by lazy { relayHttpClient.forSend() }
@@ -1238,7 +1373,7 @@ object AirClipNet {
             return PushItemResult(false, -1, "failed", 0, errorMessage = "发送授权已失效")
         }
         val permit = try {
-            if (resumeId == null) RelayPermit.request(sendClient, base, token, req, consent != null, ::current) else null
+            if (resumeId == null) RelayPermit.request(sendClient, base, token, req, consent?.option == SendOption.STORAGE, ::current) else null
         } catch (_: RelayPermit.Offline) {
             return PushItemResult(false, 409, "failed", 0, "PREFLIGHT_OFFLINE", "目标设备已离线，未上传")
         } catch (_: Exception) {
@@ -1595,6 +1730,7 @@ object AirClipNet {
         builder.header("X-AirClip-Mime", req.mimeType.ifBlank { "application/octet-stream" })
         builder.header("X-AirClip-Size", req.size.toString())
         builder.header("X-AirClip-Sync-Source", req.syncSource.ifBlank { "share" })
+        if (req.receiptSha256.isNotEmpty()) LanReceiptQuery.headers(builder, req)
     }
 
 
@@ -1650,13 +1786,19 @@ object AirClipNet {
             .url(urlStr)
             .post(body)
         applyAirClipHeaders(reqBuilder, token, req)
+        if (defaultSuccessMode == "lan") LanGapSender.headers(reqBuilder, req)
 
         return try {
             permit?.attach(reqBuilder)
-            client.newCall(reqBuilder.build()).execute().use { resp ->
+            req.checkGap?.invoke()
+            client.newCall(reqBuilder.build()).useForSend(TransferTasks.get(req)) { resp ->
                 val code = resp.code
                 val respBody = resp.body?.string().orEmpty()
                 val written = bytesWritten.get()
+                if (defaultSuccessMode == "lan" && code in 200..299 &&
+                    (code != 200 || (req.size >= 0 && written != req.size) || !LanReceiptQuery.ack(respBody, written))) {
+                    return LanReceiptQuery.unknown(code, written)
+                }
                 if (permit != null && code in 200..299) return relayReceipt(code, respBody, written, permit.storage)
                 when (code) {
                     200 -> {
@@ -2196,142 +2338,6 @@ object AirClipNet {
             }
         } catch (e: Exception) {
             ServerConfigInfo(ok = false, error = e.message ?: "连接服务器失败")
-        }
-    }
-
-    // Validate the wire length before the pull result replaces it with body.size.
-    private fun readClipboardBody(conn: HttpURLConnection, kind: String): ByteArray =
-        conn.inputStream.use { input ->
-            if (kind == "text") ReceivedText.readBytes(input, conn.contentLengthLong) else input.readBytes()
-        }
-
-    fun pullClipboardLan(
-        lanAddr: String,
-        certFp: String,
-        token: String,
-        timeoutMs: Int = 8000,
-        fromId: String = ""
-    ): ClipboardPullHttpResult {
-        var conn: HttpsURLConnection? = null
-        return try {
-            val pinned = createPinnedTls(certFp)
-            conn = (URL("https://$lanAddr/api/v1/lan/clipboard").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
-                instanceFollowRedirects = false
-                setRequestProperty("X-AirClip-From-Id",fromId)
-                sslSocketFactory = pinned.socketFactory
-                hostnameVerifier = pinned.hostnameVerifier
-                requestMethod = "GET"
-                connectTimeout = 2500
-                readTimeout = timeoutMs
-                setRequestProperty("Authorization", "Bearer $token")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val raw = readResponseBody(conn)
-                return ClipboardPullHttpResult(
-                    ok = false,
-                    mode = "lan",
-                    error = extractErrorMessage(raw) ?: "局域网读取剪贴板失败 (HTTP $code)"
-                )
-            }
-            val kind = conn.getHeaderField("X-AirClip-Kind")?.trim()?.lowercase().orEmpty().ifBlank { "empty" }
-            val mime = conn.getHeaderField("X-AirClip-Mime")?.trim().orEmpty()
-            val filename = urlDecodeHeader(conn.getHeaderField("X-AirClip-Filename").orEmpty())
-            val msg = urlDecodeHeader(conn.getHeaderField("X-AirClip-Message").orEmpty()).ifBlank { null }
-            val fromId = conn.getHeaderField("X-AirClip-From-Id")?.trim().orEmpty()
-            val fromName = urlDecodeHeader(conn.getHeaderField("X-AirClip-From-Name").orEmpty())
-            val body = readClipboardBody(conn, kind)
-            ClipboardPullHttpResult(
-                ok = true,
-                kind = kind,
-                mimeType = mime,
-                filename = filename,
-                fromDeviceId = fromId,
-                fromDeviceName = fromName,
-                mode = "lan",
-                message = msg,
-                body = body
-            )
-        } catch (e: Exception) {
-            ClipboardPullHttpResult(
-                ok = false,
-                mode = "lan",
-                error = e.message ?: "局域网连接失败"
-            )
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    fun pullClipboardRelay(
-        serverUrl: String,
-        token: String,
-        fromDeviceId: String,
-        toDeviceId: String,
-        allowContent: Boolean,
-        timeoutMs: Int = 12000
-    ): ClipboardPullHttpResult {
-        val base = serverUrl.trim().trimEnd('/')
-        if (base.isEmpty() || token.isBlank()) {
-            return ClipboardPullHttpResult(ok = false, mode = "stream", error = "未配置公网服务器")
-        }
-        var conn: HttpURLConnection? = null
-        return try {
-            val payload = JSONObject().apply {
-                put("from_device_id", fromDeviceId)
-                put("to_device_id", toDeviceId)
-            }.toString().toByteArray(Charsets.UTF_8)
-            conn = (URL("$base/api/v1/clipboard/pull").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 5000
-                readTimeout = timeoutMs
-                setRequestProperty("Authorization", "Bearer $token")
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setFixedLengthStreamingMode(payload.size)
-            }
-            conn.outputStream.use { it.write(payload) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val raw = readResponseBody(conn)
-                val errCode = runCatching { JSONObject(raw).optString("code", "") }.getOrDefault("")
-                return ClipboardPullHttpResult(
-                    ok = false,
-                    mode = "stream",
-                    targetOffline = code == 409 && errCode == "TARGET_OFFLINE",
-                    error = extractErrorMessage(raw) ?: "拉取电脑剪贴板失败 (HTTP $code)"
-                )
-            }
-            val kind = conn.getHeaderField("X-AirClip-Kind")?.trim()?.lowercase().orEmpty().ifBlank { "empty" }
-            val mime = conn.getHeaderField("X-AirClip-Mime")?.trim().orEmpty()
-            val filename = urlDecodeHeader(conn.getHeaderField("X-AirClip-Filename").orEmpty())
-            val msg = urlDecodeHeader(conn.getHeaderField("X-AirClip-Message").orEmpty()).ifBlank { null }
-            val fromId = conn.getHeaderField("X-AirClip-From-Id")?.trim().orEmpty()
-            val fromName = urlDecodeHeader(conn.getHeaderField("X-AirClip-From-Name").orEmpty())
-            if (!allowContent && kind != "queued") {
-                return ClipboardPullHttpResult(ok = false, mode = "stream", error = "已关闭公网中转，请通过直连发送剪贴板内容")
-            }
-            val body = if (allowContent) readClipboardBody(conn, kind) else ByteArray(0)
-            ClipboardPullHttpResult(
-                ok = true,
-                kind = kind,
-                mimeType = mime,
-                filename = filename,
-                fromDeviceId = fromId,
-                fromDeviceName = fromName,
-                mode = "stream",
-                message = msg,
-                body = body
-            )
-        } catch (e: Exception) {
-            ClipboardPullHttpResult(
-                ok = false,
-                mode = "stream",
-                error = e.message ?: "请求服务器失败"
-            )
-        } finally {
-            conn?.disconnect()
         }
     }
 

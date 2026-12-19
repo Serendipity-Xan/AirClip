@@ -38,7 +38,6 @@ const (
 	wsExToolWindow     = 0x00000080
 	wsExLayered        = 0x00080000
 	wsExNoActivate     = 0x08000000
-	swShowNoActivate   = 4
 	swHide             = 0
 	lwaAlpha           = 0x00000002
 	msgfltAllow        = 1
@@ -60,6 +59,7 @@ const (
 	defaultCharset = 1
 	cleartypeQual  = 5
 
+	timerIDDropZonePeers    = 13
 	timerIDDropZoneHover    = 11
 	timerIDDropZoneAutoHide = 12
 
@@ -134,31 +134,30 @@ type paintStruct struct {
 	rgbReserved [32]byte
 }
 
-type dropSlot struct {
-	deviceID string
-	name     string
-	online   bool
-	lanFound bool
-	allowed int
-	fallback string
-	bounds   rect
-}
-
 type dropZoneOverlay struct {
-	app        *App
-	hWnd       uintptr
-	visible    bool
-	dragDriven bool
-	generation uint64
-	slots      []dropSlot
-	hoverIndex int
-	lastWidth  int32
-	lastHeight int32
-	monitor    uintptr
-	dpi        int32
-	fontTitle  uintptr
-	fontDevice uintptr
-	fontSub    uintptr
+	group         uint64
+	session       uint64
+	refreshing    bool
+	stale         bool
+	app           *App
+	hWnd          uintptr
+	visible       bool
+	dragDriven    bool
+	preview       bool
+	position      config.DropPosition
+	dark          bool
+	accent        string
+	picker        rect
+	slots         []dropSlot
+	hoverIndex    int
+	lastWidth     int32
+	lastHeight    int32
+	geometryDirty bool
+	monitor       uintptr
+	dpi           int32
+	fontTitle     uintptr
+	fontDevice    uintptr
+	fontSub       uintptr
 }
 
 // rgbColor builds a Win32 COLORREF (0x00BBGGRR).
@@ -194,7 +193,7 @@ func newDropZoneOverlay(app *App, hInst uintptr) (*dropZoneOverlay, error) {
 		return nil, fmt.Errorf("CreateWindowExW dropzone: %w", err)
 	}
 
-	procSetLayeredWindowAttrs.Call(hWnd, 0, 240, lwaAlpha)
+	procSetLayeredWindowAttrs.Call(hWnd, 0, 255, lwaAlpha)
 	procDragAcceptFiles.Call(hWnd, 1)
 	// Allow WM_DROPFILES across privilege boundaries if needed.
 	procChangeWindowMessageFilter.Call(hWnd, wmDropFiles, msgfltAllow, 0)
@@ -204,7 +203,16 @@ func newDropZoneOverlay(app *App, hInst uintptr) (*dropZoneOverlay, error) {
 	return &dropZoneOverlay{app: app, hWnd: hWnd, hoverIndex: -1}, nil
 }
 
+// The progress panel also uses this font owner, at its original sizes.
 func (dz *dropZoneOverlay) setFonts(dpi int32) {
+	dz.createFonts(dpi, 20, 21, 16)
+}
+
+func (dz *dropZoneOverlay) setDropFonts(dpi int32) {
+	dz.createFonts(dpi, 15, 12, 11)
+}
+
+func (dz *dropZoneOverlay) createFonts(dpi, title, device, sub int32) {
 	dz.releaseFonts()
 	dz.dpi = dpi
 	fontFace, _ := windows.UTF16PtrFromString("Microsoft YaHei UI")
@@ -219,9 +227,9 @@ func (dz *dropZoneOverlay) setFonts(dpi int32) {
 		return h
 	}
 
-	dz.fontTitle = makeFont(-dz.px(20), fwBold)
-	dz.fontDevice = makeFont(-dz.px(21), fwSemibold)
-	dz.fontSub = makeFont(-dz.px(16), fwNormal)
+	dz.fontTitle = makeFont(-dz.px(title), fwBold)
+	dz.fontDevice = makeFont(-dz.px(device), fwSemibold)
+	dz.fontSub = makeFont(-dz.px(sub), fwNormal)
 }
 
 func (dz *dropZoneOverlay) destroy() {
@@ -229,6 +237,8 @@ func (dz *dropZoneOverlay) destroy() {
 		return
 	}
 	if dz.hWnd != 0 {
+		dz.visible = false
+		procKillTimer.Call(dz.hWnd, timerIDDropZonePeers)
 		procKillTimer.Call(dz.hWnd, timerIDDropZoneHover)
 		procKillTimer.Call(dz.hWnd, timerIDDropZoneAutoHide)
 		procDestroyWindow.Call(dz.hWnd)
@@ -249,15 +259,23 @@ func (dz *dropZoneOverlay) releaseFonts() {
 }
 
 func (dz *dropZoneOverlay) show(dragDriven bool) {
-	if dz == nil || dz.hWnd == 0 {
+	if dz == nil || dz.hWnd == 0 || dz.preview {
 		return
 	}
+	dz.showPanel(dragDriven)
+}
+
+func (dz *dropZoneOverlay) showPanel(dragDriven bool) {
+	dz.syncAppearance()
 	procKillTimer.Call(dz.hWnd, timerIDDropZoneAutoHide)
 
 	var state MenuState
 	if dz.app.cb.GetMenuState != nil {
 		state = dz.app.cb.GetMenuState()
 	}
+	dz.session++
+	dz.stale, dz.refreshing = false, false
+	dz.group = state.GroupGeneration
 	dz.slots = dropSlots(state)
 	var cur point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
@@ -265,51 +283,25 @@ func (dz *dropZoneOverlay) show(dragDriven bool) {
 	dz.dragDriven = dragDriven
 	dz.hoverIndex = -1
 	dz.visible = true
-	dz.generation++
-	if discover := dz.app.cb.DiscoverLAN; discover != nil {
-		generation := dz.generation
-		go func() {
-			discover()
-			dz.app.postUI(func() {
-				if !dz.visible || dz.generation != generation {
-					return
-				}
-				if dz.app.cb.GetMenuState == nil {
-					return
-				}
-				dz.refreshSlots(dz.app.cb.GetMenuState())
-				procInvalidateRect.Call(dz.hWnd, 0, 0)
-			})
-		}()
+	// Discovery may change the status of existing cards, never their identity.
+	if discover := dz.app.cb.DiscoverLAN; !dz.preview && discover != nil {
+		go discover()
 	}
 
+	// place uses SWP_SHOWWINDOW | SWP_NOACTIVATE. Never reveal stale
+	// coordinates when the monitor disappeared during the lookup.
 	dz.place(cursorMonitor(cur))
-	procShowWindow.Call(dz.hWnd, swShowNoActivate)
-	procInvalidateRect.Call(dz.hWnd, 0, 1)
 	procSetTimer.Call(dz.hWnd, timerIDDropZoneHover, 35, 0)
-}
-
-// Never reassign an existing card during a drag, even if discovery changes ordering.
-func (dz *dropZoneOverlay) refreshSlots(st MenuState) {
-	for i := range dz.slots {
-		s := &dz.slots[i]
-		for _, t := range st.Targets {
-			next := t.dropSlot()
-			if t.DeviceID == s.deviceID || (s.deviceID == "" && next.lanFound && (st.DefaultID == "" || st.DefaultID == t.DeviceID)) {
-				next.bounds = s.bounds
-				*s = next
-				break
-			}
-		}
-	}
+	procSetTimer.Call(dz.hWnd, timerIDDropZonePeers, 400, 0)
 }
 
 func (dz *dropZoneOverlay) hide() {
-	if dz == nil || dz.hWnd == 0 {
+	if dz == nil || dz.hWnd == 0 || dz.preview {
 		return
 	}
 	procKillTimer.Call(dz.hWnd, timerIDDropZoneHover)
 	procKillTimer.Call(dz.hWnd, timerIDDropZoneAutoHide)
+	procKillTimer.Call(dz.hWnd, timerIDDropZonePeers)
 	dz.visible = false
 	dz.dragDriven = false
 	dz.hoverIndex = -1
@@ -317,7 +309,7 @@ func (dz *dropZoneOverlay) hide() {
 }
 
 func (dz *dropZoneOverlay) scheduleAutoHide(delayMs uint32) {
-	if dz == nil || dz.hWnd == 0 || !dz.visible {
+	if dz == nil || dz.hWnd == 0 || !dz.visible || dz.preview {
 		return
 	}
 	procSetTimer.Call(dz.hWnd, timerIDDropZoneAutoHide, uintptr(delayMs), 0)
@@ -329,7 +321,7 @@ func (dz *dropZoneOverlay) updateHoverFromCursor() {
 	}
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	if mon := cursorMonitor(pt); dz.dragDriven && mon != 0 && mon != dz.monitor {
+	if mon := cursorMonitor(pt); mon != 0 && (mon != dz.monitor || dz.geometryDirty) {
 		dz.place(mon)
 	}
 	procScreenToClient.Call(dz.hWnd, uintptr(unsafe.Pointer(&pt)))
@@ -340,25 +332,96 @@ func (dz *dropZoneOverlay) updateHoverFromCursor() {
 	}
 }
 
+// Do not block the mouse hook on menu construction or apply a late result to
+// the next drag. The actual drop is checked again even between timer ticks.
+func (dz *dropZoneOverlay) refreshPeers() {
+	get := dz.app.cb.GetMenuState
+	if !dz.visible || dz.refreshing || dz.stale || get == nil {
+		return
+	}
+	dz.refreshing = true
+	session := dz.session
+	go func() {
+		st := get()
+		dz.app.postUI(func() {
+			if !dz.visible || session != dz.session {
+				return
+			}
+			dz.refreshing = false
+			if dz.preview {
+				dz.refreshPreview(st)
+				return
+			}
+			if dz.refreshSlots(st) {
+				dz.updateHoverFromCursor()
+				procInvalidateRect.Call(dz.hWnd, 0, 0)
+			}
+		})
+	}()
+}
+
+const pickerHit = -2
+
+// The clipped corners of a rounded card are background, not drop targets.
+func (r rect) contains(x, y, radius int32) bool {
+	if x < r.Left || x >= r.Right || y < r.Top || y >= r.Bottom {
+		return false
+	}
+	dx := max(0, radius-min(x-r.Left, r.Right-1-x))
+	dy := max(0, radius-min(y-r.Top, r.Bottom-1-y))
+	return dx*dx+dy*dy <= radius*radius
+}
+
 func (dz *dropZoneOverlay) hitTestSlot(x, y int32) int {
+	if dz.preview || dz.stale {
+		return -1
+	}
+	if dz.picker.contains(x, y, dz.px(8)) {
+		return pickerHit
+	}
 	for i, s := range dz.slots {
-		if x >= s.bounds.Left && x < s.bounds.Right && y >= s.bounds.Top && y < s.bounds.Bottom {
+		if !s.disabled && s.bounds.contains(x, y, dz.px(8)) {
 			return i
 		}
 	}
 	return -1
 }
 
+// Only the picker may dispatch a successful drop with an empty ID.
+func (dz *dropZoneOverlay) dropTarget(x, y int32) (string, uint64, bool) {
+	switch idx := dz.hitTestSlot(x, y); idx {
+	case pickerHit:
+		return "", 0, true
+	case -1:
+		return "", 0, false
+	default:
+		s := dz.slots[idx]
+		return s.deviceID, s.version, s.deviceID != ""
+	}
+}
+
 func (dz *dropZoneOverlay) handleDropFiles(hDrop uintptr) {
 	defer procDragFinish.Call(hDrop)
+	if dz.preview {
+		return
+	}
 
 	var pt point
-	procDragQueryPoint.Call(hDrop, uintptr(unsafe.Pointer(&pt)))
+	client, _, _ := procDragQueryPoint.Call(hDrop, uintptr(unsafe.Pointer(&pt)))
+	visible := dz.visible
+	dz.hide()
+	if !visible || client == 0 || dz.app.cb.OnDropFiles == nil || dz.app.cb.GetMenuState == nil {
+		return
+	}
+	dz.refreshSlots(dz.app.cb.GetMenuState())
+	targetID, version, hit := dz.dropTarget(pt.x, pt.y)
+	if !hit {
+		return
+	}
 
 	count, _, _ := procDragQueryFileW.Call(hDrop, 0xFFFFFFFF, 0, 0)
 	n := int(count)
 	if n <= 0 {
-		dz.hide()
 		return
 	}
 
@@ -375,16 +438,8 @@ func (dz *dropZoneOverlay) handleDropFiles(hDrop uintptr) {
 		}
 	}
 
-	// Gaps and the header must never silently send to a different default.
-	slotIdx := dz.hitTestSlot(pt.x, pt.y)
-	dz.hide()
-	if slotIdx < 0 {
-		return
-	}
-	targetID := dz.slots[slotIdx].deviceID
-
-	if len(paths) > 0 && dz.app.cb.OnDropFiles != nil {
-		go dz.app.cb.OnDropFiles(targetID, paths)
+	if len(paths) == n {
+		go dz.app.cb.OnDropFiles(dz.group, version, targetID, paths)
 	}
 }
 
@@ -396,75 +451,7 @@ func (dz *dropZoneOverlay) paint() {
 	}
 	defer procEndPaint.Call(dz.hWnd, uintptr(unsafe.Pointer(&ps)))
 
-	// Background (#0F172A) + subtle outer border (#334155)
-	bgBrush, _, _ := procCreateSolidBrush.Call(rgbColor(15, 23, 42))
-	borderPen, _, _ := procCreatePen.Call(psSolid, uintptr(dz.px(2)), rgbColor(79, 70, 229))
-	oldBrush, _, _ := procSelectObject.Call(hdc, bgBrush)
-	oldPen, _, _ := procSelectObject.Call(hdc, borderPen)
-	procRoundRect.Call(hdc, 0, 0, uintptr(dz.lastWidth), uintptr(dz.lastHeight), uintptr(dz.px(26)), uintptr(dz.px(26)))
-	procSelectObject.Call(hdc, oldBrush)
-	procSelectObject.Call(hdc, oldPen)
-	procDeleteObject.Call(bgBrush)
-	procDeleteObject.Call(borderPen)
-
-	procSetBkMode.Call(hdc, transparentBk)
-
-	// Header title: "发送至 AirClip"
-	titleText := "AirClip · 拖到设备上松手发送"
-	if len(dz.slots) == 1 && dz.slots[0].allowed == config.Local {
-		titleText = "AirClip · 仅局域网发送"
-	}
-	oldFont, _, _ := procSelectObject.Call(hdc, dz.fontTitle)
-	procSetTextColor.Call(hdc, rgbColor(248, 250, 252))
-	titleRect := rect{Left: dz.px(12), Right: dz.lastWidth - dz.px(12), Bottom: dz.px(54)}
-	drawWinText(hdc, titleText, &titleRect, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
-	procSelectObject.Call(hdc, oldFont)
-
-	// Device drop target cards
-	for i, s := range dz.slots {
-		hovered := i == dz.hoverIndex
-		var fill, stroke, textCol, subCol uintptr
-		if hovered {
-			fill = rgbColor(55, 48, 163)     // Indigo 800
-			stroke = rgbColor(129, 140, 248) // Indigo 400
-			textCol = rgbColor(255, 255, 255)
-			subCol = rgbColor(224, 231, 255)
-		} else {
-			fill = rgbColor(30, 41, 59)   // Slate 800
-			stroke = rgbColor(51, 65, 85) // Slate 700
-			textCol = rgbColor(241, 245, 249)
-			subCol = rgbColor(148, 163, 184)
-		}
-
-		cb, _, _ := procCreateSolidBrush.Call(fill)
-		cp, _, _ := procCreatePen.Call(psSolid, uintptr(dz.px(2)), stroke)
-		ob, _, _ := procSelectObject.Call(hdc, cb)
-		op, _, _ := procSelectObject.Call(hdc, cp)
-		procRoundRect.Call(hdc, uintptr(s.bounds.Left), uintptr(s.bounds.Top), uintptr(s.bounds.Right), uintptr(s.bounds.Bottom), uintptr(dz.px(18)), uintptr(dz.px(18)))
-		procSelectObject.Call(hdc, ob)
-		procSelectObject.Call(hdc, op)
-		procDeleteObject.Call(cb)
-		procDeleteObject.Call(cp)
-
-		// Device name
-		of1, _, _ := procSelectObject.Call(hdc, dz.fontDevice)
-		procSetTextColor.Call(hdc, textCol)
-		mid := (s.bounds.Top + s.bounds.Bottom) / 2
-		nameRect := rect{Left: s.bounds.Left + dz.px(12), Top: s.bounds.Top + dz.px(6), Right: s.bounds.Right - dz.px(12), Bottom: mid + dz.px(4)}
-		drawWinText(hdc, s.name, &nameRect, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
-		procSelectObject.Call(hdc, of1)
-
-		// Subtitle
-		sub := s.subtitle()
-		if s.lanFound && !hovered {
-			subCol = rgbColor(110, 231, 183)
-		}
-		of2, _, _ := procSelectObject.Call(hdc, dz.fontSub)
-		procSetTextColor.Call(hdc, subCol)
-		subRect := rect{Left: nameRect.Left, Top: mid, Right: nameRect.Right, Bottom: s.bounds.Bottom - dz.px(9)}
-		drawWinText(hdc, sub, &subRect, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
-		procSelectObject.Call(hdc, of2)
-	}
+	dz.paintDropPanel(hdc)
 }
 
 func drawWinText(hdc uintptr, text string, r *rect, flags uintptr) {
@@ -489,6 +476,13 @@ func dropZoneWndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	if app != nil && app.dropZone != nil && app.dropZone.hWnd == hWnd {
 		dz := app.dropZone
 		switch msg {
+		case 0x1a, 0x31a, 0x7e, 0x2e0: // settings/theme/display/DPI change
+			if dz.visible {
+				dz.syncAppearance()
+				// Defer layout to the hover timer. DPI can change during SetWindowPos.
+				dz.geometryDirty = true
+				procInvalidateRect.Call(hWnd, 0, 0)
+			}
 		case wmEraseBkgnd:
 			return 1
 		case wmPaint:
@@ -498,6 +492,10 @@ func dropZoneWndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			dz.handleDropFiles(wParam)
 			return 0
 		case wmTimer:
+			if wParam == timerIDDropZonePeers {
+				dz.refreshPeers()
+				return 0
+			}
 			if wParam == timerIDDropZoneHover {
 				dz.updateHoverFromCursor()
 				return 0

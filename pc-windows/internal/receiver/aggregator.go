@@ -38,12 +38,13 @@ type DeliveryEvent struct {
 }
 
 type receivedItem struct {
-	meta   protocol.TransferMeta
-	path   string
-	text   string
-	bytes  int64
-	check  func() error
-	digest [sha256.Size]byte
+	meta       protocol.TransferMeta
+	path       string
+	text       string
+	bytes      int64
+	check      func() error
+	digest     [sha256.Size]byte
+	lanReceipt bool
 }
 
 // Aggregator buffers incoming transfers, manages atomic vs immediate batch delivery,
@@ -54,6 +55,7 @@ type Aggregator struct {
 	echoGuard            *clipboard.EchoGuard
 	getConfig            func() config.Config
 	inactivityTimeout    time.Duration
+	lanBatchGap          time.Duration
 	onDelivered          func(DeliveryEvent)
 	onPublished          func(protocol.TransferMeta, string, string)
 	onDuplicate          func(protocol.TransferMeta)
@@ -78,7 +80,10 @@ type AggregatorOptions struct {
 	EchoGuard         *clipboard.EchoGuard
 	GetConfig         func() config.Config
 	InactivityTimeout time.Duration
-	OnDelivered       func(DeliveryEvent)
+	// LANBatchGap optionally extends the atomic clipboard wait between
+	// receipt-verified LAN files. Zero preserves the regular inactivity timer.
+	LANBatchGap time.Duration
+	OnDelivered func(DeliveryEvent)
 	// OnPublished reports the actual, collision-free path before batch clipboard delivery.
 	OnPublished func(protocol.TransferMeta, string, string)
 	// OnDuplicate suppresses a redundant history entry for an acknowledged retry.
@@ -102,6 +107,7 @@ func NewAggregator(opts AggregatorOptions) *Aggregator {
 		echoGuard:            opts.EchoGuard,
 		getConfig:            opts.GetConfig,
 		inactivityTimeout:    timeout,
+		lanBatchGap:          opts.LANBatchGap,
 		onDelivered:          opts.OnDelivered,
 		onPublished:          opts.OnPublished,
 		onDuplicate:          opts.OnDuplicate,
@@ -284,6 +290,10 @@ func (a *Aggregator) CreateCacheFile(batchID, filename string) (*os.File, string
 // IngestVerifiedFile reuses the transport's local digest. It is never taken
 // from peer-supplied metadata or headers.
 func (a *Aggregator) IngestVerifiedFile(meta protocol.TransferMeta, path string, size int64, digest [32]byte, check func() error) error {
+	return a.ingestVerifiedFile(meta, path, size, digest, check, false)
+}
+
+func (a *Aggregator) ingestVerifiedFile(meta protocol.TransferMeta, path string, size int64, digest [32]byte, check func() error, lanReceipt bool) error {
 	meta, err := a.admit(meta)
 	if err != nil {
 		return err
@@ -295,7 +305,7 @@ func (a *Aggregator) IngestVerifiedFile(meta protocol.TransferMeta, path string,
 	if !info.Mode().IsRegular() || info.Size() != size {
 		return fmt.Errorf("接收文件大小不符，预期 %d 字节", size)
 	}
-	return a.commit(receivedItem{meta: meta, path: path, bytes: size, digest: digest, check: check})
+	return a.commit(receivedItem{meta: meta, path: path, bytes: size, digest: digest, check: check, lanReceipt: lanReceipt})
 }
 
 // IngestCachedFile delivers an already-verified file saved in CacheManager through the exact same
@@ -459,6 +469,9 @@ func FormatNotification(ev DeliveryEvent) (title, body string) {
 		return "AirClip 剪贴板写入失败", fmt.Sprintf("收到来自 %s 的内容（%s），但写入剪贴板失败：%v", from, route, ev.Err)
 	}
 
+	if ev.WrittenAs == "saved" {
+		return "AirClip 已保存部分文件", fmt.Sprintf("来自 %s 的 %d 项已保存（%s），未写入剪贴板", from, ev.Count, route)
+	}
 	if ev.WrittenAs == "text" {
 		if ev.TextPreview != "" {
 			return "AirClip 已写入文本", fmt.Sprintf("收到来自 %s 的文本（%s）：%s", from, route, ev.TextPreview)

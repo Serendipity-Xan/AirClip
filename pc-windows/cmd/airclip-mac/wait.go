@@ -26,8 +26,12 @@ func (a *engine) refreshDiscovery() {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	a.discoveryEpoch++
-	for _, p := range a.peers {
+	c, now := a.store.Get(), time.Now()
+	for id, p := range a.peers {
 		a.refreshHints = append(a.refreshHints, p)
+		if entry, ok := a.recent[id]; ok {
+			a.rememberHintLocked(c, entry, now)
+		}
 	}
 	a.recent, a.discovered, a.peers = nil, nil, nil
 	a.emitNetworkLocked(command{})
@@ -39,7 +43,7 @@ func (a *engine) networkChanged() {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	a.discoveryEpoch++
-	a.recent, a.refreshHints = nil, nil
+	a.recent, a.refreshHints, a.recovery = nil, nil, nil
 	if a.netState.cancel != nil {
 		a.restartNetworkLocked(command{})
 	}
@@ -67,15 +71,18 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 	if a.recent == nil {
 		a.recent = make(map[string]seenPeer)
 	}
-	self := a.store.Get().DeviceID
+	c := a.store.Get()
+	self := c.DeviceID
 	for _, p := range fresh {
 		if p.DeviceID != "" && p.DeviceID != self && p.LANCertFP != "" {
+			delete(a.recovery, p.DeviceID)
 			a.recent[p.DeviceID] = seenPeer{p, now}
 		}
 	}
 	list := make([]protocol.DeviceInfo, 0, len(a.recent))
 	for id, entry := range a.recent {
 		if now.Sub(entry.seen) >= presenceTTL {
+			a.rememberHintLocked(c, entry, now)
 			delete(a.recent, id)
 			continue
 		}

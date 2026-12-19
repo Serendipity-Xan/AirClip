@@ -5,7 +5,22 @@ function fileIcon(item) {
   return `<span class="file-icon ${color}">${tile(kind, color)}<b>${svg(item.Sending ? 'upload' : 'download')}</b></span>`;
 }
 const dlg = $("dialog"), section = $("section");
-let s = {}, page = -1, tab = 0, lastTab = 2, detail = "", selected = new Set(), liveRows = [];
+let s = {}, page = -1, tab = 0, lastTab = 2, detail = "", liveRows = [];
+// Batch controls and individual controls have independent selections.
+const batchSelection = new Set(), itemSelection = new Set();
+let batchOrder = [], noticeTarget = null;
+const selection = () => detail ? itemSelection : batchSelection;
+const displayKey = (d, prefix) => d.DisplayID ? `display:${d.DisplayID}` : `${prefix}:${d.ID}`;
+const rowKey = ([t]) => detail ? `item:${t.ID}` :
+  (t.Sending && Object.hasOwn(s.displayBatches || {}, t.Batch) ? `display:${s.displayBatches[t.Batch]}` : `batch:${t.Batch}`);
+function leaveTransfers() {
+  noticeTarget = null;
+  liveRows = [];
+  detail = '';
+  batchOrder = [];
+  batchSelection.clear();
+  itemSelection.clear();
+}
 let records = [], version = -1, system = {}, pending = [], rectSig, notice, submit;
 function toast(t) {
   clearTimeout(notice);
@@ -22,20 +37,24 @@ function report(error) {
   else toast(message);
 }
 window.onunhandledrejection = (e) => report(e.reason);
-function modal(title, html, label = "", confirm = null, danger = false) {
+function modal(title, html, label = "", confirm = null, danger = false, dismiss = '取消') {
   submit = confirm;
   dlg.innerHTML = `<div class="bar"><h2 id="title">${title}</h2>${tool("close", "关闭", "close")}</div>
     ${html}<p id="error" role="alert" class="danger"></p>
-    ${label ? `<div class="actions end">${btn("close", "取消")}${btn("confirm", label, "", danger ? "danger" : "primary")}</div>` : ""}`;
+    ${label ? `<div class="actions end">${btn("close", dismiss)}${btn("confirm", label, "", danger ? "danger" : "primary")}</div>` : ""}`;
   dlg.classList.toggle('channel-editor', !!dlg.querySelector('#opt0'));
   if (!dlg.open) dlg.showModal();
   dlg.scrollTop = 0;
   moveDrop();
 }
+let shortcutCloseHandled = false;
 dlg.onclose = () => {
+  const handled = shortcutCloseHandled;
+  shortcutCloseHandled = false;
   if (dlg.open) return;
   dlg.replaceChildren();
   submit = null;
+  if (!handled) stopShortcutCapture().catch(report);
   moveDrop();
 };
 // Native HDROP sits over the visible part of the drop zone in physical pixels.
@@ -99,64 +118,118 @@ function serverState() {
 }
 const visible = () => s.devices.filter((d) => !d.hidden);
 function target() {
-  const peers = visible().filter((d) => d.available);
+  const peers = visible();
   if (s.target) return peers.find((d) => d.id === s.target);
-  // Match sender.ResolveTarget. The host sorts LAN and online devices first.
-  return peers.length === 1 ? peers[0] : peers.find((d) => d.lan || d.online);
+  return peers.length === 1 && !s.confirmTarget ? peers[0] : undefined;
 }
 function sendTarget() {
-  return { id: s.target || (s.devices && target()?.id) || "", version: s.sendGroup, value: s.disconnect ? "" : s.server };
+  const peerVersion = s.devices?.find(d => d.id === s.target)?.peerVersion || 0;
+  return { id: s.target || "", version: s.sendGroup, peerVersion, listVersion: s.listVersion, value: s.disconnect ? "" : s.server };
 }
-function renderSendWait(offer) {
-  const el = $("#sendWait");
-  if (!offer) {
-    if (!el.hidden) { el.hidden = true; el.replaceChildren(); delete el.dataset.offer; moveDrop(); }
-    return;
+// Authorization belongs exclusively to the independent native dialog.
+function waitingCard(d, draft = false) {
+  const key = displayKey(d, draft ? 'draft' : 'wait');
+  const button = (a, label) => `<button class="small" data-action="${a}" data-job="${esc(d.ID)}">${label}</button>`;
+  let reason, hint, extra = '', primary;
+  if (d.Phase) {
+    reason = d.Phase;
+    hint = '当前不可操作，请稍候';
+    primary = '';
+  } else if (draft) {
+    const until = new Date(d.Expires * 1000).toLocaleString('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+    reason = '尚未发送';
+    hint = `仅本机保留 · ${until} 到期`;
+    extra = button('discardDraft','移除');
+    primary = button('resumeDraft','重新核验');
+  } else {
+    reason = '等待确认通道';
+    hint = '请在独立确认窗口中选择通道或取消发送';
+    primary = '';
   }
-  if (el.dataset.offer !== offer.ID) {
-    el.dataset.offer = offer.ID;
-    el.hidden = false;
-    el.innerHTML = `<div class="row"><div class="grow"><h3 class="cut">等待与 ${esc(offer.Target)} 直连</h3>
-      <p class="cut">${esc(offer.Summary)}</p></div><strong></strong></div>
-      <p>超时自动取消。${offer.CanStore ? '改用公网暂存将允许服务器保存本批内容。' : ''}</p>
-      <div class="actions"><button class="secondary">取消等待</button>${offer.CanStore ? '<button class="primary" data-store>改用公网暂存</button>' : ''}</div>`;
-    for (const button of el.querySelectorAll('button')) {
-      button.onclick = async () => {
-        for (const b of el.querySelectorAll('button')) b.disabled = true;
-        try { await call('sendChoice', { id: offer.ID, flag: button.hasAttribute('data-store') }); }
-        catch (error) { report(error); }
-        finally { await poll(); }
-      };
-    }
-    moveDrop();
-  }
-  el.querySelector('strong').textContent = `${offer.Seconds} 秒`;
+  return `${cardStart(key, d.Summary, key)}${fileIcon({Sending:true, Name:d.Summary})}
+    <div class="grow"><h3 class="cut" title="${esc(d.Summary)}">${esc(d.Summary)}</h3>
+    <p class="wait-peer" title="${esc(d.Target)} · ${esc(reason)}"><span class="cut">${esc(d.Target)}</span> · ${esc(reason)}</p></div>
+    ${extra}<strong class="danger">${d.Phase ? '准备中' : draft ? '未发送' : '等待中'}</strong></div>
+    <div class="track"></div><div class="row sub"><span class="grow cut" title="${esc(hint)}">${esc(hint)}</span>${primary}</div></div>`;
 }
 function targetOptions(current, allPeers = false) {
   const peers = visible().filter((d) => allPeers || d.available);
-  return `<option value="">自动选择（优先局域网）</option>` +
+  return `<option value="">多台设备时询问</option>` +
     (current && !peers.some((d) => d.id === current) ? `<option selected value="${esc(current)}">未发现 · ${esc(current.slice(-6))}</option>` : "") +
     peers.map((d) => `<option value="${esc(d.id)}" ${current === d.id ? "selected" : ""}>${esc(nameOf(d))} · ${esc(d.id.slice(-6))} · ${esc(d.presence)}</option>`).join("");
 }
-let phoneRequest = 0;
-function choosePhone() {
-  const phones = visible().filter(d => d.id && d.id !== s.id && /^android$/i.test(d.platform));
-  const version = s.phoneGroup, value = s.disconnect ? '' : s.server;
-  const hint = '请让手机 AirClip 保持前台。拉取的文本或图片将替换本机剪贴板内容。';
-  if (!phones.length) return modal('拉取剪贴板', `<p>未发现可用的 Android 手机，请配对后重新探测。</p><p>${hint}</p>`);
-  const options = phones.map(d => `<option value="${esc(d.id)}">${esc(nameOf(d))} · ${esc(d.id)} · ${esc(d.presence)}</option>`);
-  modal('拉取剪贴板', `<select id="phoneSource" aria-label="选择 Android 手机">
-    <option value="" disabled selected>请选择 Android 手机</option>${options.join('')}</select><p>${hint}</p>`, '拉取剪贴板', async () => {
-    const id = $('#phoneSource').value;
-    if (!id) throw Error('请选择要拉取的手机');
-    phoneRequest = await call('pullPhone', { id, version, value });
-    toast('正在拉取，请让手机 AirClip 保持前台');
-  });
+let phoneRequest = 0, lastPullTicket = 0;
+function pullBlocked(d) {
+  if (d.pullUnsupported === true) return '当前版本不支持拉取，请升级对方的 AirClip';
+  if (!d.platform) return '平台未知，请重新探测';
+  if (!/^(android|windows|macos)$/i.test(d.platform)) return '拉取能力未知，请重新探测';
+  if (d.conflict) return '请先解决通道设置冲突';
+  if (d.pullReason) return d.pullReason;
+  if (!(d.mask & 1) && (!/^android$/i.test(d.platform) || !(d.mask & 4))) return '请先启用局域网直连';
+  return '';
+}
+function canPullWAN(d, state) {
+  return /^android$/i.test(d.platform) && d.online && !!(d.mask & 4) &&
+    state.online && !state.disconnect && !!state.server && !pullBlocked(d);
+}
+const pullPeers = () => visible().filter(d => d.id && d.id !== s.id);
+const pullDefault = peers => s.pullSource ? peers.find(d => d.id === s.pullSource) : peers.length === 1 ? peers[0] : undefined;
+const pullServer = snapshot => snapshot.disconnect ? '' : snapshot.server;
+const pullWAN = () => check('wanPull', '本次允许通过公网获取', false, '仅局域网不可用时使用在线中转，不会暂存');
+async function pullTicket(data) {
+  if (phoneRequest) throw Error('正在拉取剪贴板，请稍候或取消本次拉取');
+  const ticket = await call('pullPhone', data);
+  if (ticket <= lastPullTicket) return false;
+  phoneRequest = lastPullTicket = ticket;
+  return true;
+}
+async function readPhone(d, snapshot, state, flag = false, ticket = 0) {
+  const current = s.devices.find(p => p.id === d.id);
+  if (!current || current.hidden || s.id !== snapshot.id || s.disconnect !== snapshot.disconnect || s.server !== snapshot.server ||
+      ['group','peerVersion','platform','mask'].some(k => d[k] !== current[k]) || (flag && !canPullWAN(current, s)))
+    throw Error('来源设备或连接已变化，请重新选择');
+  if (pullBlocked(current)) throw Error(pullBlocked(current));
+  if (!(d.mask & 1) && !flag) throw Error(canPullWAN(d, snapshot) ? '请确认通过公网获取，或先启用局域网直连' : '请先启用局域网直连');
+  if (await pullTicket({...peerCommand(d), value:pullServer(snapshot), state, listVersion:state === 'chosen' ? ticket : snapshot.listVersion, flag}))
+    toast(`正在从 ${nameOf(d)} 拉取剪贴板`);
+}
+function useSource(d, state, relayOnly = false) {
+  const snapshot = s, ticket = lastPullTicket;
+  if (relayOnly) {
+    if (!canPullWAN(d, snapshot)) return toast('在线中转不可用，本次未拉取');
+    const confirm = () => {
+      if (dlg.open && submit === confirm) return readPhone(d, snapshot, state, true, ticket);
+    };
+    return modal('本次通过公网获取？', `<p class="selectable">${esc(nameOf(d))} · ${esc(d.id)}</p><p>局域网无法连接。本次通过在线中转读取当前剪贴板，不会离线暂存。请保持安卓端在前台。</p>`, '允许本次在线中转', confirm);
+  }
+  if (pullBlocked(d)) return toast(pullBlocked(d));
+  if ((state === 'chosen' || !(d.mask & 1)) && canPullWAN(d, snapshot)) {
+    const confirm = () => {
+      if (dlg.open && submit === confirm) return readPhone(d, snapshot, state, !!$('#wanPull')?.checked, ticket);
+    };
+    return modal('拉取剪贴板', `<p class="selectable">${esc(nameOf(d))} · ${esc(d.id)}</p><p>请解锁安卓设备并保持 AirClip 在前台。拉取会替换本机剪贴板。</p>${pullWAN()}`, '拉取剪贴板', confirm);
+  }
+  return readPhone(d, snapshot, state, false, ticket);
+}
+function choosePhone(manual = false) {
+  const peers = pullPeers(), d = pullDefault(peers);
+  if (!peers.length) return modal('拉取剪贴板', '<p>未发现其他设备，请配对或重新探测。</p>');
+  if (!manual && d) return useSource(d, s.pullSource ? 'default' : 'sole');
+  return pullTicket({state:manual || s.pullSource ? 'pick' : 'multi', version:s.phoneGroup, listVersion:s.listVersion, value:pullServer(s)});
+}
+function pickedPhone(choice) {
+  const d = pullPeers().find(p => p.id === choice.ID);
+  if (dlg.open || !d || d.group !== choice.Group || d.peerVersion !== choice.PeerVersion || d.platform !== choice.Platform ||
+      choice.Server !== pullServer(s) || s.disconnect !== choice.Disconnect || (d.mask & (pullServer(s) ? 7 : 1)) !== choice.Mask)
+    return toast('来源设备或连接已变化，请重新选择');
+  return useSource(d, 'chosen', choice.RelayOnly);
 }
 function chooseTarget() {
+  const snapshot = s;
   modal("默认发送目标", `<select aria-label="目标设备" id="target">${targetOptions(s.target, true)}</select>
-    <p>自动选择优先使用局域网。多台设备均离线时，请指定目标。</p>`, "确定", async () => {
-    await call("default", { id: $("#target").value });
+    <p>仅一台设备时直接发送；多台设备未设默认时，每次发送前选择。默认设备离线且有其他在线设备时，可临时改选。</p>`, "确定", async () => {
+    const id = $("#target").value;
+    await call("default", { id, version: snapshot.sendGroup, peerVersion: snapshot.devices.find(d => d.id === id)?.peerVersion });
   });
 }
 function groups() {
@@ -169,6 +242,43 @@ function groups() {
   return [...batches.values()].filter((g) => g.some((t) => t.State !== "done"));
 }
 const needsAction = t => t.State === "failed";
+// These are read-only observations, not jobs. A missing receipt says nothing
+// about whether the sender dispatched the corresponding file.
+let showAllReceived = false;
+function receiveSummaries() {
+  if (!Array.isArray(s.lanReceived)) return '';
+  const rows = s.lanReceived.filter(r => r && typeof r.Key === 'string' && /^[a-f0-9]{12}$/.test(r.Key) &&
+    [r.Total, r.Saved, r.Pending].every(n => Number.isSafeInteger(n) && n >= 0) &&
+    r.Saved < r.Total && r.Saved + r.Pending > 0 && r.Saved + r.Pending <= r.Total &&
+    typeof r.Cancelled === 'boolean' && typeof r.Unconfirmed === 'boolean').slice(0, 20);
+  if (!rows.length) return '';
+  const more = rows.length > 3 ? btn('toggleReceived', showAllReceived ? '收起' : `查看全部 ${rows.length} 批`, '', 'small') : '';
+  const cards = rows.slice(0, showAllReceived ? rows.length : 3).map(r => {
+    const unknown = r.Total - r.Saved - r.Pending;
+    const state = r.Unconfirmed ? '取消未确认' : r.Cancelled ? '已取消' : '接收未完成';
+    const hint = r.Unconfirmed ? '请在发送设备核对取消结果，不要整批重发。' : r.Cancelled ?
+      (r.Pending ? '已保存的文件保留。待确认项仅可在发送设备核对。' : '已保存的文件保留，本批不再继续。') :
+      (r.Pending ? '请在发送设备核对结果，找到有效断点后再继续。' : '请在发送设备核对后继续未发送项。');
+    return `<div class="row">${tile('download', 'blue')}<div class="grow"><h3>接收批次 · ${esc(r.Key)}</h3>
+      <p>共 ${r.Total} 项 · 已保存 ${r.Saved} · 待确认 ${r.Pending}${unknown ? ` · 无记录 ${unknown}` : ''}</p>
+      <p>${hint}</p></div>${pill(state, r.Cancelled && !r.Unconfirmed ? '' : 'warn')}</div>`;
+  });
+  return heading('局域网接收记录', more) + '<p>近 7 天的未完成批次。无记录不代表对方未发送。</p>' + list(cards.join(''));
+}
+function lanBatches() {
+  if (!s.lanBatches?.length) return '';
+  return heading('局域网发送记录', '<small>待确认项不会重发</small>') + list(s.lanBatches.map(d => {
+    const button = (a, label, cls = '') => `<button class="small ${cls}" data-action="${a}" data-job="${esc(d.ID)}">${label}</button>`;
+    const items = d.Items.map(item => `<p class="cut" title="${esc(item)}">${esc(item)}</p>`).join('');
+    return `<div class="row"><div class="grow"><h3 class="cut">${esc(d.Target)}</h3>
+      ${d.Hold ? `<p>${esc(d.Hold)}</p>` : ''}
+      ${d.Feedback ? `<p role="status">${esc(d.Feedback)}</p>` : ''}
+      <div style="max-height:12rem;overflow:auto">${items}</div>
+      <div class="actions">${button('removeLAN','移除记录')}${d.CanCheck ? button('checkLAN','核对结果') : ''}
+      ${d.CanResume ? button(d.HasPartial ? 'resumeLAN' : 'continueLAN', d.HasPartial ? '继续传输' : '仅继续未发送项','primary') : ''}</div></div></div>`;
+  }).join(''));
+}
+const hasTransferNotice = () => s.unsent?.length || s.lanBatches?.length || s.tasks?.some(needsAction);
 function attention() {
   const tasks = (s.tasks || []).filter(needsAction);
   if (!tasks.length) return "";
@@ -180,17 +290,39 @@ function attention() {
       <p class="warn">${esc(why)}</p><p>${bytes(t.Bytes)} / ${bytes(t.Size)}</p></div><div class="actions">${buttons}</div></div>`;
   }).join(""));
 }
+function cardStart(key, name, i) {
+  const checked = selection().has(key);
+  const mark = key ? ` data-select="${esc(key)}"` : '';
+  return `<div class="progress${checked ? ' selected' : ''}"${mark}><div class="row">
+    <input type="checkbox" aria-label="选择任务 · ${esc(name)}" data-i="${esc(i)}" data-job="${esc(key)}" ${checked ? 'checked' : ''} ${key ? '' : 'disabled'}>`;
+}
+// A receiver gap is controllable, but it is not a file and supplies no byte total.
+const isGap = t => !t.Sending && /^gap:[0-9a-f]{32}$/i.test(t.ID) && t.Size === 0;
 function progress(g, i, mini = false) {
   const {t, size, done, pct, active, state, fallback} = transferSummary(g);
-  const many = !detail && t.Total > 1;
-  return `<div class="progress"><div class="row">
-    ${mini ? "" : `<input type="checkbox" aria-label="选择任务" data-i="${i}" ${selected.has(t.ID) ? "checked" : ""} ${active.length ? "" : "disabled"}>`}
+  const many = !detail && !noticeTarget && t.Total > 1;
+  const gap = active.find(isGap);
+  const reconnect = active.find(x => x.State === 'running' && !x.RemotePaused &&
+    /^(等待局域网恢复，|等待网络(或发送端)?，正在自动重试|正在重连)/.test(x.Note));
+  const held = active.some(x => x.RemotePaused) || gap?.State === 'paused';
+  const status = !held && reconnect ? `<strong class="danger" title="${esc(reconnect.Note)}">正在重连</strong>` :
+    gap && !held ? esc(gap.Note || '等待下一项') : state;
+  let percent = `${pct}%`, width = pct, volume = `${bytes(done)} / ${bytes(size)}`;
+  if (gap) {
+    const received = new Set(g.filter(x => x.State === 'done' && !isGap(x)).map(x => x.Index)).size;
+    const total = gap.Total || t.Total;
+    percent = !detail && total > received ? `${received} / ${total} 件` : '—';
+    width = !detail && total > received ? Math.floor(100 * received / total) : 0;
+    volume = detail ? '等待下一项' : `已接收 ${bytes(done)}`;
+  }
+  const start = mini ? '<div class="progress"><div class="row">' : cardStart(active.length ? rowKey(g) : '', t.Name, i);
+  return `${start}
     ${fileIcon(t)}<div class="grow"><h3 class="cut" title="${esc(t.Name)}">${esc(t.Name)}${many ? ` 等 ${t.Total} 个文件` : ""}</h3>
     <p class="cut">${esc(t.Peer)} · ${esc(route(active[0]?.Route || t.Route))}</p></div>
-    ${many && !mini ? btn("detail" + i, "详情", "", "small") : ""}<strong class="accent">${pct}%</strong></div>
+    ${many && !mini ? btn("detail" + i, "详情", "", "small") : ""}<strong class="accent">${percent}</strong></div>
     ${fallback ? `<p class="warn">${esc(fallback)}</p>` : ""}
-    <div class="track"><i style="width:${pct}%"></i></div>
-    <div class="row sub"><span class="grow">${bytes(done)} / ${bytes(size)}</span>${state}</div></div>`;
+    <div class="track"><i style="width:${width}%"></i></div>
+    <div class="row sub"><span class="grow">${volume}</span>${status}</div></div>`;
 }
 function record(r, mini = false) {
   const {time, peer} = recordDetails(r);
@@ -228,11 +360,15 @@ function home() {
     const content = `${tile(icon, color)}<strong>${label}</strong><small class="cut" title="${esc(hint)}">${esc(hint)}</small>`;
     return id === 'drop' ? `<div id="drop" class="quick">${content}</div>` : `<button class="quick" data-action="${id}">${content}</button>`;
   };
+  const source = pullDefault(pullPeers());
+  const sourceHint = source ? `${nameOf(source)}${pullBlocked(source) ? ' · ' + pullBlocked(source) : ''}` : peers.length ? '选择来源设备' : '暂无来源设备';
+  const pullCard = phoneRequest ? card('cancelPhone','close','warn','取消拉取','正在拉取剪贴板') :
+    `<div class="pull-card">${card('pullPhone','download','accent','拉取剪贴板',sourceHint)}<button class="pull-arrow" data-action="pickSource" title="临时选择拉取来源" aria-label="临时选择拉取来源">${svg('down')}</button></div>`;
   const received = records.filter((r) => !r.Sending).slice(live.length ? -3 : -4).reverse();
   const active = live.length ? heading("正在传输", btn("live", "查看全部", "", "small")) +
     list(live.slice(0, 2).map((g, i) => progress(g, i, true)).join("")) : "";
-  const hint = d ? `${s.target ? '默认发送目标' : '自动选择 · 优先局域网'} · ${serverState()}` :
-    peers.length ? '请选择接收设备' : '用手机打开 AirClip，扫描本机二维码';
+  const hint = d ? `${s.target ? '默认发送目标' : '唯一设备 · 直接发送'} · ${serverState()}` :
+    peers.length ? '发送时选择设备，点击设备可设置默认' : '用手机打开 AirClip，扫描本机二维码';
   return `<header class="brand"><span id="homeLogo"></span><div class="grow"><h1>AirClip</h1><small class="cut" title="${esc(s.name)}">${esc(s.name)}</small></div>
       ${pill(receiving ? '正在接收' : '接收已开启', 'good', 'wifi')}</header>
     <div class="home"><div>
@@ -244,16 +380,55 @@ function home() {
       ${heading('发送文件', btn('pair', '扫码配对', 'pair', 'small'))}
       <div class="grid">${card('picker','folder','good','选择文件','支持多选文件')}${card('drop','upload','blue','拖到这里发送','从资源管理器拖入')}</div>
       ${heading('剪贴板', btn('keys','快捷键','key','small'))}
-      <div class="grid">${card('push','clip','purple','发送剪贴板',s.clipboardKey || '发送当前剪贴板内容')}${phoneRequest ? card('cancelPhone','close','warn','取消拉取','正在拉取手机剪贴板') : card('pullPhone','download','accent','拉取剪贴板','从 Android 手机拉取')}</div>
+      <div class="grid">${card('push','clip','purple','发送剪贴板',s.clipboardKey || '发送当前剪贴板内容')}${pullCard}</div>
     </div><div>
-      ${attention()}${active}
+      ${lanBatches()}${attention()}${active}
       ${heading('最近收到', btn('recent', '全部记录', 'right', 'small more'))}
       ${list(received.map(r => record(r, true)).join('') || empty('inbox', '暂无收件'))}
       <div class="row location">${btn('open','打开接收目录','folder','small')}<span class="grow cut selectable" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('local', '更改', '', 'small')}</div>
     </div></div>`;
 }
 
+// Notification clicks never select or construct control rows. Unlike groups(),
+// match direction before grouping; even an incoming copy of a batch ID must
+// not appear. A missing target stays unavailable, never the most recent row.
+function sendNoticeDetails(target) {
+  const missing = list(empty('timer', '找不到原发送记录，通知可能已失效或记录已删除'));
+  if (!Number.isSafeInteger(target.Group) || target.Group !== s.sendGroup) return missing;
+  const {Batch, WaitID, DraftID, DeliveryID, History} = target;
+  const valid = id => typeof id === 'string' && id.length > 0 && id.trim() === id;
+  const tasks = valid(Batch) ? (s.tasks || []).filter(t => t.Sending === true && t.Batch === Batch) : [];
+  const card = (title, peer, info) => `<div class="row"><div class="grow"><h3 class="cut">${esc(title)}</h3>
+    <p>${esc(peer)}</p>${info.filter(Boolean).map(x => `<p>${esc(x)}</p>`).join('')}</div></div>`;
+  const taskCards = () => heading('发送任务') + list(tasks.map((t,i) =>
+    t.State === 'failed' || t.State === 'cancelled' ? card(t.Name, t.Peer, [t.Note || (t.State === 'failed' ? '发送失败' : '已取消')]) :
+    progress([t], i, true)).join(''));
+  if (tasks.some(t => t.State === 'running' || t.State === 'paused')) return taskCards();
+  const delivery = valid(DeliveryID) && s.lanBatches?.find(d => d.ID === DeliveryID);
+  if (delivery) return heading('局域网发送记录') + list(card(delivery.Target, delivery.Hold,
+    [delivery.Feedback, ...(delivery.Items || [])]));
+  if (tasks.some(t => t.State === 'failed' || t.State === 'cancelled')) return taskCards();
+  if (valid(WaitID) && s.sendWait?.ID === WaitID) {
+    return heading('等待确认通道') + list(card(s.sendWait.Summary, s.sendWait.Target, []));
+  }
+  const draft = valid(DraftID) && s.unsent?.find(d => d.ID === DraftID && d.Expires * 1000 > Date.now());
+  if (draft) return heading('未发送') + list(card(draft.Summary, draft.Target, ['仅本机保留']));
+
+  // A completed task may have disappeared from the registry. Only the same
+  // outgoing batch (or the explicit catch-up set) can supply its history.
+  const ids = History?.length ? History : valid(Batch) ? [Batch] : [];
+  if (!Array.isArray(ids) || !ids.length || !ids.every(valid)) return missing;
+  const batches = new Map(ids.map(id => [id, []]));
+  for (const r of records) if (r.Sending === true) batches.get(r.Batch)?.push(r);
+  const found = [...batches.values()].filter(rows => rows.length);
+  if (!found.length) return missing;
+  const gap = batches.size - found.length;
+  return (gap ? `<p role="status">有 ${gap} 批发送记录已不可用</p>` : '') + found.map((rows, i) =>
+    heading(`发送记录${batches.size > 1 ? ` · 第 ${i + 1} 批` : ''} · ${rows.length} 项`) + historyCards(rows.slice().reverse())).join('');
+}
+
 function transfers() {
+  if (noticeTarget) return sendNoticeDetails(noticeTarget);
   const tabs = ["正在传输", "已发送", "已接收", "待接收"];
   const head = `<div class="row tabs" role="group" aria-label="传输状态">${tabs.map((t, i) =>
     `<button data-action="tab${i}" aria-pressed="${tab === i}" class="${tab === i ? 'active' : ''}">${t}</button>`).join('')}</div>` + (tab === 0 ? attention() : '');
@@ -266,26 +441,51 @@ function transfers() {
   }
   if (tab) {
     const rows = records.filter((r) => r.Sending === (tab === 1)).reverse();
-    return head + (rows.length ? historyCards(rows) : list(empty('timer', '暂无' + tabs[tab] + '记录')));
+    const summary = tab === 2 ? receiveSummaries() : '';
+    return head + summary + (rows.length ? historyCards(rows) : summary ? '' : list(empty('timer', '暂无' + tabs[tab] + '记录')));
   }
   const live = groups(), batch = live.find((g) => g[0].Batch === detail);
-  if (detail && !batch) { detail = ""; selected.clear(); }
+  if (detail && !batch) { detail = ""; itemSelection.clear(); }
   liveRows = batch ? batch.map((t) => [t]) : live;
-  if (!live.length) return s.tasks?.some(needsAction) ? head : head + list(empty("transfer", "暂无正在传输的任务"));
-  const ids = activeRows().map((g) => g[0].ID);
-  selected = new Set(ids.filter((id) => selected.has(id)));
+  const keys = selectableKeys(), selected = selection();
+  for (const key of selected) if (!keys.has(key)) selected.delete(key);
+  const results = detail ? '' : lanBatches() + receiveSummaries();
+  if (!keys.size) return results || hasTransferNotice() ? head + results : head + list(empty('transfer', '暂无正在传输的任务'));
+  // A wait or draft can be selected, but is not a transfer control target.
+  const controls = liveRows.length && (!selected.size || liveRows.some(g => selected.has(rowKey(g))))
+    ? btn('pause','暂停') + btn('resume', selected.size ? '继续' : '全部继续') + btn('cancel','取消传输','','danger') : '';
+  const cards = liveRows.map((g,i) => [rowKey(g), progress(g,i)]);
+  if (!detail) {
+    if (s.sendWait) cards.push([displayKey(s.sendWait,'wait'), waitingCard(s.sendWait)]);
+    for (const d of s.sendPreparations || []) cards.push([displayKey(d,'wait'), waitingCard(d)]);
+    for (const d of s.unsent || []) cards.push([displayKey(d,'draft'), waitingCard(d,true)]);
+    const visibleKeys = new Set(cards.map(([key]) => key));
+    batchOrder = batchOrder.filter(key => visibleKeys.has(key));
+    for (const [key] of cards) if (!batchOrder.includes(key)) batchOrder.push(key);
+    cards.sort((a,b) => batchOrder.indexOf(a[0]) - batchOrder.indexOf(b[0]));
+  }
   return head + `<div class="bar"><div class="actions">${detail ? btn("back", "返回批次") : ""}
-    ${btn("all", selected.size === ids.length ? "取消全选" : "全选")}${btn("pause", "暂停")}
-    ${btn("resume", selected.size ? "继续" : "全部继续")}${btn("cancel", "取消传输", "", "danger")}</div></div>` +
-    list(liveRows.map((g, i) => progress(g, i)).join(""));
+    ${btn('all','全选')}${selected.size ? `<span class="selection-count">已选 ${selected.size} 项</span>${btn('clearSelection','清空选择')}` : ''}
+    ${controls}</div></div>` +
+    list(cards.map(([,markup]) => markup).join('')) + results;
 }
 const activeRows = () => liveRows.filter((g) => g.some((t) => t.State !== "done"));
+function selectableKeys() {
+  const keys = new Set(activeRows().map(rowKey));
+  if (!detail) {
+    if (s.sendWait) keys.add(displayKey(s.sendWait, 'wait'));
+    for (const d of s.sendPreparations || []) keys.add(displayKey(d, 'wait'));
+    for (const d of s.unsent || []) keys.add(displayKey(d, 'draft'));
+  }
+  return keys;
+}
 async function control(action) {
-  const ids = activeRows().filter((g) => selected.has(g[0].ID) || (!selected.size && action === "resume"))
+  const selected = selection();
+  const ids = activeRows().filter((g) => selected.has(rowKey(g)) || (!selected.size && action === "resume"))
     .flat().filter((t) => t.State !== "done").map((t) => t.ID);
   if (!ids.length) return toast("请先选择任务");
   const data = { state: { pause: "paused", cancel: "cancelled", resume: "running" }[action], ids, whole: !detail };
-  const apply = async () => { await call("control", data); selected.clear(); };
+  const apply = () => call("control", data);
   if (action === "cancel") return modal("取消选中的传输？", "<p>保留发送原件和已完成文件。</p>", "取消传输", apply, true);
   await apply();
   await poll();
@@ -322,31 +522,70 @@ function syncText(d) {
   return d.source === s.id ? "本机已生效 · 由本机修改" : `同步自 ${source ? nameOf(source) : "设备"} · ${d.source.slice(-6)}`;
 }
 function devices() {
-  const row = (d, i) => `<button class="row" data-action="device${i}">${tile(deviceIcon(d), d.hidden ? 'sub' : d.lan ? 'good' : 'blue')}
-    <span class="grow"><span class="cut">${esc(nameOf(d))} · ${esc(d.id.slice(-6))}${d.id === s.target ? ' <small class="accent">默认</small>' : ""}</span>
+  const row = (d, i) => `<div class="row managed-peer"><button class="row grow" data-action="device${i}">${tile(deviceIcon(d), d.hidden ? 'sub' : d.lan ? 'good' : 'blue')}
+    <span class="grow"><span class="cut">${d.number ? d.number + ' · ' : ''}${esc(nameOf(d))} · ${esc(d.id.slice(-6))}${d.id === s.target ? ' <small class="accent">默认发送</small>' : ""}${d.id === s.pullSource ? ' <small class="accent">默认拉取</small>' : ''}</span>
     <small class="cut ${d.conflict ? "warn" : ""}">${esc(d.hidden ? "已隐藏" : `${maskName(d.mask)} · ${syncText(d)}`)}</small></span>
-    ${pill(d.presence || '离线', d.lan ? 'good' : d.online ? 'blue' : 'sub')}${svg('right')}</button>`;
+    ${pill(d.presence || '离线', d.lan ? 'good' : d.online ? 'blue' : 'sub')}</button>
+    <button class="bare" data-action="options${i}" title="更多操作" aria-label="${esc(nameOf(d))} 的更多操作">⋯</button></div>`;
   const rows = (hidden) => s.devices.map((d, i) => !!d.hidden === hidden ? row(d, i) : "").join("");
   const hidden = rows(true);
   return heading("本机") + list(`<div class="row">${tile("computer")} <div class="grow"><h3 class="cut">${esc(s.name)}</h3>
     <p class="cut selectable">${esc(s.id)}</p></div><span class="value">${serverState()}</span></div>`) +
     heading("其他设备", btn("target", "默认发送目标", "", "small")) + list(rows(false) || empty("pair", "暂无设备，请使用手机 AirClip 扫码配对")) +
-    (hidden ? heading("已隐藏") + list(hidden) : "");
+    (hidden ? heading("已隐藏") + list(hidden) : "") +
+    (s.canRepair ? heading('已移除的设备', btn('repair', '重新配对')) : '');
+}
+const peerCommand = d => ({ id: d.id, version: d.group, peerVersion: d.peerVersion });
+function deviceOptions(d) {
+  modal(esc(nameOf(d)), `<p class="selectable">${esc(d.platform)} · ${esc(d.id)}</p>
+    <div class="actions">${btn('hide',d.hidden ? '恢复显示' : '隐藏')}${btn('forget','移除设备','','danger')}</div>`);
+  bindDeviceActions(d);
+}
+function bindDeviceActions(d) {
+  const peer = peerCommand(d);
+  const hide = dlg.querySelector('[data-action="hide"]');
+  if (hide) hide.onclick = () => d.hidden ? editDevice(d) : modal('隐藏此设备？', '<p>隐藏后无法向此设备发送。隐藏默认目标后，下次发送需重新选设备。可在设备页恢复显示。</p>', '隐藏', () => call('hide', { ...peer, flag: true }), true);
+  dlg.querySelector('[data-action="forget"]').onclick = () => modal('移除设备？',
+    `<p class="selectable">${esc(nameOf(d))} · ${esc(d.platform)} · ${esc(d.id)}</p>
+     <p>仅移除本机记录，清除备注和默认身份，后续设备编号将自动补位。不退出设备组，不删除已收文件。</p>
+     <p>如需重新添加，请在同一局域网打开对方的 AirClip，点击「重新配对」。</p>`,
+    '移除设备', () => call('removeDevice', peer), true);
+}
+async function repairDevice() {
+  const version = s.sendGroup;
+  const peers = await call('findRemoved', { version });
+  if (dlg.open || page !== 2 || version !== s.sendGroup) return;
+  modal('重新配对', `<p>选择同一局域网中要重新添加的设备。设备将排到末尾，不恢复旧备注或默认目标。</p>
+    <select id="repairPeer" aria-label="选择重新配对的设备"><option disabled selected value="">请选择设备</option>
+    ${peers.map((d,i) => `<option value="${i}">${esc(d.name)} · ${esc(d.platform)} · ${esc(d.id)}</option>`).join('')}</select>`,
+    '重新配对', async () => {
+      const d = peers[$('#repairPeer').value];
+      if (!d) throw Error('请选择要重新添加的设备');
+      await call('repairDevice', { version, id:d.id, peerVersion:d.peerVersion, value:d.fingerprint });
+    });
 }
 function editDevice(d) {
-  const id = d.id;
+  const id = d.id, snapshot = s;
   const info = `<p class="selectable">${esc(d.name)} · ${esc(d.platform || "设备")} · ${esc(id)}</p>`;
-  if (d.hidden) return modal("恢复显示此设备？", info, "恢复显示", () => call("hide", { id, flag: false }));
+  if (d.hidden) {
+    modal('恢复显示此设备？', info + btn('forget','移除设备','','danger'), '恢复显示', () => call('hide', { ...peerCommand(d), flag:false }));
+    return bindDeviceActions(d);
+  }
   const save = async () => {
     const current = s.devices.find((v) => v.id === id);
-    if (!current || ['mask','conflict','hidden','alias','address','keep'].some(k => current[k] !== d[k]))
+    if (!current || ['group','peerVersion','mask','conflict','hidden','alias','address','keep'].some(k => current[k] !== d[k]))
       throw Error("设备或通道状态已变化，请关闭后重新打开。");
     const mask = channels.reduce((v, _, i) => v | (+$("#opt" + i).checked << i), 0);
     if (!mask) throw Error("请至少保留一个通道");
-    await call("device", { id, state: "sync", mask, alias: $("#alias").value.trim(), address: $("#addr").value.trim(), flag: $("#keep").checked });
+    await call("device", { ...peerCommand(d), state: "sync", mask, alias: $("#alias").value.trim(), address: $("#addr").value.trim(), flag: $("#keep").checked });
     toast("本机已生效，当前批次沿用原通道");
   };
-  modal(esc(nameOf(d)), info + '<p>保存后本机立即生效，已开始的批次继续使用原通道。</p>' +
+  const blocked = pullBlocked(d);
+  const isSource = id === snapshot.pullSource;
+  const pull = id && id !== snapshot.id ? `<div class="actions"><button data-action="pullDevice" ${blocked ? 'disabled' : ''}>拉取剪贴板</button>
+    <button data-action="setSource" ${blocked && !isSource ? 'disabled' : ''}>${isSource ? '取消默认拉取来源' : '设为默认拉取来源'}</button></div>
+    <small>${esc(blocked || '仅使用已保存的通道设置，可能替换本机剪贴板')}</small>${canPullWAN(d,snapshot) ? pullWAN() : ''}` : '';
+  modal(esc(nameOf(d)), info + pull + '<p>保存后本机立即生效，已开始的批次继续使用原通道。</p>' +
     `<div class="bar"><h3>双向传输通道</h3><small id="sync" class="${d.conflict ? "warn" : "accent"}">${esc(syncText(d))}</small></div>` +
     (d.conflict ? `<p>本机使用${maskName(d.mask)}，另一端使用${maskName(d.conflict)}。确认后将按下方选择同步。</p>
       <div class="actions">${btn("useLocal", "采用本机设置")}${btn("useRemote", "采用对方设置")}</div>` : "") +
@@ -355,16 +594,31 @@ function editDevice(d) {
     field("addr", "对方的虚拟局域网 IP 和端口（可选）", d.address, 'placeholder="10.0.0.2:18443"') +
     field('alias', '本机备注', d.alias, 'maxlength="48" placeholder="留空跟随设备名称"') +
     check('keep', '离线时保留在目标列表', d.keep) +
-    `<div class="actions">${btn('hide', '隐藏此设备', '', 'danger')}${btn('setTarget', d.id === s.target ? '改为自动选择' : '设为默认目标')}</div>`,
+    `<div class="actions">${btn('hide', '隐藏此设备')}${btn('setTarget', d.id === s.target ? '取消默认目标' : '设为默认目标')}${btn('forget','移除设备','','danger')}</div>`,
     d.conflict ? "确认并同步" : "保存", save);
   const preset = (mask) => channels.forEach((_, i) => $("#opt" + i).checked = !!(mask & (1 << i)));
   if (d.conflict) {
     $('[data-action="useLocal"]').onclick = () => preset(d.mask);
     $('[data-action="useRemote"]').onclick = () => preset(d.conflict);
   }
-  $('[data-action="hide"]').onclick = () => modal("隐藏此设备？", "<p>隐藏后无法向此设备发送。默认目标将恢复自动选择，之后可在设备页恢复显示。</p>", "隐藏", () => call("hide", { id, flag: true }), true);
+  bindDeviceActions(d);
+  if (pull && !blocked) dlg.querySelector('[data-action="pullDevice"]').onclick = async () => {
+    if (!dlg.open || submit !== save) return;
+    await readPhone(d, snapshot, 'device', !!(canPullWAN(d, snapshot) && $('#wanPull')?.checked));
+    if (dlg.open && submit === save) dlg.close();
+    await poll();
+  };
+  if (pull) dlg.querySelector('[data-action="setSource"]').onclick = async () => {
+    if (!dlg.open || submit !== save) return;
+    await call('defaultPull', {...peerCommand(d), flag:!isSource, value:snapshot.pullSource || ''});
+    if (dlg.open && submit === save) dlg.close();
+    await poll();
+  };
   $('[data-action="setTarget"]').onclick = async () => {
-    await call("default", { id: id === s.target ? "" : id });
+    const current = s.devices.find(v => v.id === id);
+    if (!current || current.group !== d.group || current.peerVersion !== d.peerVersion)
+      throw Error('设备已变化，请关闭后重新选择');
+    await call("default", id === s.target ? { id:'', version:d.group } : peerCommand(d));
     dlg.close(); await poll();
   };
 }
@@ -388,35 +642,157 @@ function config(network) {
   });
   if (network) $("#token").oninput = (e) => e.target.dataset.edited = "1";
 }
-function shortcuts() {
-  modal("快捷键与拖拽", '<p>点击输入框并按组合键，退格或 Delete 清除。拖拽键需要按住修饰键再点击鼠标左键或右键。</p>' +
-    field("filesKey", "发送桌面或资源管理器中选中的文件", s.filesKey, 'readonly placeholder="未启用，例如 Ctrl+Alt+S"') +
-    field("clipboardKey", "发送剪贴板", s.clipboardKey, 'readonly placeholder="未启用，例如 Ctrl+Alt+V"') +
-    field("dragKey", "拖文件打开投递浮窗", s.dragKey, 'readonly placeholder="例如 Alt+MouseLeft"') +
-    check("dragEnabled", "启用拖拽快捷键", s.dragEnabled), "保存", () => call("keys", {
-      value: $("#filesKey").value, alias: $("#clipboardKey").value, address: $("#dragKey").value, flag: $("#dragEnabled").checked,
-    }));
-  for (const input of all("dialog input[readonly]")) {
-    const drag = input.id === "dragKey";
-    function capture(e, key) {
-      const mods = [e.ctrlKey && "Ctrl", e.shiftKey && "Shift", e.altKey && "Alt"].filter(Boolean);
-      if (!mods.length && !/^F\d+$/.test(key)) return;
-      input.value = [...mods, key].join("+");
-      if (drag) $("#dragEnabled").checked = true;
-    }
-    input.onkeydown = (e) => {
-      if (["Tab", "Escape"].includes(e.key)) return;
-      e.preventDefault();
-      if (["Backspace", "Delete"].includes(e.key)) {
-        input.value = "";
-        if (drag) $("#dragEnabled").checked = false;
-      } else if (!drag && /^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-2]))$/.test(e.code)) capture(e, e.code.replace(/^(Key|Digit)/, ""));
-    };
-    if (drag) {
-      input.oncontextmenu = (e) => e.preventDefault();
-      input.onmousedown = (e) => { if ([0, 2].includes(e.button)) capture(e, e.button === 0 ? "MouseLeft" : "MouseRight"); };
-    }
+// Keep native shortcuts suspended throughout the editor, including focus changes.
+let captureQueue = Promise.resolve(), captureActive = false, captureOpening = false, captureGeneration = 0, captureTimer = null, captureDeadline = 0, captureSaved = false, captureSaving = false;
+function queueCapture(flag) {
+  const operation = captureQueue.catch(() => {}).then(async () => {
+    if (captureActive === flag) return;
+    await call('shortcutCapture', {flag});
+    captureActive = flag;
+  });
+  captureQueue = operation;
+  return operation;
+}
+function stopShortcutCapture() {
+  captureGeneration++;
+  clearTimeout(captureTimer);
+  captureTimer = null;
+  captureDeadline = 0;
+  return queueCapture(false);
+}
+async function beginShortcutCapture() {
+  if (captureOpening) return false;
+  captureOpening = true;
+  const generation = captureGeneration;
+  try {
+    await queueCapture(true);
+    if (generation !== captureGeneration) return false;
+    captureSaved = false;
+    return true;
   }
+  finally { captureOpening = false; }
+}
+function expireShortcutCapture() {
+  if (!captureDeadline) return;
+  captureDeadline = 0;
+  if (dlg.open) dlg.close();
+  stopShortcutCapture().catch(report);
+  report(Error('快捷键编辑已超时，请重新打开设置'));
+}
+function armShortcutCapture() {
+  clearTimeout(captureTimer);
+  captureDeadline = Date.now() + 20000;
+  captureTimer = setTimeout(expireShortcutCapture, 20000);
+}
+function shortcutCaptureReady() {
+  if (!captureActive || !captureDeadline) return false;
+  if (Date.now() < captureDeadline) return true;
+  expireShortcutCapture();
+  return false;
+}
+async function saveShortcutCapture(action, data) {
+  if (captureSaving) throw Error('正在保存快捷键设置');
+  if (!captureSaved && !shortcutCaptureReady()) throw Error('快捷键编辑已结束，请重新打开设置');
+  captureSaving = true;
+  shortcutCloseHandled = true;
+  const inputs = all('dialog input');
+  for (const input of inputs) input.disabled = true;
+  clearTimeout(captureTimer);
+  captureDeadline = 0;
+  try {
+    if (!captureSaved) {
+      // A close while saving queues restoration after the pending save.
+      const operation = captureQueue.catch(() => {}).then(() => call(action, data));
+      captureQueue = operation;
+      try { await operation; }
+      catch (error) {
+        if (dlg.open) {
+          shortcutCloseHandled = false;
+          armShortcutCapture();
+          for (const input of inputs) input.disabled = false;
+        } else {
+          await stopShortcutCapture().catch(report);
+        }
+        throw error;
+      }
+      captureSaved = true;
+    }
+    if (dlg.open) dlg.close();
+    try { await stopShortcutCapture(); }
+    catch (error) { toast(`设置已保存，快捷键恢复失败：${error.message || error}。请重新打开并关闭快捷键设置以重试。`); }
+  } finally { captureSaving = false; }
+}
+function shortcutFromEvent(e) {
+  if (e.metaKey || e.isComposing || e.repeat) return '';
+  const code = e.code || '';
+  let key = /^(Key[A-Z]|Digit[0-9])$/.test(code) ? code.replace(/^(Key|Digit)/, '') :
+    /^Arrow(Left|Right|Up|Down)$/.test(code) ? code.slice(5) : code;
+  if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Left|Right|Up|Down|Space|Home|End|PageUp|PageDown|Numpad[0-9]|NumpadAdd|NumpadSubtract|NumpadMultiply|NumpadDivide|NumpadDecimal|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash)$/.test(key)) return '';
+  const fn = /^F(?:[1-9]|1[0-2])$/.test(key);
+  const navigation = /^(Left|Right|Up|Down|Home|End|PageUp|PageDown)$/.test(key);
+  if (!fn && !e.ctrlKey && !e.altKey && !(e.shiftKey && navigation)) return '';
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && /^[CVXAZ]$/.test(key)) return '';
+  return [e.ctrlKey && 'Ctrl', e.shiftKey && 'Shift', e.altKey && 'Alt', key].filter(Boolean).join('+');
+}
+async function shortcuts() {
+  if (!await beginShortcutCapture()) return;
+  const initial = {files:s.filesKey || '', clipboard:s.clipboardKey || '', pull:s.pullKey || '', global:!!s.hotkeysGlobal};
+  modal('键盘快捷键', '<p>点击输入框录制，退格或 Delete 清除。组合键录制后需点击保存；Tab 或 Escape 取消录制。</p>' +
+    field('filesKey','发送选中的文件',initial.files,'readonly placeholder="未启用"') +
+    field('clipboardKey','发送剪贴板',initial.clipboard,'readonly placeholder="未启用"') +
+    field('pullKey','拉取剪贴板',initial.pull,'readonly placeholder="未启用"') +
+    check('hotkeysGlobal','启用全局快捷键',initial.global,'全局快捷键可能与其他应用冲突，也可能在其他窗口触发发送或拉取。') +
+    check('shortcutConflictConfirm','我了解快捷键可能与资源管理器或其他应用冲突',false,'更改快捷键时请确认，冲突可能影响其他操作。') +
+    check('shortcutConfirm','我了解全局快捷键可能在其他窗口触发操作',false,'启用全局快捷键或修改已启用的全局快捷键时必须确认。'), '保存', async () => {
+      const values = {files:$('#filesKey').value, clipboard:$('#clipboardKey').value, pull:$('#pullKey').value, global:$('#hotkeysGlobal').checked};
+      const changed = ['files','clipboard','pull'].some(key => values[key] !== initial[key]);
+      if (changed && !$('#shortcutConflictConfirm').checked) throw Error('请确认快捷键可能与其他应用冲突');
+      const needsConfirmation = values.global && (!initial.global || changed);
+      if (needsConfirmation && !$('#shortcutConfirm').checked) throw Error('请确认全局快捷键的提示');
+      values.confirmed = needsConfirmation && $('#shortcutConfirm').checked;
+      await saveShortcutCapture('shortcutSettings', {value:JSON.stringify(values)});
+    });
+  armShortcutCapture();
+  for (const input of [$('#filesKey'), $('#clipboardKey'), $('#pullKey')]) {
+    input.onkeydown = e => {
+      if (e.code === 'Tab' || e.code === 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!shortcutCaptureReady() || e.repeat || e.isComposing) return;
+      const clear = (e.code === 'Backspace' || e.code === 'Delete') && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+      const value = clear ? '' : shortcutFromEvent(e);
+      if (!clear && !value) return;
+      input.value = value;
+    };
+  }
+}
+async function dragSettings() {
+  if (!await beginShortcutCapture()) return;
+  modal('拖拽快捷键', '<p>按住修饰键并点击鼠标左键或右键，退格或 Delete 清除。</p>' +
+    field('dragKey','拖文件打开投递浮窗',s.dragKey,'readonly placeholder="例如 Ctrl+Shift+MouseLeft"') +
+    check('dragEnabled','启用拖拽快捷键',s.dragEnabled), '保存', async () => {
+      await saveShortcutCapture('dragSettings', {value:$('#dragKey').value, flag:$('#dragEnabled').checked});
+    });
+  armShortcutCapture();
+  const input = $('#dragKey');
+  function finish(value, enabled) {
+    input.value = value;
+    $('#dragEnabled').checked = enabled;
+  }
+  input.onkeydown = e => {
+    if (['Tab','Escape'].includes(e.code)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (shortcutCaptureReady() && !e.repeat && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && ['Backspace','Delete'].includes(e.code)) finish('', false);
+  };
+  input.oncontextmenu = e => e.preventDefault();
+  input.onmousedown = e => {
+    const mods = [e.ctrlKey && 'Ctrl', e.shiftKey && 'Shift', e.altKey && 'Alt'].filter(Boolean);
+    if (shortcutCaptureReady() && !e.metaKey && mods.length && [0,2].includes(e.button)) {
+      e.preventDefault();
+      finish([...mods, e.button === 0 ? 'MouseLeft' : 'MouseRight'].join('+'), true);
+    }
+  };
 }
 
 const numeric = (id, label, value, min, max) => `<div>${field(id, label, value, `required type="number" min="${min}" ${max ? `max="${max}"` : ""}`)}</div>`;
@@ -475,11 +851,17 @@ function render() {
   if (page === 0) $('#homeLogo').replaceWith($('#brandIcon').content.cloneNode(true));
   if (restore) {
     const match = [...root.querySelectorAll('[data-action],[data-i],[data-toggle]')].find(el =>
-      el.dataset.action === action && el.dataset.i === i && el.dataset.toggle === toggle && el.dataset.job === job);
+      el.dataset.action === action && (i != null && job ? el.dataset.i != null : el.dataset.i === i) && el.dataset.toggle === toggle && el.dataset.job === job);
     match?.focus({preventScroll:true});
   }
   main.scrollTop = top;
   moveDrop();
+  const rootElement = document.documentElement;
+  if (rootElement.dataset?.startup === 'native') {
+    delete rootElement.dataset.startup;
+    // Post after this paint, without waiting for a second animation frame.
+    requestAnimationFrame(() => setTimeout(() => call('firstFrame'), 0));
+  }
 }
 function animatePage() {
   // Only animate navigation. Regular snapshot updates keep the same container.
@@ -490,18 +872,18 @@ function animatePage() {
 function selectTab(i) {
   $('main').scrollTop = 0;
   tab = i;
-  detail = "";
-  selected.clear();
+  leaveTransfers();
   if (i === 1 || i === 2) lastTab = tab;
   if (i === 3) resetPending();
   render();
 }
-function show(i, requestedTab) {
+function show(i, requestedTab, target = null) {
+  if (subpage === 'dropPosition') leaveDropPosition();
   subpage = '';
   settingsTop = 0;
   page = i;
-  detail = "";
-  selected.clear();
+  leaveTransfers();
+  noticeTarget = target;
   $("main").scrollTop = 0;
   all("nav button").forEach((b, j) => {
     b.classList.toggle("active", j === page);
@@ -510,7 +892,7 @@ function show(i, requestedTab) {
   });
   const actions = [
     "",
-    btn("clear", "清除历史", "trash", "danger"),
+    noticeTarget ? btn('live', '查看全部传输', 'back') : btn("clear", "清除历史", "trash", "danger"),
     tool("refresh", "刷新设备", "refresh") + btn("pair", "扫码配对", "pair", "secondary"),
     "",
   ];
@@ -518,8 +900,12 @@ function show(i, requestedTab) {
   const header = i === 0 ? '' : `<header><h1>${['首页','传输记录','设备管理','设置'][i]}</h1><div class="actions">${actions[i]}</div></header>`;
   section.innerHTML = header + '<div id="body"></div>';
   lastContent = "";
-  animatePage();
-  if (page === 1) return selectTab(requestedTab ?? (groups().length || s.tasks?.some(needsAction) ? 0 : lastTab));
+  if (document.documentElement.dataset?.startup !== 'native') animatePage();
+  if (noticeTarget) {
+    tab = 0;
+    return render();
+  }
+  if (page === 1) return selectTab(requestedTab ?? (groups().length || s.sendWait || s.sendPreparations?.length || hasTransferNotice() ? 0 : lastTab));
   render();
   if (page === 3) call("system").then((v) => { system = v || {}; render(); });
 }
@@ -535,26 +921,42 @@ async function poll() {
       version = h.version;
     }
     const changed = snapshot.server !== s.server || snapshot.disconnect !== s.disconnect || snapshot.sendGroup !== s.sendGroup;
-    if (changed) resetPending();
+    if (changed) {
+      resetPending();
+      showAllReceived = false;
+      if (noticeTarget) noticeTarget = {};
+    }
+    const receiptsChanged = tab === 2 && JSON.stringify(snapshot.lanReceived) !== JSON.stringify(s.lanReceived);
+    const selectionChanged = snapshot.target !== s.target || snapshot.listVersion !== s.listVersion || changed;
     s = snapshot;
-    renderSendWait(s.sendWait);
-    if (phoneRequest && s.phonePull?.ID === phoneRequest && s.phonePull.Message) {
+    if (selectionChanged) moveDrop();
+    if (phoneRequest && s.phonePull?.ID === phoneRequest && (s.phonePull.Message || s.phonePull.Choice)) {
       phoneRequest = 0;
-      toast(s.phonePull.Message);
+      if (s.phonePull.Choice) {
+        if (s.page || changed) toast('已取消本次选择，请重新拉取');
+        else await pickedPhone(s.phonePull.Choice);
+      } else if (!s.phonePull.Silent) toast(s.phonePull.Message);
     }
     appearance();
-    $(".count").textContent = s.tasks?.some(needsAction) ? "!" : groups().length || "";
+    $(".count").textContent = hasTransferNotice() ? '!' : groups().length + (s.sendWait ? 1 : 0) + (s.sendPreparations?.length || 0) || '';
     $("footer").innerHTML = `<div class="row" title="${esc(s.name)} · ${serverState()}">${svg("computer")}<div class="caption grow">
       <h3 class="cut">${esc(s.name)}</h3><p class="cut"><i class="dot ${s.online ? "good" : ""}"></i>${serverState()}</p></div></div>`;
     const request = s.page;
     if (request || page === -1) {
       if (dlg.open) dlg.close();
+      if (request && typeof request === 'object') {
+        show(1, 0, request.SendNotice || {});
+        await call('focus');
+        return;
+      }
       show(({ home: 0, live: 1, devices: 2, settings: 3, pair: 2, network: 3 })[request] ?? 0, 0);
       await call("focus");
+      if (request === 'quit') await action('quit');
       if (request === "pair") await pair();
       if (request === "network") config(true);
       if (request === "picker") await call("picker", sendTarget());
-    } else if (page !== 1 || !tab || historyChanged || changed) render();
+      if (request === 'pull') await choosePhone();
+    } else if (page !== 1 || !tab || historyChanged || changed || receiptsChanged) render();
   } finally {
     polling = false;
     if (repoll) { repoll = false; poll(); }
@@ -563,9 +965,10 @@ async function poll() {
 section.onchange = async (e) => {
   const box = e.target, { i, toggle } = box.dataset;
   if (i != null) {
-    const id = liveRows[i][0].ID;
-    if (box.checked) selected.add(id);
-    else selected.delete(id);
+    const key = box.dataset.job;
+    if (box.disabled || !key || !section.contains(box)) return;
+    if (box.checked) selection().add(key);
+    else selection().delete(key);
     return render();
   }
   if (!toggle) return;
@@ -582,6 +985,24 @@ section.onchange = async (e) => {
   } finally { box.removeAttribute('aria-busy'); }
 };
 async function action(a, job) {
+  // Ignore stale controls from the previous page or a dismissed modal.
+  if (noticeTarget && a !== 'live' && a !== 'menu' && !/^nav[0-3]$/.test(a)) return;
+  if (a === 'sendNoticeSettings') return openSendNoticeSettings();
+  if (a === 'taskbarSettings') return openTaskbarSettings();
+  if (a === 'toggleReceived') { showAllReceived = !showAllReceived; return render(); }
+  if (['useWAN','storeWait','cancelWait','sendChoice'].includes(a)) return;
+  if (job && a === 'removeLAN') return modal('移除局域网记录？', '<p>移除后无法在本机继续或核对这批任务。不删除原件和已收文件。</p>', '移除', () => call(a, {id: job}), true);
+  if (job && (a === 'checkLAN' || a === 'continueLAN' || a === 'resumeLAN')) {
+    await call(a, {id: job});
+    toast(a === 'checkLAN' ? '正在核对，不会重发文件' : '正在核对原设备和文件，待确认项不会重发');
+    return;
+  }
+  if (job && a === 'discardDraft') return modal('移除未发送任务？', '<p>清除本机待发副本，不删除原文件。</p>', '移除', () => call(a, {id: job}), true);
+  if (job && a === 'resumeDraft') {
+    await call(a, {id: job});
+    toast('正在核对原任务和原设备');
+    return poll();
+  }
   if (job && ["retry", "dismiss"].includes(a)) {
     const apply = () => call("resolve", { id: job, state: a });
     if (a === "dismiss") return modal("移除失败任务？", "<p>将放弃此次重试并清理未完成的缓存，原文件和已完成的收件保留。</p>", "移除", apply, true);
@@ -594,12 +1015,13 @@ async function action(a, job) {
   if (a.startsWith("tab")) return selectTab(+a.slice(3));
   if (a.startsWith("detail") || a === "back") {
     detail = a === "back" ? "" : liveRows[+a.slice(6)][0].Batch;
-    selected.clear();
+    itemSelection.clear();
     return render();
   }
-  if (a === "all") {
-    const rows = activeRows();
-    selected = new Set(selected.size === rows.length ? [] : rows.map((g) => g[0].ID));
+  if (a === 'all' || a === 'clearSelection') {
+    const selected = selection();
+    selected.clear();
+    if (a === 'all') for (const key of selectableKeys()) selected.add(key);
     return render();
   }
   if (["pause", "cancel", "resume"].includes(a)) return control(a);
@@ -618,7 +1040,7 @@ async function action(a, job) {
   }
   if (a === "clear") {
     const r = await call("review");
-    return modal("清除全部历史记录？", `<p>将 ${r.count} 个可核实的接收文件（${bytes(r.size)}）移入回收站。保留发送原件、已修改文件和其他文件。</p>
+    return modal("清除全部历史记录？", `<p>将 ${r.count} 个可核实的接收文件（${bytes(r.size)}）移入回收站。保留发送原件、已修改文件和局域网核对记录。</p>
       <p>${Object.keys(r.dirs || {}).map(esc).join("<br>")}</p>`, "确认清除", async () => {
         await call("clear", { version: r.version });
         toast("已清除历史记录");
@@ -629,22 +1051,24 @@ async function action(a, job) {
     for (const input of all("dialog input")) if (!input.reportValidity()) return;
     const confirm = submit;
     await confirm();
-    if (submit === confirm) dlg.close();
+    if (submit === confirm && dlg.open) dlg.close();
     return poll();
   }
-  if (a === 'pullPhone') return choosePhone();
+  if (a === 'pullPhone' || a === 'pickSource') return choosePhone(a === 'pickSource');
   if (a === 'cancelPhone') {
     await call('cancelPhone', { version: phoneRequest });
     return poll();
   }
   if (a === "target") return chooseTarget();
   if (a.startsWith('peer')) {
-    await call('default', { id: s.devices[+a.slice(4)].id });
-    return poll();
+    return editDevice(s.devices[+a.slice(4)]);
   }
+  if (a === 'repair') return repairDevice();
+  if (a.startsWith('options')) return deviceOptions(s.devices[+a.slice(7)]);
   if (a.startsWith("device")) return editDevice(s.devices[+a.slice(6)]);
   if (a === "pair") return pair();
   if (a === "keys") return shortcuts();
+  if (a === 'dragSettings') return dragSettings();
   if (a === "limits") return limits();
   if (a === 'readVps') return readVps();
   if (a === 'saveVps') return saveVps();
@@ -682,7 +1106,13 @@ async function action(a, job) {
     const r = await call("clean");
     return toast(`已清理 ${r.RemovedDirs} 个旧会话，释放 ${bytes(r.FreedBytes)}。保留运行中及最近一小时的缓存`);
   }
-  if (a === "quit") return modal("退出 AirClip？", "<p>退出后将停止后台收发和快捷键服务。</p>", "退出", () => call("quit"), true);
+  if (a === 'quit') {
+    const busy = await call('exitStatus');
+    if (busy) return modal('还有传输任务，退出 AirClip？',
+      '<p>关闭主窗口不会中断传输。暂停并退出后，再次打开可核对局域网发送记录，旧任务不会自动继续。</p><p>旧版设备和部分通道可能无法续传。已保存的文件会保留。</p>',
+      '暂停并退出', () => call('quit', {flag:true}), true, '继续传输');
+    return modal('退出 AirClip？', '<p>退出后将停止后台收发和快捷键服务。</p>', '退出', () => call('quit'), true);
+  }
   if (a === "refresh") toast("正在刷新设备");
   if (a === "picker" || a === "push") return call(a, sendTarget());
   if (["refresh", "open", "openConfig", "dropzone"].includes(a)) return call(a, { id: s.target || "" });
@@ -691,6 +1121,7 @@ document.onkeydown = e => {
   if (dlg.open || e.isComposing || e.defaultPrevented) return;
   if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) {
     if (page === 3 && subpage) openSettings('');
+    else if (noticeTarget) show(1, 0);
     else if (page === 1 && detail) action('back');
     else return;
     e.preventDefault();
@@ -706,7 +1137,14 @@ document.onkeydown = e => {
 };
 document.onclick = async (e) => {
   const button = e.target.closest("[data-action]");
-  if (!button || button.onclick || button.disabled || button.hasAttribute('aria-busy')) return;
+  if (!button) {
+    // Delegate to the native checkbox so a card and a direct click toggle once.
+    if (!e.target.closest('input,button,a,label,select,textarea')) {
+      e.target.closest('[data-select]')?.querySelector('input[data-i]')?.click();
+    }
+    return;
+  }
+  if (button.onclick || button.disabled || button.hasAttribute('aria-busy')) return;
   // Keep keyboard focus while the native bridge is busy.
   button.setAttribute('aria-busy', 'true');
   try { await action(button.dataset.action, button.dataset.job); }

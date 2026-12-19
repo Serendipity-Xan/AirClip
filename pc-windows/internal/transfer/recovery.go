@@ -2,6 +2,34 @@ package transfer
 
 import "errors"
 
+// ObserveReconnect installs a task-local observer before routing. The sender
+// calls it synchronously in transition order: true on automatic retry, false
+// only on verified recovery. It must only enqueue in memory, never do I/O.
+func (t *Task) ObserveReconnect(fn func(bool)) {
+	registry.Lock()
+	defer registry.Unlock()
+	if t.live() && t.v.Sending {
+		t.onReconnect = fn
+	}
+}
+
+// ReportReconnect is called by the route coordinator (serialized across PUT
+// workers). Never call the observer under the transfer registry lock.
+func (t *Task) ReportReconnect(retrying bool) {
+	if t == nil {
+		return
+	}
+	registry.Lock()
+	fn := t.onReconnect
+	if fn == nil || !t.live() || t.reconnecting == retrying {
+		registry.Unlock()
+		return
+	}
+	t.reconnecting = retrying
+	registry.Unlock()
+	fn(retrying)
+}
+
 func (t *Task) Note(message string) {
 	registry.Lock()
 	defer registry.Unlock()

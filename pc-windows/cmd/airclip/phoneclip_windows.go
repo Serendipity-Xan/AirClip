@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
@@ -17,16 +18,26 @@ import (
 type phonePullStatus struct {
 	ID      int64
 	Message string
+	Choice  *pullChoice `json:",omitempty"`
+	Silent  bool        `json:",omitempty"`
 }
 
 type desktopPhonePull struct {
-	mu       sync.Mutex
-	state    phonePullStatus
-	cancel   context.CancelFunc
-	valid    func(config.Config) bool
-	guard    *clipboard.EchoGuard
-	revision uint32
-	writer   interface {
+	mu           sync.Mutex
+	state        phonePullStatus
+	book         *peerBook
+	pick         func(string, []pickerRow, bool) (string, bool)
+	discover     func(context.Context, config.Config) []protocol.DeviceInfo
+	noOnline     func()
+	serverOnline func() bool
+	cancel       context.CancelFunc
+	valid        func(config.Config) bool
+	guard        *clipboard.EchoGuard
+	root, cache  string
+	history      *journal
+	unsupported  map[string]pullCapability
+	revision     uint32
+	writer       interface {
 		Sequence() uint32
 		WriteTextIfCurrent(string, uint32) error
 		WriteImageIfCurrent([]byte, uint32) error
@@ -40,50 +51,161 @@ func (p *desktopPhonePull) status() phonePullStatus {
 }
 
 func explicitPhone(c config.Config, peers []protocol.DeviceInfo, id string) (protocol.DeviceInfo, bool) {
-	if id != "" && strings.TrimSpace(id) == id && id != c.DeviceID && !c.Hidden(id) {
+	if id != "" && len(id) <= 160 && !strings.ContainsRune(id, 0) && strings.TrimSpace(id) == id && id != c.DeviceID && !c.Hidden(id) && !c.WindowsRemoved(id) {
+		var found protocol.DeviceInfo
 		for _, d := range peers {
-			if d.DeviceID == id && strings.EqualFold(d.Platform, "android") {
-				d.LANOnly = d.LANOnly || !d.Online
-				return d, true
+			if d.DeviceID != id {
+				continue
 			}
+			if found.DeviceID != "" {
+				return protocol.DeviceInfo{}, false
+			}
+			switch strings.ToLower(d.Platform) {
+			case protocol.PlatformWindows, protocol.PlatformMacOS:
+				d.LANOnly = true
+			case "android":
+				d.LANOnly = d.LANOnly || !d.Online
+			default:
+				return protocol.DeviceInfo{}, false
+			}
+			found = d
 		}
+		return found, found.DeviceID != ""
 	}
 	return protocol.DeviceInfo{}, false
 }
 
 func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers func() []protocol.DeviceInfo, q command) (int64, error) {
 	auth := store.Network()
-	if uint64(q.Version) != auth.GroupGeneration || q.Value != auth.ServerURL {
-		return 0, errors.New("配对或服务器已更改，请重新选择手机")
+	if !currentPeerChoice(auth, uint64(q.Version), q.PeerVersion, q.ID) || q.Value != auth.ServerURL {
+		return 0, errors.New("配对或服务器已更改，请重新选择来源设备")
 	}
-	phone, ok := explicitPhone(auth, peers(), q.ID)
-	if !ok {
-		return 0, errors.New("请选择当前可见的 Android 手机")
+	all := peers()
+	if q.State == "sole" {
+		if auth.DefaultPullID != "" || auth.WindowsListVersion != q.ListVersion {
+			return 0, errSendChanged
+		}
+		for _, other := range all {
+			id := other.DeviceID
+			if id != "" && id != q.ID && id != auth.DeviceID && !auth.Hidden(id) && !auth.WindowsRemoved(id) {
+				return 0, errSendChanged
+			}
+		}
+	}
+	phone, ok := explicitPhone(auth, all, q.ID)
+	// A paired server is not permission to send this clipboard over it.
+	phone.LANOnly = phone.LANOnly || !q.Flag || p.serverOnline != nil && !p.serverOnline()
+	if !ok || auth.Routes[q.ID].Conflict != 0 {
+		return 0, errors.New("来源设备不可用，请重新探测或检查通道设置")
+	}
+	if q.State == "default" && auth.DefaultPullID != q.ID {
+		return 0, errSendChanged
+	}
+	if auth.DefaultPullID == q.ID && phone.LANCertFP == "" && !phone.Online {
+		phone.LANCertFP = auth.PullFingerprint
+	}
+	if reason := p.sourceBlocked(auth, phone); reason != "" {
+		return 0, errors.New(reason)
+	}
+	if phone.LANOnly && auth.Allowed(q.ID)&config.Local == 0 {
+		return 0, errors.New("请先启用局域网直连或确认本次公网获取")
+	}
+	if p.discover == nil && !strings.EqualFold(phone.Platform, "android") && len(phone.LANAddrs) == 0 && auth.Routes[q.ID].Address == "" {
+		return 0, errors.New("未发现来源设备的局域网地址，请检查连接和通道设置")
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var relayOnly bool
+	if q.State == "chosen" {
+		choice := p.state.Choice
+		if choice != nil && phone.LANCertFP == "" {
+			phone.LANCertFP = choice.peer.LANCertFP
+		}
+		// The selected list is the frozen native picker, identified by its ticket.
+		if choice == nil || q.ListVersion != uint64(p.state.ID) || !choice.valid(auth) || choice.ID != q.ID || !samePullPeer(choice.peer, phone) {
+			return 0, errSendChanged
+		}
+		relayOnly = choice.RelayOnly
+		if relayOnly && (!q.Flag || phone.LANOnly || !phone.Online || auth.Allowed(q.ID)&config.Relay == 0) {
+			return 0, errors.New("在线中转不可用，请重新拉取")
+		}
+	}
 	if ctx.Err() != nil || p.writer == nil {
 		return 0, errors.New("当前会话不可用")
 	}
 	if p.cancel != nil {
 		return 0, errors.New("正在拉取剪贴板，请稍候或取消本次拉取")
 	}
+	revision := p.writer.Sequence()
+	if q.State == "chosen" && revision != p.revision {
+		return 0, clipboard.ErrClipboardChanged
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	id := p.state.ID + 1
 	p.state = phonePullStatus{ID: id}
-	p.revision = p.writer.Sequence()
+	p.revision = revision
 	p.cancel = cancel
 	p.valid = func(c config.Config) bool {
 		if c.Disconnect {
 			c.ServerURL = ""
 		}
-		return c.SameRoutePeer(auth, phone.DeviceID) && c.ServerURL == auth.ServerURL &&
+		return (q.State != "default" || c.DefaultPullID == phone.DeviceID) && c.SameRoutePeer(auth, phone.DeviceID) && c.ServerURL == auth.ServerURL &&
 			c.Disconnect == auth.Disconnect && c.Routes[phone.DeviceID].Conflict == 0 &&
 			c.Allowed(phone.DeviceID)&(config.Local|config.Relay) == auth.Allowed(phone.DeviceID)&(config.Local|config.Relay)
 	}
+	rev := p.revision
 	go func() {
-		result, err := phoneclip.Pull(ctx, store.Network, auth, phone)
-		p.complete(ctx, id, store, peers, phone, result, err)
+		files := &pullFiles{root: p.root, cache: p.cache, dir: receiveDir(p.root, auth)}
+		defer files.cleanup()
+		until := time.Now().Add(time.Second)
+		selected := phone
+		var err error
+		if !relayOnly {
+			selected, err = p.refreshSource(ctx, auth, phone, until)
+		}
+		if err != nil {
+			p.finish(ctx, id, store, peers, phone, phoneclip.Result{}, err, files)
+			return
+		}
+		phone := selected
+		result, err := phoneclip.PullLive(ctx, store.Network, auth, phone, phoneclip.LiveOptions{
+			ProbeDeadline: until,
+			RelayOnly:     relayOnly,
+			Stage:         files.stage,
+			Waiting: func() error {
+				if p.writer.Sequence() != rev {
+					return clipboard.ErrClipboardChanged
+				}
+				return nil
+			},
+			BeforeRead: func() error {
+				now := store.Network()
+				peer, ok := explicitPhone(now, peers(), phone.DeviceID)
+				if !ok || !samePullPeer(peer, phone) || ctx.Err() != nil || !now.SameRoutePeer(auth, phone.DeviceID) || !pullPinMatches(now, phone) ||
+					relayOnly && (peer.LANOnly || p.serverOnline == nil || !p.serverOnline()) {
+					return errSendChanged
+				}
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if ctx.Err() != nil || p.state.ID != id || p.cancel == nil || p.valid == nil || !p.valid(now) {
+					return context.Canceled
+				}
+				if p.writer.Sequence() != rev {
+					return clipboard.ErrClipboardChanged
+				}
+				return nil
+			},
+		})
+		if errors.Is(err, phoneclip.ErrUnreachable) && ctx.Err() == nil {
+			if p.writer.Sequence() != rev {
+				err = clipboard.ErrClipboardChanged
+			} else if (q.State == "default" || q.State == "sole") && !q.Flag && p.offerPullRelay(ctx, id, store, auth, phone, peers) {
+				return
+			} else if p.unreachable(ctx, id, store, auth, peers, phone, q.State == "default") {
+				return
+			}
+		}
+		p.finish(ctx, id, store, peers, phone, result, err, files)
 	}()
 	return id, nil
 }
@@ -93,6 +215,10 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 func (p *desktopPhonePull) changed(c config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if choice := p.state.Choice; choice != nil && !choice.valid(c) {
+		p.state.Choice = nil
+		p.state.Message = "设备或会话已变化，请重新拉取"
+	}
 	if p.valid != nil && !p.valid(c) {
 		p.cancel()
 		p.cancel, p.valid = nil, nil
@@ -105,6 +231,10 @@ func (p *desktopPhonePull) changed(c config.Config) {
 func (p *desktopPhonePull) stop(id int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.state.Choice != nil && (id == 0 || id == p.state.ID) {
+		p.state.Choice = nil
+		p.state.Message = "已取消拉取"
+	}
 	if p.cancel != nil && (id == 0 || id == p.state.ID) {
 		p.cancel()
 		p.cancel, p.valid = nil, nil
@@ -113,6 +243,10 @@ func (p *desktopPhonePull) stop(id int64) {
 }
 
 func (p *desktopPhonePull) complete(ctx context.Context, id int64, store *config.Store, peers func() []protocol.DeviceInfo, phone protocol.DeviceInfo, result phoneclip.Result, err error) {
+	p.finish(ctx, id, store, peers, phone, result, err, nil)
+}
+
+func (p *desktopPhonePull) finish(ctx context.Context, id int64, store *config.Store, peers func() []protocol.DeviceInfo, phone protocol.DeviceInfo, result phoneclip.Result, err error, files *pullFiles) {
 	// Image hashing decodes the PNG. Do this before taking the publication locks.
 	var hash string
 	if err == nil && ctx.Err() == nil {
@@ -121,8 +255,9 @@ func (p *desktopPhonePull) complete(ctx context.Context, id int64, store *config
 			hash = clipboard.HashText(string(result.Body))
 		case protocol.KindImage:
 			hash = clipboard.HashImageBytes(result.Body)
+		case "files", "queued":
 		default:
-			err = errors.New("手机剪贴板没有可拉取的文本或图片")
+			err = errors.New("来源设备没有可拉取的内容")
 		}
 	}
 	store.GroupLock.RLock()
@@ -133,18 +268,49 @@ func (p *desktopPhonePull) complete(ctx context.Context, id int64, store *config
 		return
 	}
 	defer p.cancel()
+	current := store.Network()
+	active := p.valid != nil && p.valid(current) && ctx.Err() == nil
 	p.cancel, p.valid = nil, nil
+	visible := peers()
+	peer, ok := explicitPhone(current, visible, phone.DeviceID)
 	if err != nil {
+		if errors.Is(err, phoneclip.ErrUnsupported) && ok && samePullPeer(peer, phone) && active {
+			p.markUnsupported(current, phone)
+		}
 		p.state.Message = err.Error()
 		if errors.Is(err, context.DeadlineExceeded) {
-			p.state.Message = "拉取超时，请保持手机 AirClip 在前台"
+			p.state.Message = "拉取超时，请检查来源设备和传输记录"
 		}
 		return
 	}
-	current := store.Network()
-	peer, ok := explicitPhone(current, peers(), phone.DeviceID)
-	if !ok || (result.Via == config.Relay && peer.LANOnly) || (result.Via == config.Local && !strings.EqualFold(peer.LANCertFP, phone.LANCertFP)) || !result.Valid(current) || ctx.Err() != nil {
+	// LAN discovery drops its row after 15 seconds. A completed pinned file
+	// response survives an expired hint, but never a new identity or revocation.
+	if result.Kind == "files" && result.Via == config.Local && active && phone.LANFound {
+		ok = true
+		seen := false
+		for _, d := range visible {
+			if d.DeviceID != phone.DeviceID {
+				continue
+			}
+			if seen || d.LANCertFP != "" && !strings.EqualFold(d.LANCertFP, phone.LANCertFP) || d.Platform != "" && !strings.EqualFold(d.Platform, phone.Platform) {
+				ok = false
+				break
+			}
+			seen = true
+		}
+		peer = phone
+	}
+	if !ok || !samePullPeer(peer, phone) || (result.Via == config.Relay && peer.LANOnly) || !result.Valid(current) || !active {
 		p.state.Message = "设备或会话已变化，请重新拉取"
+		return
+	}
+	delete(p.unsupported, phone.DeviceID)
+	if result.Kind == "queued" {
+		p.state.Message = "已请求对方回传，请在传输记录中确认收件"
+		return
+	}
+	if result.Kind == "files" {
+		p.state.Message = files.publish(p, current, phone)
 		return
 	}
 	if p.writer.Sequence() != p.revision {
@@ -154,10 +320,10 @@ func (p *desktopPhonePull) complete(ctx context.Context, id int64, store *config
 	p.guard.Suppress(hash)
 	if result.Kind == protocol.KindText {
 		err = p.writer.WriteTextIfCurrent(string(result.Body), p.revision)
-		p.state.Message = "已将手机文本写入本机剪贴板"
+		p.state.Message = "已将文本写入本机剪贴板"
 	} else {
 		err = p.writer.WriteImageIfCurrent(result.Body, p.revision)
-		p.state.Message = "已将手机图片写入本机剪贴板"
+		p.state.Message = "已将图片写入本机剪贴板"
 	}
 	if errors.Is(err, clipboard.ErrClipboardChanged) {
 		p.state.Message = clipboard.ErrClipboardChanged.Error()

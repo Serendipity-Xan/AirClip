@@ -130,7 +130,7 @@
         calls.push(structuredClone(q));
       }
       switch (q.action) {
-        case 'pullPhone': calls.push(structuredClone(q)); return 31;
+        case 'pullPhone': calls.push(structuredClone(q)); return q.state === 'multi' ? 30 : 31;
         case 'cancelPhone': calls.push(structuredClone(q)); snapshot.phonePull = {ID:q.version, Message:'已取消拉取'}; return;
         case 'picker': case 'push': return;
         case 'device': pad.mask = q.mask; pad.conflict = 0; return;
@@ -163,22 +163,22 @@
       check(targetID === pad.id && find('[data-action="peer1"][aria-pressed="true"]'), 'selected recipient not applied');
       for (const action of ['picker', 'push']) await click(action, {action, id: pad.id});
 
-      scene = 'pull phone';
-      snapshot.phoneGroup = 7;
-      snapshot.devices.push({...phone, id:'hidden', hidden:true}, {...phone, id:'pc', platform:'windows'});
+      scene = 'pull clipboard';
+      Object.assign(snapshot.devices[0], {group:7, peerVersion:2});
+      snapshot.devices.push({...phone, id:'hidden', hidden:true}, {...phone, id:'pc', platform:'windows', group:7, peerVersion:3});
       await poll();
-      await click('pullPhone');
-      const phones = find('dialog #phoneSource');
-      check(!phones.value && phones.options.length === 3 && find('dialog').innerText.includes('前台'), 'expected two visible phones without preselection');
-      await click('confirm');
-      check(find('dialog[open] #error')?.textContent, 'accepted blank phone');
-      phones.value = phone.id;
-      await click('confirm', {action:'pullPhone', id:phone.id, version:7, value:snapshot.server});
+      check(find('[data-action="pickSource"]'), 'missing temporary source action');
+      await click('pullPhone', {action:'pullPhone', state:'multi'});
+      check(!find('dialog[open]'), 'native selection must not open a second web picker');
+      snapshot.phonePull = {ID:30, Choice:{ID:phone.id, Platform:phone.platform, Group:7, PeerVersion:2,
+        Server:snapshot.server, Disconnect:false, Mask:7}};
+      await poll();
+      check(!find('#wanPull').checked && find('dialog').innerText.includes('前台'), 'Android prompt or consent missing');
+      await click('confirm', {action:'pullPhone', id:phone.id, version:7, peerVersion:2, value:snapshot.server, flag:false});
       check(snapshot.target === pad.id, 'changed send target during pull');
       await click('cancelPhone', {action:'cancelPhone', version:31});
       check(find('[data-action="pullPhone"]') && find('#toast').textContent === '已取消拉取', 'cancel did not finish');
       delete snapshot.phonePull;
-      delete snapshot.phoneGroup;
       snapshot.devices.splice(2);
       await poll();
 
@@ -209,10 +209,21 @@
       snapshot.tasks = [job('a:0',{Total: 3}), job('a:1'), job('a:2',{State: 'done'}), job('b:0')];
       await poll();
       const batch = {action: 'control', ids: ['a:0','a:1'], whole: true};
+      const card = i => find(`input[data-i="${i}"]`).closest('.progress');
+      card(0).querySelector('.file-icon svg').dispatchEvent(new MouseEvent('click', {bubbles:true}));
+      card(1).querySelector('h3').click();
+      check(find('.selection-count')?.textContent === '已选 2 项', 'card selection did not accumulate');
+      card(0).querySelector('.track').click();
+      check(!card(0).classList.contains('selected') && card(1).classList.contains('selected'), 'track toggled wrong selection');
+      card(1).click();
+      check(!find('.selection-count'), 'card padding did not deselect');
+      await click('all');
+      check(document.querySelectorAll('.progress.selected input:checked').length === 2, 'select all');
+      await click('clearSelection');
       find('input[data-i="0"]').click();
       await click('pause', {...batch, state: 'paused'});
       check(find('main').textContent.includes('已暂停'), 'pause not reflected');
-      find('input[data-i="0"]').click();
+      check(!!find('input[data-i="0"]:checked'), 'pause changed selection');
       await click('resume', {...batch, state: 'running'});
       check(!find('main').textContent.includes('已暂停'), 'resume not reflected');
       await click('detail0');
@@ -224,6 +235,7 @@
       escape();
       check(find('[data-action="detail0"]') && !find('[data-action="back"]'), 'batch return');
 
+      check(!!find('input[data-i="0"]:checked'), 'detail changed batch selection');
       scene = 'revoke';
       await click('tab3');
       check(!find('[data-action="revoke0"]'), 'outbox loaded without refresh');

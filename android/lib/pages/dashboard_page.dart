@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../widgets/route_panel.dart';
+import '../widgets/target_picker.dart';
 
 import '../models/airclip_models.dart';
 import '../theme/airclip_theme.dart';
@@ -16,13 +17,14 @@ class DashboardPage extends StatelessWidget {
     required this.pullingClipboard,
     required this.pushingClipboard,
     required this.onProbe,
-    required this.onPullClipboardFromPc,
+    required this.onPullClipboard,
+    this.onChoosePullSource,
     required this.onPushClipboardToPc,
     required this.onPinShortcutMenu,
-    required this.onSelectDefaultTarget,
     required this.onPickMedia,
     required this.onPickFiles,
     required this.onOpenPairing,
+    this.lanOutbox,
   });
 
   final AirClipConfig config;
@@ -33,45 +35,20 @@ class DashboardPage extends StatelessWidget {
   final bool pullingClipboard;
   final bool pushingClipboard;
   final VoidCallback onProbe;
-  final ValueChanged<String?> onPullClipboardFromPc;
-  final ValueChanged<String?> onPushClipboardToPc;
+  final VoidCallback onPullClipboard;
+  final VoidCallback? onChoosePullSource;
+  final VoidCallback onPushClipboardToPc;
   final VoidCallback onPinShortcutMenu;
-  final ValueChanged<DeviceInfo> onSelectDefaultTarget;
-  final void Function(String? targetId, String? targetName) onPickMedia;
-  final ValueChanged<String?> onPickFiles;
+  final VoidCallback onPickMedia;
+  final VoidCallback onPickFiles;
   final VoidCallback onOpenPairing;
-
-  String? get _defaultId {
-    final id = config.defaultTargetId;
-    return id.trim().isEmpty || id == config.deviceId ? null : id;
-  }
-
-  DeviceInfo? get _activeTarget {
-    if (devices.isEmpty) return null;
-    final defaultId = _defaultId;
-    if (defaultId != null) {
-      for (final d in devices) {
-        if (d.deviceId == defaultId) return d;
-      }
-      return null;
-    }
-    for (final d in devices) {
-      if (d.lanReachable) return d;
-    }
-    for (final d in devices) {
-      if (d.online) return d;
-    }
-    return devices.first;
-  }
+  final Widget? lanOutbox;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    // Bind each action to this frame, even if a probe finishes during selection.
-    final target = _activeTarget;
-    final targetId = target?.deviceId ?? _defaultId;
-    final targetName = target?.name ??
-        (targetId == null ? null : '默认设备（未发现）$targetId');
+    final target = devices.length == 1 ? devices.single : null;
+    final source = automaticPullSource(devices);
 
     return RefreshIndicator(
       onRefresh: () async => onProbe(),
@@ -124,7 +101,7 @@ class DashboardPage extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 StatusPill(
-                  label: receiverState.running ? '前台可接收' : '零后台耗电',
+                  label: receiverState.running ? '前台可接收' : '接收未启动',
                   color: receiverState.running
                       ? AirClipTheme.lanGreen
                       : scheme.primary,
@@ -141,9 +118,11 @@ class DashboardPage extends StatelessWidget {
           ValueListenableBuilder(
             valueListenable: RoutePanel.state,
             builder: (context, _, child) =>
-                _buildConnectionCard(context, target, targetName),
+                _buildConnectionCard(context, target),
           ),
           const SizedBox(height: 18),
+
+          if (lanOutbox != null) lanOutbox!,
 
           // 3. Primary Section: File Transfer (2 big clear cards)
           const SectionHeader(title: '发送文件'),
@@ -155,7 +134,7 @@ class DashboardPage extends StatelessWidget {
                   title: '图片 / 视频',
                   subtitle: '支持多选原图流式发送',
                   accent: AirClipTheme.lanGreen,
-                  onTap: () => onPickMedia(targetId, targetName),
+                  onTap: onPickMedia,
                 ),
               ),
               const SizedBox(width: 10),
@@ -165,16 +144,16 @@ class DashboardPage extends StatelessWidget {
                   title: '任意文件',
                   subtitle: '大文件零内存占用',
                   accent: AirClipTheme.relayBlue,
-                  onTap: () => onPickFiles(targetId),
+                  onTap: onPickFiles,
                 ),
               ),
             ],
           ),
           const SizedBox(height: 18),
 
-          // 4. Manual Bidirectional Clipboard Sync (Text + PC Screenshot)
+          // 4. Manual clipboard actions
           SectionHeader(
-            title: '手动剪贴板（文本 / 截图）',
+            title: '手动剪贴板',
             trailing: TextButton.icon(
               onPressed: onPinShortcutMenu,
               style: TextButton.styleFrom(
@@ -191,13 +170,14 @@ class DashboardPage extends StatelessWidget {
               Expanded(
                 child: _BigActionCard(
                   icon: Icons.download_rounded,
-                  title: pullingClipboard ? '拉取中...' : '取电脑剪贴板',
-                  subtitle: '电脑 → 手机最新一条',
+                  title: pullingClipboard ? '正在拉取剪贴板…' : '拉取剪贴板',
+                  subtitle: source == null
+                      ? (devices.isEmpty ? '从其他设备拉取' : '点此选择来源')
+                      : '${source.defaultPullSource ? '默认' : '来源'} · ${source.name}',
+                  chooseSource: onChoosePullSource,
                   accent: scheme.primary,
                   loading: pullingClipboard,
-                  onTap: pullingClipboard
-                      ? null
-                      : () => onPullClipboardFromPc(targetId),
+                  onTap: pullingClipboard ? null : onPullClipboard,
                 ),
               ),
               const SizedBox(width: 10),
@@ -205,12 +185,10 @@ class DashboardPage extends StatelessWidget {
                 child: _BigActionCard(
                   icon: Icons.upload_rounded,
                   title: pushingClipboard ? '发送中...' : '发手机剪贴板',
-                  subtitle: '手机 → 电脑最新一条',
+                  subtitle: '发送本机当前内容',
                   accent: AirClipTheme.clipboardPurple,
                   loading: pushingClipboard,
-                  onTap: pushingClipboard
-                      ? null
-                      : () => onPushClipboardToPc(targetId),
+                  onTap: pushingClipboard ? null : onPushClipboardToPc,
                 ),
               ),
             ],
@@ -223,7 +201,6 @@ class DashboardPage extends StatelessWidget {
   Widget _buildConnectionCard(
     BuildContext context,
     DeviceInfo? target,
-    String? targetName,
   ) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -243,21 +220,28 @@ class DashboardPage extends StatelessWidget {
       headline = '扫码直连电脑';
       detail = '在电脑端托盘右键「显示配对二维码」，扫码即可完成配置';
       showingLanLatency = false;
-    } else if (target == null && targetName != null) {
+    } else if (devices.length > 1) {
+      showingLanLatency = false;
+      statusColor = scheme.primary;
+      statusLabel = '${devices.length} 台设备';
+      latencyText = '';
+      headline = '发送时选择设备';
+      detail = '发送时每次选设备，置顶只影响排序。拉取可单独设置默认来源。';
+    } else if (target == null || config.needsTargetSelection) {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
-      statusLabel = '待探测';
+      statusLabel = target == null ? '待探测' : '待确认';
       latencyText = '';
-      headline = targetName;
-      detail = '仍以默认设备为目标。请重新探测或手动切换设备。';
+      headline = target?.name ?? '暂无设备';
+      detail = target == null ? '请探测设备或重新配对。' : '原置顶设备已移除，下次发送时请确认设备。';
     } else if ((offline || !config.hasServerUrl) && mask & 1 == 0) {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = offline ? '已断开服务器' : '未配置服务器';
       latencyText = '';
-      headline = target?.name ?? '等待设备';
+      headline = target.name;
       detail = '当前通道需要服务器。请启用局域网直连或连接服务器。';
-    } else if (mask & 1 != 0 && target != null && target.lanReachable) {
+    } else if (mask & 1 != 0 && target.lanReachable) {
       showingLanLatency = true;
       statusColor = AirClipTheme.lanGreen;
       statusLabel = '局域网直连';
@@ -265,32 +249,32 @@ class DashboardPage extends StatelessWidget {
       headline = target.name;
       detail = receiverState.lanAddr.isNotEmpty
           ? '本机前台监听已就绪 (${receiverState.lanAddr}) · 打开首页即可互传'
-          : '局域网加密直连已就绪 · 退出 App 自动零耗电';
+          : '局域网加密直连已就绪';
     } else if (!offline &&
         mask & 6 != 0 &&
         (lastProbe?.vpsReachable == true ||
-            (target != null && target.online))) {
+            target.online)) {
       showingLanLatency = false;
       statusColor = AirClipTheme.p2pTeal;
       statusLabel = '公网就绪';
       latencyText = (lastProbe != null && lastProbe!.vpsLatencyMs >= 0)
           ? '${lastProbe!.vpsLatencyMs}ms'
           : '';
-      headline = target?.name ?? '公网通道已连接';
-      detail = '打开首页自动接收电脑发来的文件，退出后零后台驻留';
+      headline = target.name;
+      detail = '打开首页自动接收其他设备发来的文件';
     } else if (offline || mask == 1) {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '仅局域网';
       latencyText = '';
-      headline = target?.name ?? '等待直连';
-      detail = '请让手机与电脑接入同一局域网后点击「探测」';
+      headline = target.name;
+      detail = '请让两台设备接入同一局域网后点击「探测」';
     } else {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '待探测';
       latencyText = '';
-      headline = target?.name ?? '点击右侧探测连接';
+      headline = target.name;
       detail = lastProbe?.vpsError ?? '点击「探测」刷新局域网与公网连接状态';
     }
 
@@ -398,32 +382,22 @@ class DashboardPage extends StatelessWidget {
               ),
             ),
           ] else ...[
-            if (devices.length > 1 || (target == null && devices.isNotEmpty)) ...[
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: devices.map((dev) {
-                  final isSelected = dev.deviceId == target?.deviceId;
-                  return ChoiceChip(
-                    label: Text(dev.name, style: const TextStyle(fontSize: 12)),
-                    avatar: Icon(
-                      switch (dev) {
-                        DeviceInfo(lanReachable: true) => Icons.lan_rounded,
-                        DeviceInfo(online: true) => Icons.cloud_done_rounded,
-                        _ => Icons.desktop_windows_rounded,
-                      },
-                      size: 15,
+            if (devices.length <= 1) ...[
+              const Divider(height: 24),
+              RoutePanel(config: config, peer: target),
+            ] else
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: const Text('各设备传输通道'),
+                children: [
+                  for (final peer in devices)
+                    ListTile(
+                      title: Text('${peer.name} · ${peer.deviceId}'),
+                      subtitle: Text(RoutePanel.description(config, peer.deviceId)),
+                      onTap: () => RoutePanel.edit(context, peer.deviceId, peer.name, config),
                     ),
-                    selected: isSelected,
-                    onSelected: (_) => onSelectDefaultTarget(dev),
-                    visualDensity: VisualDensity.compact,
-                  );
-                }).toList(),
+                ],
               ),
-            ],
-            const Divider(height: 24),
-            RoutePanel(config: config, peer: target),
           ],
         ],
       ),
@@ -439,6 +413,7 @@ class _BigActionCard extends StatelessWidget {
     required this.accent,
     required this.onTap,
     this.loading = false,
+    this.chooseSource,
   });
 
   final IconData icon;
@@ -447,6 +422,7 @@ class _BigActionCard extends StatelessWidget {
   final Color accent;
   final VoidCallback? onTap;
   final bool loading;
+  final VoidCallback? chooseSource;
 
   @override
   Widget build(BuildContext context) {
@@ -459,23 +435,34 @@ class _BigActionCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: accent.withValues(alpha: isDark ? 0.22 : 0.12),
-              borderRadius: BorderRadius.circular(13),
+          Row(children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: isDark ? 0.22 : 0.12),
+                borderRadius: BorderRadius.circular(13),
+              ),
+              child: loading
+                  ? Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: accent,
+                      ),
+                    )
+                  : Icon(icon, color: accent, size: 21),
             ),
-            child: loading
-                ? Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.2,
-                      color: accent,
-                    ),
-                  )
-                : Icon(icon, color: accent, size: 21),
-          ),
+            if (chooseSource != null) ...[
+              const Spacer(),
+              IconButton(
+                tooltip: '临时选择拉取来源',
+                onPressed: loading ? null : chooseSource,
+                constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+                icon: const Icon(Icons.keyboard_arrow_down_rounded),
+              ),
+            ],
+          ]),
           const SizedBox(height: 12),
           Text(
             title,

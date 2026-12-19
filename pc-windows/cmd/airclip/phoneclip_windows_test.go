@@ -90,6 +90,14 @@ func phoneTestHost(t *testing.T, serve http.HandlerFunc) (*desktop, *config.Stor
 	return d, store, w, peers
 }
 
+func TestDesktopPhonePullNoImplicitRelay(t *testing.T) {
+ var calls atomic.Int32
+ d,store,w,_:=phoneTestHost(t,func(http.ResponseWriter,*http.Request){calls.Add(1)})
+ if _,err:=d.handle(command{Action:"pullPhone",ID:"and-test",Value:store.Network().ServerURL});err!=nil{t.Fatal(err)}
+ waitDesktopPhone(t,d)
+ if calls.Load()!=0||w.writes!=0{t.Fatal("unapproved relay pull")}
+}
+
 func TestDesktopPhonePullExplicitOnly(t *testing.T) {
 	var calls atomic.Int32
 	d, store, w, _ := phoneTestHost(t, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
@@ -130,7 +138,7 @@ func TestDesktopPhonePullLateResult(t *testing.T) {
 	if err != nil || !result.Valid(auth) {
 		t.Fatal(err)
 	}
-	q := command{Action: "pullPhone", ID: phone.DeviceID, Value: auth.ServerURL}
+	q := command{Action: "pullPhone", ID: phone.DeviceID, Value: auth.ServerURL, Flag: true}
 	start := func() int64 {
 		t.Helper()
 		id, err := d.handle(q)
@@ -193,7 +201,7 @@ func TestDesktopPhonePullRevokedThenRestored(t *testing.T) {
 			release := sync.OnceFunc(func() { close(resume) })
 			defer release()
 			before := store.Network()
-			if _, err := d.handle(command{Action: "pullPhone", ID: "and-test", Value: before.ServerURL}); err != nil {
+			if _, err := d.handle(command{Action: "pullPhone", ID: "and-test", Value: before.ServerURL, Flag: true}); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -323,7 +331,7 @@ func TestDesktopPhonePullWrites(t *testing.T) {
 			if kind == "busy" {
 				w.err = errors.New("private error")
 			}
-			id, err := d.handle(command{Action: "pullPhone", ID: "and-test", Value: store.Network().ServerURL})
+			id, err := d.handle(command{Action: "pullPhone", ID: "and-test", Value: store.Network().ServerURL, Flag: true})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -19,17 +20,10 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Zero-background Foreground-Only Auto-Receiver Manager (v1.3).
- *
- * Automatically starts LAN HTTPS + UDP 18444 discovery responder + optional VPS WebSocket
- * ONLY while the user has the AirClip app open in the foreground — zero buttons needed!
- *
- * When the user leaves the app, all sockets & locks shut down automatically after a brief
- * grace period (or immediately once any in-flight incoming file transfer completes), guaranteeing
- * 0% idle background battery usage.
+ * Keep LAN, discovery and optional relay available for UI or resident service, while sending
+ * or receiving, and briefly between files. Never mark the UI foreground for a transfer.
  */
 object ForegroundReceiverManager {
 
@@ -60,11 +54,11 @@ object ForegroundReceiverManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lifecycleLock = Any()
-    private val isForeground = AtomicBoolean(false)
+    private val lifetime = ReceiverLifetime()
     private val isStarted = AtomicBoolean(false)
+    private var generation = 0L
     private val configUpdateDirty = AtomicBoolean(false)
     private val configUpdateRunning = AtomicBoolean(false)
-    private val activeTransfers = AtomicInteger(0)
     @Volatile
     private var lastForegroundRefreshMs: Long = 0L
 
@@ -84,6 +78,8 @@ object ForegroundReceiverManager {
     private var lanAddrs: List<String> = emptyList()
     private var reconnectBackoffMs: Long = 2_000L
 
+    // Three paused downloads must never starve discovery, config or reconnection work.
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor()
     private val transferExecutor = ThreadPoolExecutor(
         3,
         3,
@@ -93,39 +89,113 @@ object ForegroundReceiverManager {
     ).apply { allowCoreThreadTimeOut(true) }
     private val p2pExecutor = Executors.newCachedThreadPool()
 
+    // A callback may already be dequeued. Recheck the current deadline under the
+    // same lock used for admission and teardown.
     private val stopIfIdleRunnable = Runnable {
-        if (!isForeground.get() && activeTransfers.get() <= 0) {
-            stopInternal()
+        synchronized(lifecycleLock) {
+            if (isStarted.get() && !preservingLan) {
+                val delay = lifetime.idleDelay(SystemClock.elapsedRealtime())
+                if (delay == 0L && lanServer?.nextGap() == null) stopInternal() else scheduleIdleCheck()
+            }
         }
+    }
+
+    private fun scheduleIdleCheck() {
+        mainHandler.removeCallbacks(stopIfIdleRunnable)
+        if (!isStarted.get() || preservingLan) return
+        val now = SystemClock.elapsedRealtime()
+        val gap = lifetime.nextGap(now)
+        val control = lanServer?.nextGap()
+        TransferTasks.receiptGapChanged(gap != null || control != null)
+        // Do not extend ordinary access (clipboard, policy or relay) with a control lease.
+        val idle = lifetime.idleDelay(now)?.takeUnless { it == 0L && control != null }
+        val delay = listOfNotNull(gap, control, idle).minOrNull() ?: return
+        mainHandler.postDelayed(stopIfIdleRunnable, delay)
     }
 
     private val reconnectRunnable = Runnable {
-        if (isForeground.get() && isStarted.get()) {
-            connectWebSocket()
+        synchronized(lifecycleLock) {
+            if (isStarted.get() && webSocket == null && lifetime.ordinary(SystemClock.elapsedRealtime())) {
+                connectWebSocket()
+            }
         }
     }
 
-    fun onAppForeground(context: Context) {
-        appContext = context.applicationContext
-        val p = prefs ?: AirClipPrefs(context.applicationContext).also { prefs = it }
-        isForeground.set(true)
-        mainHandler.removeCallbacks(stopIfIdleRunnable)
+    internal val removed: Boolean get() = lifetime.removed
 
-        val now = System.currentTimeMillis()
+    internal fun residentChanged(context: Context, running: Boolean) = synchronized(lifecycleLock) {
+        lifetime.residentChanged(running)
+        if (lifetime.resident) ensureStarted(context, refresh = false)
+        scheduleIdleCheck()
+    }
+
+    internal fun networkChanged() {
+        if (lifetime.resident) lifecycleExecutor.execute { refreshNetworkWhileForeground() }
+    }
+
+    private var lanTransfers = 0
+    @Volatile private var removalEpoch = 0L
+    private val preservingLan get() = lifetime.removed && lanTransfers > 0
+
+    internal fun taskRemoved() = synchronized(lifecycleLock) {
+        // Close admission before stamping the task registry. Otherwise an init
+        // could register a running receive between the pause and listener closure.
+        lifetime.taskRemoved()
+        TransferTasks.pauseForRemoval()
+        TransferTasks.receiptGapChanged(false)
+        removalEpoch++
+        if (!preservingLan) {
+            stopInternal()
+        } else {
+            // stop() interrupts paused workers and deletes multipart temp files.
+            // Keep only the workers and their checkpoints. Reject even control
+            // requests until main returns, so no remote click can be queued.
+            mainHandler.removeCallbacks(reconnectRunnable)
+            webSocket?.cancel()
+            webSocket = null
+            runCatching { udpResponder?.stop() }
+            publishState(ForegroundState(activeTransfers = lifetime.active))
+        }
+    }
+
+    fun onAppForeground(context: Context) = synchronized(lifecycleLock) {
+        val retained = lifetime.removed && isStarted.get()
+        lifetime.enterForeground()
+        if (retained) {
+            lastForegroundRefreshMs = 0L
+            val ctx = context.applicationContext
+            val port = lanServer?.boundPort ?: 0
+            publishState(ForegroundState(running = port > 0, lanPort = port, activeTransfers = lifetime.active))
+            lifecycleExecutor.execute {
+                synchronized(lifecycleLock) {
+                    if (lifetime.listening && isStarted.get()) runCatching {
+                        udpResponder?.start(AirClipNet.UDP_DISCOVERY_PORT, isOnWifi(ctx))
+                    }
+                }
+                reconcileConfigWhileForeground()
+            }
+        }
+        ensureStarted(context, refresh = true)
+        scheduleIdleCheck()
+    }
+
+    private fun ensureStarted(context: Context, refresh: Boolean) {
+        if (lifetime.removed) return
+        appContext = context.applicationContext
+        if (prefs == null) prefs = AirClipPrefs(context.applicationContext)
+        val now = SystemClock.elapsedRealtime()
         if (isStarted.compareAndSet(false, true)) {
             lastForegroundRefreshMs = now
-            transferExecutor.execute {
-                val config = p.loadConfig()
-                if (!config.isConfigured) {
-                    stopInternal()
-                } else {
-                    startInternal()
+            val request = generation
+            lifecycleExecutor.execute {
+                synchronized(lifecycleLock) {
+                    if (generation == request && isStarted.get()) startInternal()
                 }
             }
-        } else if (now - lastForegroundRefreshMs >= 400L) {
+        } else if (refresh && now - lastForegroundRefreshMs >= 400L) {
             lastForegroundRefreshMs = now
             // Refresh LAN IPs and reconnect WS if needed
-            transferExecutor.execute { refreshNetworkWhileForeground() }
+            lifecycleExecutor.execute { refreshNetworkWhileForeground() }
         }
     }
 
@@ -134,21 +204,31 @@ object ForegroundReceiverManager {
         if (prefs == null) {
             prefs = AirClipPrefs(context.applicationContext)
         }
-        if (!isForeground.get()) return
+        synchronized(lifecycleLock) {
+            val p = prefs ?: return
+            val cfg = p.loadConfig()
+            lanServer?.revokeGaps(cfg)
+            lifetime.discardUnless { key ->
+                cfg.token == activeLanToken && cfg.connectionEpoch == key.epoch && key.to == cfg.deviceId &&
+                    !p.isRemoved(key.from) && cfg.allowed(key.from) and LAN != 0 && cfg.routes[key.from]?.conflict == null
+            }
+            scheduleIdleCheck()
+        }
+        if (!lifetime.listening) return
         configUpdateDirty.set(true)
         scheduleConfigReconcile()
     }
 
     private fun scheduleConfigReconcile() {
         if (!configUpdateRunning.compareAndSet(false, true)) return
-        transferExecutor.execute {
+        lifecycleExecutor.execute {
             try {
                 while (configUpdateDirty.getAndSet(false)) {
                     reconcileConfigWhileForeground()
                 }
             } finally {
                 configUpdateRunning.set(false)
-                if (configUpdateDirty.get() && isForeground.get()) {
+                if (configUpdateDirty.get() && lifetime.listening) {
                     scheduleConfigReconcile()
                 }
             }
@@ -157,7 +237,7 @@ object ForegroundReceiverManager {
 
     private fun reconcileConfigWhileForeground() {
         synchronized(lifecycleLock) {
-            if (!isForeground.get()) return
+            if (!lifetime.listening) return
             if (appContext == null) return
             val p = prefs ?: return
             val cfg = p.loadConfig()
@@ -182,7 +262,7 @@ object ForegroundReceiverManager {
 
             if (needLanRestart) {
                 stopInternal()
-                if (isForeground.get() && isStarted.compareAndSet(false, true)) {
+                if (lifetime.listening && isStarted.compareAndSet(false, true)) {
                     startInternal()
                 }
                 return
@@ -220,27 +300,76 @@ object ForegroundReceiverManager {
         }
     }
 
-    fun onAppBackground() {
-        isForeground.set(false)
-        mainHandler.removeCallbacks(reconnectRunnable)
-        mainHandler.removeCallbacks(stopIfIdleRunnable)
-        // Brief 3s grace delay so switching to system file picker / QR camera doesn't interrupt receiver
-        mainHandler.postDelayed(stopIfIdleRunnable, 3_000L)
+    fun onAppBackground() = synchronized(lifecycleLock) {
+        lifetime.leaveForeground(SystemClock.elapsedRealtime())
+        scheduleIdleCheck()
     }
 
-    private fun onTransferStarted() {
-        val n = activeTransfers.incrementAndGet()
-        mainHandler.removeCallbacks(stopIfIdleRunnable)
-        publishState(currentState.copy(activeTransfers = n))
+    internal fun onSendStarted(context: Context) = synchronized(lifecycleLock) {
+        // Shares can start without MainActivity ever having been opened.
+        lifetime.startSend()
+        ensureStarted(context, refresh = false)
+        transfersChanged()
     }
 
-    private fun onTransferFinished() {
-        val n = activeTransfers.decrementAndGet().coerceAtLeast(0)
-        publishState(currentState.copy(activeTransfers = n))
-        if (!isForeground.get() && n <= 0) {
-            mainHandler.removeCallbacks(stopIfIdleRunnable)
-            mainHandler.postDelayed(stopIfIdleRunnable, 1_000L)
+    internal fun onSendFinished() = synchronized(lifecycleLock) {
+        lifetime.finishSend(SystemClock.elapsedRealtime())
+        transfersChanged()
+    }
+
+    private fun onTransferStarted() = synchronized(lifecycleLock) {
+        lifetime.startReceive()
+        if (!isStarted.get()) appContext?.let { ensureStarted(it, refresh = false) }
+        transfersChanged()
+    }
+
+    private fun onTransferFinished() = synchronized(lifecycleLock) {
+        lifetime.finishReceive(SystemClock.elapsedRealtime())
+        transfersChanged()
+    }
+
+    private fun transfersChanged() {
+        scheduleIdleCheck()
+        publishState(currentState.copy(activeTransfers = lifetime.active))
+    }
+
+    internal fun receivedItem(index: Int, total: Int) = synchronized(lifecycleLock) {
+        lifetime.receivedItem(SystemClock.elapsedRealtime(), index, total)
+        scheduleIdleCheck()
+    }
+
+    // Called before the individual Job finishes, while its receive service is still alive.
+    internal fun confirmedLan(server: LanHttpsReceiverServer, item: LanReceiveItem,
+                              meta: AirClipReceiverSink.IncomingMeta, job: TransferTasks.Job) = synchronized(lifecycleLock) {
+        if (server !== lanServer || lifetime.removed || !job.active || meta.batchTotal < 2) return@synchronized
+        val p = prefs ?: return@synchronized
+        val c = p.loadConfig()
+        if (!item.authorized(c) || p.isRemoved(item.from) || c.routes[item.from]?.conflict != null) return@synchronized
+        val batch = ReceiverLifetime.Batch(c.connectionEpoch, item.from, c.deviceId, meta.batchId)
+        lifetime.confirmed(SystemClock.elapsedRealtime(), batch, meta.batchIndex, meta.batchTotal)
+        scheduleIdleCheck()
+    }
+
+    internal fun refreshControlGap() = synchronized(lifecycleLock) { scheduleIdleCheck() }
+
+    // Can be called under the Job or Routes monitor. Re-read live slots on main rather
+    // than delivering stale add/remove events across fast consecutive files.
+    internal fun controlGapChanged() { mainHandler.post { refreshControlGap() } }
+
+    // Never enter lifecycleLock while holding a Job or Routes monitor.
+    internal fun cancelLanBatch(server: LanHttpsReceiverServer, batch: ReceiverLifetime.Batch) {
+        mainHandler.post {
+            synchronized(lifecycleLock) {
+                if (server === lanServer) {
+                    lifetime.discard(batch)
+                    scheduleIdleCheck()
+                }
+            }
         }
+    }
+
+    internal fun ordinaryListener() = synchronized(lifecycleLock) {
+        lifetime.ordinary(SystemClock.elapsedRealtime())
     }
 
     private fun startInternal() {
@@ -262,13 +391,35 @@ object ForegroundReceiverManager {
                     val identity = SelfSignedTlsIdentity.getOrCreate(ctx)
                     certFp = identity.certFingerprintHex
 
+                    val lanGeneration = generation
+                    var registered = 0
                     val server = LanHttpsReceiverServer(
                         context = ctx,
                         prefs = p,
                         identity = identity,
-                        onActivity = {},
+                        onActivity = {
+                            synchronized(lifecycleLock) {
+                                // The server closes this client on rejection, not the paused session.
+                                check(!lifetime.removed && generation == lanGeneration)
+                                lifetime.lanRequest(SystemClock.elapsedRealtime())
+                                scheduleIdleCheck()
+                            }
+                        },
                         onTransferStateChange = { started ->
-                            if (started) onTransferStarted() else onTransferFinished()
+                            synchronized(lifecycleLock) {
+                                // An old server may still drain callbacks after stop. Never
+                                // reopen it or let a late finish consume a new server's count.
+                                if (started && generation == lanGeneration) {
+                                    check(!lifetime.removed)
+                                    lanTransfers++
+                                    registered++
+                                    onTransferStarted()
+                                } else if (!started && registered > 0) {
+                                    lanTransfers--
+                                    registered--
+                                    onTransferFinished()
+                                }
+                            }
                         }
                     )
                     port = server.start(LanHttpsReceiverServer.DEFAULT_LAN_PORT)
@@ -314,7 +465,7 @@ object ForegroundReceiverManager {
                         wsConnected = false,
                         lanAddr = lanAddrs.firstOrNull().orEmpty(),
                         lanPort = port,
-                        activeTransfers = activeTransfers.get(),
+                        activeTransfers = lifetime.active,
                         lastError = null
                     )
                 )
@@ -340,6 +491,7 @@ object ForegroundReceiverManager {
 
     private fun refreshNetworkWhileForeground() {
         synchronized(lifecycleLock) {
+            if (!lifetime.listening || !isStarted.get()) return
             val ctx = appContext ?: return
             val p = prefs ?: return
             val cfg = p.loadConfig()
@@ -347,9 +499,9 @@ object ForegroundReceiverManager {
             val useLan = cfg.effectiveLanEnabled
 
             // If LAN toggle changed while foreground and no active transfer is running, cleanly restart
-            if (useLan != (lanServer != null) && activeTransfers.get() <= 0) {
+            if (useLan != (lanServer != null) && lifetime.active <= 0) {
                 stopInternal()
-                if (isForeground.get() && isStarted.compareAndSet(false, true)) {
+                if (lifetime.listening && isStarted.compareAndSet(false, true)) {
                     startInternal()
                 }
                 return
@@ -359,7 +511,7 @@ object ForegroundReceiverManager {
             if (useLan && port > 0) {
                 val fresh = AirClipNet.collectLocalLanIpv4Addresses().map { "$it:$port" }
                 udpResponder?.setMulticastLockEnabled(isOnWifi(ctx))
-                if (fresh != lanAddrs) {
+                if (fresh != lanAddrs || currentState.lanAddr != fresh.firstOrNull().orEmpty()) {
                     lanAddrs = fresh
                     publishState(currentState.copy(lanAddr = fresh.firstOrNull().orEmpty()))
                     if (currentState.wsConnected) {
@@ -375,7 +527,7 @@ object ForegroundReceiverManager {
                     webSocket = null
                     publishState(currentState.copy(wsConnected = false, lastError = null))
                 }
-            } else if (!currentState.wsConnected) {
+            } else if (!currentState.wsConnected && webSocket == null) {
                 connectWebSocket()
             }
         }
@@ -383,7 +535,7 @@ object ForegroundReceiverManager {
 
     private fun connectWebSocket() {
         val p = prefs ?: return
-        if (!isStarted.get()) return
+        if (!isStarted.get() || lifetime.removed) return
         val config = p.loadConfig()
         if (!config.effectiveVpsEnabled || config.token.isBlank()) return
         val base = config.normalizedServerUrl()
@@ -413,13 +565,20 @@ object ForegroundReceiverManager {
         activeWsToken = config.token
         activeWsEpoch = config.connectionEpoch
 
+        mainHandler.removeCallbacks(reconnectRunnable)
         webSocket?.cancel()
         webSocket = okHttpClient?.newWebSocket(request, object : WebSocketListener() {
             @Volatile private var desktops: Set<String> = emptySet()
             @Volatile private var closed = false
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                reconnectBackoffMs = 2_000L
+                synchronized(lifecycleLock) {
+                    if (!isStarted.get() || webSocket !== this@ForegroundReceiverManager.webSocket) {
+                        webSocket.cancel()
+                        return
+                    }
+                    reconnectBackoffMs = 2_000L
+                }
                 val freshCfg = p.loadConfig()
                 if (freshCfg.normalizedServerUrl() != base || freshCfg.token != config.token || freshCfg.deviceId != config.deviceId) {
                     webSocket.cancel()
@@ -435,8 +594,14 @@ object ForegroundReceiverManager {
                     put("lan_cert_fp", if (advertiseLan) certFp else "")
                 }.toString()
                 runCatching { webSocket.send(hello) }
-                transferExecutor.execute { Routes.syncServer(p) }
-                publishState(currentState.copy(running = true, wsConnected = true, lastError = null))
+                transferExecutor.execute {
+                    if (webSocket === this@ForegroundReceiverManager.webSocket) Routes.syncServer(p)
+                }
+                synchronized(lifecycleLock) {
+                    if (isStarted.get() && webSocket === this@ForegroundReceiverManager.webSocket) {
+                        publishState(currentState.copy(running = true, wsConnected = true, lastError = null))
+                    }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -445,13 +610,14 @@ object ForegroundReceiverManager {
                     when (json.optString("type")) {
                         "welcome", "devices_updated" -> desktops = ClipboardPull.desktops(json.optJSONArray("devices"))
                         "clipboard_pull_request" -> {
+                            if (!ordinaryListener()) return
                             val ctx = appContext ?: return
                             val pull = ClipboardPull.ws(json, config.deviceId) ?: return
                             val initial = p.loadConfig()
                             if (initial.connectionEpoch != config.connectionEpoch || initial.token != config.token || initial.normalizedServerUrl() != base ||
                                 initial.deviceId != config.deviceId || pull.desktop !in desktops) return
                             val responder = LiveClipboardReader.responder(ctx, pull, initial) {
-                                !closed && isStarted.get() && webSocket === this@ForegroundReceiverManager.webSocket &&
+                                !closed && isStarted.get() && ordinaryListener() && webSocket === this@ForegroundReceiverManager.webSocket &&
                                     pull.desktop in desktops && pull.allowed(initial, p.loadConfig(),
                                         p.getRemoteDevices().singleOrNull { it.deviceId == pull.desktop })
                             }
@@ -460,7 +626,7 @@ object ForegroundReceiverManager {
                             return
                         }
                     }
-                    handleWsMessage(json, base, config.token, config.connectionEpoch)
+                    handleWsMessage(webSocket, json, base, config.token, config.connectionEpoch)
                 }
             }
 
@@ -471,12 +637,12 @@ object ForegroundReceiverManager {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 closed = true
-                if (webSocket === this@ForegroundReceiverManager.webSocket) onWsDisconnected(null)
+                onWsDisconnected(webSocket, null)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 closed = true
-                if (webSocket === this@ForegroundReceiverManager.webSocket) onWsDisconnected(t.message)
+                onWsDisconnected(webSocket, t.message)
             }
         })
     }
@@ -491,15 +657,17 @@ object ForegroundReceiverManager {
         runCatching { socket.send(update) }
     }
 
-    private fun onWsDisconnected(err: String?) {
-        if (!isStarted.get()) return
+    private fun onWsDisconnected(socket: WebSocket, err: String?) = synchronized(lifecycleLock) {
+        if (!isStarted.get() || socket !== webSocket) return@synchronized
+        webSocket = null
         val vpsEnabled = prefs?.loadConfig()?.effectiveVpsEnabled == true
         publishState(currentState.copy(wsConnected = false, lastError = if (vpsEnabled) err else null))
         mainHandler.removeCallbacks(reconnectRunnable)
-        if (!isForeground.get() || !vpsEnabled) return
+        if (!vpsEnabled || !lifetime.ordinary(SystemClock.elapsedRealtime())) return@synchronized
         val delay = reconnectBackoffMs
         reconnectBackoffMs = (reconnectBackoffMs * 2L).coerceAtMost(15_000L)
         mainHandler.postDelayed(reconnectRunnable, delay)
+        Unit
     }
 
     // TransferTasks already invokes retry callbacks on its own worker.
@@ -508,7 +676,13 @@ object ForegroundReceiverManager {
         try { retry() } finally { onTransferFinished() }
     }
 
-    private fun handleWsMessage(json: JSONObject, wsBase: String, wsToken: String, epoch: Long) {
+    private fun admitIncoming(socket: WebSocket): Long? = synchronized(lifecycleLock) {
+        if (socket !== webSocket || !isStarted.get() || !lifetime.ordinary(SystemClock.elapsedRealtime())) return@synchronized null
+        onTransferStarted()
+        removalEpoch
+    }
+
+    private fun handleWsMessage(socket: WebSocket, json: JSONObject, wsBase: String, wsToken: String, epoch: Long) {
         val ctx = appContext ?: return
         val p = prefs ?: return
         when (json.optString("type", "")) {
@@ -523,9 +697,10 @@ object ForegroundReceiverManager {
                         if (meta.transferId.isNotBlank()) items.add(meta)
                     }
                     if (items.isNotEmpty()) {
-                        onTransferStarted()
+                        val admission = admitIncoming(socket) ?: return
                         transferExecutor.execute {
                             try {
+                                if (admission != removalEpoch) return@execute
                                 Routes.syncServer(p)
                                 val cfg = p.loadConfig()
                                 if (!cfg.effectiveVpsEnabled) return@execute
@@ -535,6 +710,7 @@ object ForegroundReceiverManager {
                                     AirClipNet.canReceivePending(cfg, it)
                                 }).first
                                 for (item in toPull) {
+                                    if (admission != removalEpoch) break
                                     AirClipNet.pullRelayItem(
                                         context = ctx,
                                         prefs = p,
@@ -558,13 +734,15 @@ object ForegroundReceiverManager {
                 val transferObj = json.optJSONObject("transfer") ?: return
                 val meta = TransferMeta.fromJson(transferObj)
                 if (meta.transferId.isBlank()) return
-                onTransferStarted()
+                val admission = admitIncoming(socket) ?: return
                 transferExecutor.execute {
                     try {
+                        if (admission != removalEpoch) return@execute
                         if (!Routes.canPull(p.loadConfig(), meta)) Routes.syncServer(p)
                         val cfg = p.loadConfig()
                         if (cfg.connectionEpoch != epoch || cfg.normalizedServerUrl() != wsBase || cfg.token != wsToken) return@execute
                         val base = cfg.normalizedServerUrl()
+                        if (admission != removalEpoch) return@execute
                         AirClipNet.pullRelayItem(
                             context = ctx,
                             prefs = p,
@@ -589,11 +767,12 @@ object ForegroundReceiverManager {
                         if (c.isNotEmpty()) peerCandidates.add(c)
                     }
                 }
-                onTransferStarted()
+                val admission = admitIncoming(socket) ?: return
                 p2pExecutor.execute {
                     try {
                         val cfg = p.loadConfig()
                         if (cfg.token.isBlank() || !cfg.effectiveVpsEnabled) return@execute
+                        if (admission != removalEpoch) return@execute
                         val expected = json.optString("from_device_id")
                         AirClipP2P.handleIncomingOffer(
                             token = cfg.token,
@@ -605,19 +784,20 @@ object ForegroundReceiverManager {
                                     put("session_id", sessionId)
                                     put("candidates", JSONArray(localCandidates))
                                 }.toString()
-                                runCatching { webSocket?.send(answerJson) }
+                                if (admission == removalEpoch) runCatching { socket.send(answerJson) }
                             },
                             onActivity = {},
                             negotiate = { meta, policy ->
                                 val peer = meta.fromDeviceId
-                                if (peer.isBlank() || peer == cfg.deviceId || meta.toDeviceId != cfg.deviceId ||
+                                if (admission != removalEpoch || peer.isBlank() || peer == cfg.deviceId || meta.toDeviceId != cfg.deviceId ||
                                     (expected.isNotBlank() && expected != peer)) false to null
                                 else {
                                     val fresh = Routes.exchange(p, peer, policy, cfg.token)
                                     Routes.accept(fresh, peer, meta.batchId, meta.batchTotal, DIRECT) to fresh.routes[peer]?.policy
                                 }
                             },
-                            onReceiveFile = { meta, stream ->
+                            onReceiveFile = receive@{ meta, stream ->
+                                if (admission != removalEpoch) return@receive false
                                 val incoming = AirClipReceiverSink.IncomingMeta(
                                     transferId = "p2p_${sessionId}_${meta.batchIndex}",
                                     batchId = meta.batchId,
@@ -654,28 +834,34 @@ object ForegroundReceiverManager {
     private fun mergeAndSaveDevices(ctx: Context, p: AirClipPrefs, arr: JSONArray, epoch: Long) {
         val cfg = p.loadConfig()
         if (cfg.connectionEpoch != epoch) return
-        val prevById = p.getCachedDevices().associateBy { it.deviceId }
+        val cachedById = p.getCachedDevices().associateBy { it.deviceId }
+        val reachableIds = p.getRemoteDevices().filter { it.lanReachable }.map { it.deviceId }.toSet()
         val updated = mutableListOf<DeviceInfo>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val d = DeviceInfo.fromJson(obj, fallbackPlatform = "")
             if (d.deviceId.isBlank() || d.deviceId == cfg.deviceId) continue
-            val prev = prevById[d.deviceId]
+            val prev = cachedById[d.deviceId]
+            val reachable = cfg.effectiveLanEnabled && d.deviceId in reachableIds
             updated.add(
                 d.copy(
                     lanAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct(),
                     lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() },
-                    lanReachable = if (cfg.effectiveLanEnabled) (prev?.lanReachable ?: false) else false,
+                    lanReachable = reachable,
                     lanLatencyMs = if (cfg.effectiveLanEnabled) (prev?.lanLatencyMs ?: -1L) else -1L,
                     bestLanAddr = if (cfg.effectiveLanEnabled) prev?.bestLanAddr.orEmpty() else ""
                 )
             )
         }
-        if (p.saveCachedDevices(updated, epoch)) AirClipReceiverSink.broadcastHistoryUpdated(ctx)
+        if (p.saveCachedDevices(updated, epoch, cfg.deviceRevision)) AirClipReceiverSink.broadcastHistoryUpdated(ctx)
     }
 
     fun stopInternal() {
         synchronized(lifecycleLock) {
+            generation++
+            lifetime.forgetBatches()
+            LanReceiveGaps.revokeAll()
+            TransferTasks.receiptGapChanged(false)
             isStarted.set(false)
             mainHandler.removeCallbacks(stopIfIdleRunnable)
             mainHandler.removeCallbacks(reconnectRunnable)
@@ -694,7 +880,7 @@ object ForegroundReceiverManager {
             activeLanDeviceName = ""
             activeWsUrl = ""
             activeWsToken = ""
-            publishState(ForegroundState())
+            publishState(ForegroundState(activeTransfers = lifetime.active))
         }
     }
 

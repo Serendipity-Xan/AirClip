@@ -13,10 +13,13 @@ import java.net.Proxy
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
-/** IDs always follow the original desktop -> phone request, including both HEADs. */
-internal data class ClipboardPull(val desktop: String, val phone: String, val requestId: String? = null) {
+/** desktop = original requester (including Android over LAN), phone = this source. */
+internal data class ClipboardPull(val desktop: String, val phone: String, val requestId: String? = null,
+                                 val timeoutMs: Int = 15000, val acceptsFile: Boolean = false,
+                                 val confirmId: String? = null) {
     fun allowed(original: AirClipConfig, current: AirClipConfig, visible: DeviceInfo?): Boolean =
-        visible?.deviceId == desktop && visible.platform in platforms && phone == original.deviceId &&
+        visible?.deviceId == desktop && (visible.platform in platforms || requestId == null && visible.platform == "android") &&
+            phone == original.deviceId && current.deviceRevision == original.deviceRevision &&
             desktop != phone && current.serverUrl == original.serverUrl &&
             original.routes[desktop]?.conflict == null && current.routes[desktop]?.conflict == null &&
             current.manual(desktop) == original.manual(desktop) &&
@@ -31,7 +34,16 @@ internal data class ClipboardPull(val desktop: String, val phone: String, val re
             val from = headers["x-airclip-from-id"] ?: return null
             if (headers["x-airclip-to-id"] != phone || !valid(from, phone) ||
                 "transfer-encoding" in headers || (headers["content-length"] ?: "0") != "0") return null
-            return ClipboardPull(from, phone)
+            val budget = headers["x-airclip-pull-timeout-ms"] ?: "15000"
+            val ms = budget.toIntOrNull() ?: return null
+            if (ms !in 1..15000 || ms.toString() != budget) return null
+            val file = headers["x-airclip-accept-file"]
+            val files = headers["x-airclip-accept-files"]
+            if (file != null && file != "1" || files != null && (files != "1" || file != "1")) return null
+            val confirm = headers["x-airclip-pull-id"]
+            if (confirm != null && (!LivePullTicket.format.matches(confirm) || file != "1" ||
+                    "x-airclip-pull-timeout-ms" !in headers)) return null
+            return ClipboardPull(from, phone, timeoutMs = ms, acceptsFile = file == "1", confirmId = confirm)
         }
 
         fun ws(json: JSONObject, phone: String): ClipboardPull? {
@@ -60,14 +72,19 @@ internal data class ClipboardPull(val desktop: String, val phone: String, val re
     }
 }
 
-internal class PullReply private constructor(val kind: String, val body: ByteArray, val message: String) {
-    val mime = if (kind == "image") "image/png" else "text/plain; charset=utf-8"
+internal class PullReply private constructor(val kind: String, val body: ByteArray, val message: String,
+                                            private val filename: String = if (kind == "image") "clipboard.png" else "clipboard.txt") {
+    val mime = when (kind) {
+        "image" -> "image/png"
+        "file" -> "application/octet-stream"
+        else -> "text/plain; charset=utf-8"
+    }
 
     fun headers(request: ClipboardPull) = mapOf(
         "X-AirClip-From-Id" to request.phone, "X-AirClip-To-Id" to request.desktop,
         "X-AirClip-Kind" to kind, "X-AirClip-Mime" to mime,
         "X-AirClip-Message" to URLEncoder.encode(message, "UTF-8").replace("+", "%20"),
-        "X-AirClip-Filename" to if (kind == "image") "clipboard.png" else "clipboard.txt",
+        "X-AirClip-Filename" to AirClipNet.urlEncodeHeader(filename),
         "Cache-Control" to "no-store"
     )
 
@@ -87,12 +104,22 @@ internal class PullReply private constructor(val kind: String, val body: ByteArr
         const val TOO_LARGE = "请复制不超过 25 MiB 的文本或更小的图片后重试"
         const val UNSUPPORTED = "请在手机重新复制单段纯文本或单张图片，文件请用分享发送"
         const val PRIVATE = "已保护敏感内容，请在手机复制非敏感内容后重试"
-        const val DENIED = "请在手机刷新设备，确认电脑可见并开启对应传输通道后重试"
+        const val DENIED = "请在来源设备刷新设备列表，确认请求方可见并开启对应传输通道后重试"
+        const val FILE_DENIED = "无法安全读取此文件，请在来源设备通过系统分享发送"
+        const val NOT_SENT = "本次未发送"
+        const val EXPIRED = "拉取请求已过期，请重新拉取"
+        const val FILE_UNAVAILABLE = "本次拉取不支持该文件，请在来源设备通过系统分享发送"
+        fun file(name: String, bytes: ByteArray): PullReply =
+            if (LivePullFile.validName(name) && bytes.size <= LIMIT) PullReply("file", bytes, "", name)
+            else error(FILE_DENIED)
         private val material = Regex("""(?i)airclip(?::|%3a)(?:/|%2f){2}pair|(?:airclip[_-]?)?token["']?\s*(?::|=|%3d)|\bbearer\s+\S""")
         private val imageTypes = setOf("image/png", "image/jpeg", "image/webp", "image/heic", "image/heif", "image/avif", "image/bmp")
 
         fun error(hint: String) = PullReply("error", ByteArray(0), hint)
         fun empty() = PullReply("empty", ByteArray(0), "请在手机复制文本或图片后重试")
+        private val path = Regex("""(?i)^(?:[a-z]:[/\\]|[/\\]|(?:file|content)://)""")
+        fun pathText(value: String) = value.lineSequence().any { path.containsMatchIn(it.trim()) }
+
         fun text(value: String, token: String, sensitive: Boolean = false): PullReply {
             if (sensitive) return error(PRIVATE)
             if (value.isEmpty()) return empty()
@@ -101,6 +128,7 @@ internal class PullReply private constructor(val kind: String, val body: ByteArr
             val bytes = value.toByteArray(Charsets.UTF_8)
             if (bytes.size > LIMIT) return error(TOO_LARGE)
             if (value.contains(token) || material.containsMatchIn(value)) return error(PRIVATE)
+            if (pathText(value)) return error(FILE_DENIED)
             return PullReply("text", bytes, "")
         }
 
@@ -117,16 +145,21 @@ internal class PullResponder(
     private val config: AirClipConfig,
     private val authorized: () -> Boolean,
     private val focused: () -> Boolean,
+    private val inTime: () -> Boolean = { true },
     private val read: (() -> Boolean) -> PullReply
 ) {
     private fun canRead() = authorized() && focused()
 
     private fun capture(): PullReply {
+        if (!inTime()) return PullReply.error(PullReply.EXPIRED)
         if (!authorized()) return PullReply.error(PullReply.DENIED)
         if (!focused()) return PullReply.error(PullReply.FOCUS)
-        val result = read(::canRead)
+        if (!inTime()) return PullReply.error(PullReply.EXPIRED)
+        val result = read { inTime() && canRead() }
         return when {
             !authorized() -> PullReply.error(PullReply.DENIED)
+            !inTime() -> PullReply.error(PullReply.EXPIRED)
+            result.kind == "file" && (!request.acceptsFile || request.requestId != null) -> PullReply.error(PullReply.FILE_UNAVAILABLE)
             !focused() -> PullReply.error(PullReply.FOCUS)
             else -> result
         }

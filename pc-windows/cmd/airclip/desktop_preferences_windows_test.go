@@ -193,7 +193,7 @@ func TestDesktopHiddenOfflineAndRouteConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, flag := range []bool{true, true, false} {
-		if _, err := handle(command{Action: "hide", ID: id, Flag: flag}); err != nil {
+		if _, err := handle(command{Action: "hide", ID: id, Flag: flag, PeerVersion: store.Get().WindowsPeerVersion(id)}); err != nil {
 			t.Fatal(err)
 		}
 		v, err := handle(command{Action: "snapshot"})
@@ -205,10 +205,10 @@ func TestDesktopHiddenOfflineAndRouteConflict(t *testing.T) {
 			t.Fatal("offline route preference lost", rows)
 		}
 	}
-	if _, err = handle(command{Action: "device", ID: id, Mask: 2}); err == nil {
+	if _, err = handle(command{Action: "device", ID: id, PeerVersion: store.Get().WindowsPeerVersion(id), Mask: 2}); err == nil {
 		t.Fatal("new public-only route allowed without server")
 	}
-	if _, err = handle(command{Action: "device", ID: id, Mask: 3, Alias: " phone ", Flag: true, Address: "10.0.0.1:1234"}); err != nil {
+	if _, err = handle(command{Action: "device", ID: id, PeerVersion: store.Get().WindowsPeerVersion(id), Mask: 3, Alias: " phone ", Flag: true, Address: "10.0.0.1:1234"}); err != nil {
 		t.Fatal(err)
 	}
 	c := store.Get()

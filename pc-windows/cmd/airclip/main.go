@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -32,6 +33,10 @@ import (
 const singleInstanceMutexName = `Local\AirClip_Windows_SingleInstance`
 
 func main() {
+	if key, reserved := parseNoticeArgs(os.Args[1:]); reserved {
+		launchNotice(os.Args[1:], key)
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--desktop-ui" {
 		runDesktop()
 		return
@@ -129,6 +134,7 @@ func main() {
 		EchoGuard:         echoGuard,
 		GetConfig:         func() config.Config { c := store.Get(); c.ReceiveDir = receiveDir(appDir, c); return c },
 		InactivityTimeout: receiver.DefaultInactivityTimeout,
+		LANBatchGap:       2 * time.Minute,
 		OnDelivered: func(ev receiver.DeliveryEvent) {
 			history.received(ev)
 			title, body := receiver.FormatNotification(ev)
@@ -145,7 +151,7 @@ func main() {
 	})
 
 	store.OnChange(agg.GroupChanged)
-	lanServer, err := lan.StartServer(store.Get().LANPort, certBundle, store.Get, agg, store)
+	lanServer, err := lan.StartReceiptServer(store.Get().LANPort, certBundle, store.Get, agg, filepath.Join(appDir, "lan-receipts"), store)
 	if err != nil {
 		agg.Close()
 		log.Fatalf("start LAN HTTPS server: %v", err)
@@ -173,50 +179,9 @@ func main() {
 	webUI := newWebPair(store, getLANAddrs, certBundle.Fingerprint)
 
 	var relayClient *relay.Client
-	var lanPeersMu sync.Mutex
-	lanPeers := make(map[string]protocol.DeviceInfo)
-	lanGeneration := store.Get().GroupGeneration
-
-	snapshotLANPeers := func() []protocol.DeviceInfo {
-		lanPeersMu.Lock()
-		defer lanPeersMu.Unlock()
-		// A store commit is visible before its change listeners run.
-		if lanGeneration != store.Get().GroupGeneration {
-			return nil
-		}
-		out := make([]protocol.DeviceInfo, 0, len(lanPeers))
-		for id, d := range lanPeers {
-			if time.Now().Unix()-d.LastSeen > 15 {
-				delete(lanPeers, id)
-				continue
-			}
-			out = append(out, d)
-		}
-		return out
-	}
-
-	discoverAndCacheLANPeers := func(ctx context.Context, cfg config.Config) []protocol.DeviceInfo {
-		if strings.TrimSpace(cfg.Token) == "" {
-			return nil
-		}
-		found := lan.DiscoverPeers(ctx, cfg.Token, lan.DefaultDiscoveryPort, 500*time.Millisecond)
-		if len(found) == 0 {
-			return nil
-		}
-		lanPeersMu.Lock()
-		if lanGeneration != cfg.GroupGeneration {
-			lanPeersMu.Unlock()
-			return nil
-		}
-		for _, d := range found {
-			if d.DeviceID == "" || d.DeviceID == cfg.DeviceID {
-				continue
-			}
-			lanPeers[d.DeviceID] = d
-		}
-		lanPeersMu.Unlock()
-		return found
-	}
+	lanCache := newWindowsLANCache(store.Network)
+	snapshotLANPeers := lanCache.snapshot
+	discoverAndCacheLANPeers := lanCache.refresh
 
 	refreshStatus := func(st relay.Status) {
 		cfg := store.Network()
@@ -259,12 +224,7 @@ func main() {
 		}
 		connCfgMu.Lock()
 		reconnect := cfg.ServerURL != lastServerURL || cfg.Token != lastToken || cfg.DeviceName != lastDeviceName
-		lanPeersMu.Lock()
-		if cfg.GroupGeneration > lanGeneration {
-			lanGeneration = cfg.GroupGeneration
-			clear(lanPeers)
-		}
-		lanPeersMu.Unlock()
+		lanCache.changed(cfg)
 		if reconnect {
 			lastServerURL = cfg.ServerURL
 			lastToken = cfg.Token
@@ -277,13 +237,33 @@ func main() {
 		refreshStatus(relayClient.Status())
 	})
 
-	runCtx, cancelRun := context.WithCancel(context.Background())
+	runCtx, cancelRun := context.WithCancel(sender.WithLANObservation(context.Background(), lanCache.observe))
 
-	sends := &windowsSends{store: store, status: relayClient.Status, local: snapshotLANPeers, discover: discoverAndCacheLANPeers}
+	book := openPeerBook(filepath.Join(appDir, "send-peers.json"), store.Network())
+	store.OnChange(book.changed)
+	sends := &windowsSends{book: book, store: store, status: relayClient.Status, local: snapshotLANPeers, discover: discoverAndCacheLANPeers}
+	sends.pick = livePeerPicker(sends, showPeerPicker)
+	sends.drafts = openDraftShelf(filepath.Join(appDir, "unsent"), store.Network())
+	sends.ledger = openDeliveryShelf(filepath.Join(appDir, "lan-outbox"), store.Network(), sends.drafts)
+	sends.notices = openNoticeHub(appDir, store.Network, history, func(title, body string, sound bool, token string) {
+		trayApp.ShowSendNotification(title, body, sound, token)
+	})
 	store.OnChange(sends.changed)
+	store.OnChange(func(config.Config) { sends.draftsList() })
+	go func() {
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+				sends.draftsList()
+			}
+		}
+	}()
 	sendFilesSmart := func(cfg config.Config, id string, paths []string) {
-		res, err := sends.send(runCtx, cfg, id, clipboard.Content{Kind: clipboard.ContentFiles, Files: paths}, time.Now().Add(sendWait))
-		sendNotice(trayApp.ShowNotification, res, err)
+		_, _ = sends.send(runCtx, cfg, id, clipboard.Content{Kind: clipboard.ContentFiles, Files: paths}, time.Now().Add(sendWait))
 	}
 	pull.dispatch = func(r pullRequest, paths []string, approved []os.FileInfo) {
 		cfg := r.network()
@@ -299,23 +279,23 @@ func main() {
 		}
 		for _, peer := range peers {
 			if peer.DeviceID == r.peer {
-				res, err := r.sendFiles(runCtx, nil, peer, paths, approved)
-				sendNotice(trayApp.ShowNotification, res, err)
+				r.notice = sends.notices.begin(cfg, r.peer, clipboard.Content{Kind: clipboard.ContentFiles, Files: paths}, "", false)
+				_, err := r.sendFiles(runCtx, nil, peer, paths, approved)
+				r.notice.finish(err)
 				return
 			}
 		}
-		trayApp.ShowNotification("AirClip 回传失败", "未找到原请求设备，未发送文件")
+		sends.noticeError(errSendChanged)
 	}
-	lanServer.SetAuthenticatedClipboardProvider(pull.authenticatedSnapshot)
+	lanServer.SetLiveClipboardProvider(pull.verifiedLAN(snapshotLANPeers, discoverAndCacheLANPeers))
 	handleManualPushClipboard := func(cfg config.Config, id string) {
 		deadline := time.Now().Add(sendWait)
 		content, err := clip.Read()
 		if err != nil {
-			trayApp.ShowNotification("AirClip 读取剪贴板失败", err.Error())
+			sends.noticeError(err)
 			return
 		}
-		res, err := sends.send(runCtx, cfg, id, content, deadline)
-		sendNotice(trayApp.ShowNotification, res, err)
+		_, _ = sends.send(runCtx, cfg, id, content, deadline)
 	}
 
 	var shutdownOnce sync.Once
@@ -363,22 +343,32 @@ func main() {
 		}
 	}
 
-	desk := &desktop{cache: cache, sends: sends}
-	sends.show = func() { desk.open(runCtx, "home") }
+	desk := &desktop{cache: cache, sends: sends, received: lanServer.ReceiveSummaries}
 	desk.phone.writer, desk.phone.guard = clip, echoGuard
+	desk.phone.book, desk.phone.pick, desk.phone.discover = book, sends.pick, sends.discover
+	desk.phone.noOnline = showNoPullDevices
 	home := func() { desk.open(runCtx, "home") }
 	desk.handle = desktopHandler(runCtx, desk, store, appDir, cacheDir, history, func() []protocol.DeviceInfo {
-		return peerList(store.Network(), relayClient.Status().Devices, snapshotLANPeers(), true)
+		st := relayClient.Status()
+		rows := peerList(store.Network(), st.Devices, snapshotLANPeers(), true)
+		for i := range rows {
+			rows[i].Online = rows[i].Online && st.Connected
+		}
+		return rows
 	}, func() {
 		found := discoverAndCacheLANPeers(runCtx, store.Network())
 		syncCtx, cancel := context.WithTimeout(runCtx, 2*time.Second)
 		outSender.SyncLANRoutes(syncCtx, routePeers(store.Get(), found))
 		cancel()
 		syncServerRoutes()
-	}, sendFilesSmart, handleManualPushClipboard, webUI.uri, shutdown, func() bool { return relayClient.Status().Connected }, outSender, func() { trayApp.ShowDropZone() })
+	}, sendFilesSmart, handleManualPushClipboard, webUI.uri, func() {
+		lanServer.PauseForExit()
+		shutdown()
+	}, func() bool { return relayClient.Status().Connected }, outSender, func() { trayApp.ShowDropZone() })
 	var trayOutbox outbox
 	trayApp = tray.NewApp(tray.Callbacks{
 		OnHome: home, OnTransfers: func() { desk.open(runCtx, "live") },
+		TaskbarFrame: sends.taskbarFrame,
 		DiscoverLAN: func() {
 			discoverAndCacheLANPeers(runCtx, store.Get())
 			refreshStatus(relayClient.Status())
@@ -386,24 +376,23 @@ func main() {
 		GetMenuState: func() tray.MenuState {
 			cfg := store.Network()
 			st := relayClient.Status()
-			remotes := peerList(cfg, st.Devices, snapshotLANPeers(), false)
-			conn, statusText := trayStatus(cfg, st, remotes)
+			local := snapshotLANPeers()
+			remotes, _ := sends.candidates(cfg, local)
+			conn, statusText := trayStatus(cfg, st, peerList(cfg, st.Devices, local, false))
 			autoEnabled, _ := autostart.IsEnabled()
 			targetOpts := make([]tray.TargetOption, 0, len(remotes))
 			for _, d := range remotes {
 				targetOpts = append(targetOpts, tray.TargetOption{
-					DeviceID: d.DeviceID, Name: d.DisplayName(), Platform: d.Platform,
+					DeviceID: d.DeviceID, Name: d.DisplayName(), Platform: d.Platform, Number: d.Number, PeerVersion: cfg.WindowsPeerVersion(d.DeviceID),
 					Online: d.Online, LANFound: d.LANFound, Presence: d.Presence(),
 					Active: d.DeviceID == cfg.DefaultTargetID, Allowed: cfg.Allowed(d.DeviceID),
 				})
-			}
-			if len(targetOpts) == 1 && cfg.DefaultTargetID == "" {
-				targetOpts[0].Active = true
 			}
 
 			return tray.MenuState{
 				Connected:       conn,
 				Tooltip:         statusText,
+				GroupGeneration: cfg.GroupGeneration,
 				DefaultID:       cfg.DefaultTargetID,
 				DefaultAllowed:  cfg.Allowed(cfg.DefaultTargetID),
 				Targets:         targetOpts,
@@ -414,12 +403,27 @@ func main() {
 		},
 		GetKeys:         store.Get,
 		OnPushClipboard: func() { handleManualPushClipboard(store.Network(), "") },
+		OnPullClipboard: func() { desk.open(runCtx, "pull") },
 		OnPickFiles:     func() { desk.open(runCtx, "picker") },
-		OnDropFiles: func(targetDeviceID string, paths []string) {
-			sendFilesSmart(store.Network(), targetDeviceID, paths)
+		OnSendSelection: func(paths []string) { sendFilesSmart(store.Network(), "", paths) },
+		OnDropFiles: func(group, peerVersion uint64, targetDeviceID string, paths []string) {
+			cfg := store.Network()
+			if !currentPeerChoice(cfg, group, peerVersion, targetDeviceID) {
+				sends.noticeError(errSendChanged)
+				return
+			}
+			if targetDeviceID == "" {
+				id, err := sends.selectPeer(runCtx, cfg, true)
+				if err != nil {
+					sends.noticeError(err)
+					return
+				}
+				targetDeviceID = id
+			}
+			sendFilesSmart(cfg, targetDeviceID, paths)
 		},
-		OnSelectTarget: func(deviceID string) {
-			_, err := store.Update(func(c *config.Config) {
+		OnSelectTarget: func(group, peerVersion uint64, deviceID string) {
+			err := updateDesktopPeer(store, command{Action: "default", ID: deviceID, Version: int64(group), PeerVersion: peerVersion}, func(c *config.Config) {
 				c.DefaultTargetID = deviceID
 			})
 			if err != nil {
@@ -469,9 +473,30 @@ func main() {
 			trayApp.ShowNotification("AirClip 缓存已清理", fmt.Sprintf("已清理 %d 个旧会话，释放 %.2f MiB。保留运行中及最近一小时的缓存", stats.RemovedDirs, freedMB))
 		},
 		Outgoing: func(id string) ([]tray.PendingFile, error) { return trayOutbox.load(runCtx, store, id) },
-		OnQuit:   shutdown,
+		OnQuit: func() {
+			if err := sends.prepareExit(false); errors.Is(err, errExitBusy) {
+				desk.open(runCtx, "quit")
+			} else if err == nil {
+				lanServer.PauseForExit()
+				shutdown()
+			}
+		},
 	})
 
+	desk.shortcutApply = trayApp.ApplyShortcuts
+	desk.shortcutCapture = trayApp.SetShortcutCapture
+	desk.taskbarWindow = trayApp.SetDesktopWindow
+	desk.dropPreview.show = trayApp.PreviewDropZone
+	desk.startDark = func() bool { return tray.DarkTheme(store.Get().Theme) }
+	store.OnChange(func(config.Config) { trayApp.RefreshDropTheme() })
+	go func() {
+		select {
+		case <-trayApp.Ready():
+			sends.notices.catchUp(sends.ledger)
+			sends.notices.run(runCtx)
+		case <-runCtx.Done():
+		}
+	}()
 	openPage := func(page string) bool {
 		switch page {
 		case "::airclip-home::":
@@ -494,11 +519,20 @@ func main() {
 		}
 		return true
 	}
+	go serveExplorer(noticeEndpoint(), nil, func(_ string, args []string) { sends.activateNotice(runCtx, desk, args) })
 	go serveExplorer(pipeEndpoint(), nil, func(id string, paths []string) {
+		if _, reserved := parseNoticeArgs(paths); reserved {
+			return
+		}
 		if len(paths) == 1 && openPage(paths[0]) {
 			return
 		}
-		sendFilesSmart(store.Network(), id, paths)
+		cfg := store.Network()
+		if cfg.WindowsRemoved(id) {
+			sends.noticeError(errSendChanged)
+			return
+		}
+		sendFilesSmart(cfg, id, paths)
 	})
 	if launch != "" {
 		go func() {
@@ -526,7 +560,7 @@ func main() {
 		for {
 			cfg := store.Network()
 			for _, peer := range relayClient.Status().Devices {
-				if peer.Online && peer.DeviceID != cfg.DeviceID && !cfg.Hidden(peer.DeviceID) {
+				if peer.Online && peer.DeviceID != cfg.DeviceID && !cfg.Hidden(peer.DeviceID) && !cfg.WindowsRemoved(peer.DeviceID) {
 					store.PeerPolicy(peer.DeviceID)
 				}
 			}
@@ -543,7 +577,9 @@ func main() {
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
 		for {
-			found := discoverAndCacheLANPeers(runCtx, store.Get())
+			snapshot := store.Network()
+			found := discoverAndCacheLANPeers(runCtx, snapshot)
+			sends.candidates(snapshot, found)
 			refreshStatus(relayClient.Status())
 			syncCtx, cancel := context.WithTimeout(runCtx, 3*time.Second)
 			outSender.SyncLANRoutes(syncCtx, routePeers(store.Get(), found))

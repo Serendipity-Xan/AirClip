@@ -28,7 +28,7 @@ void main() {
           home: HistoryPage(
             records: [record],
             onRefresh: () async {},
-            onClear: () {},
+            onRemoved: (_) {},
             onCopyText: (text) => copied = text,
             onOpenUri: (_, _, _) {},
           ),

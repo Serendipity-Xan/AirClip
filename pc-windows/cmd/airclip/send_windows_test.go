@@ -42,6 +42,12 @@ func newSendFixture(t *testing.T, online bool) *sendFixture {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/routes":
+			io.WriteString(w, `{"version":2,"routes":{},"policies":{}}`)
+		case "/api/v1/devices":
+			fmt.Fprintf(w, `{"ok":true,"devices":[{"device_id":"phone","online":%t}]}`, f.online.Load())
+		case "/api/v1/server/config":
+			io.WriteString(w, `{"ok":true,"max_offline_file_bytes":1048576,"max_offline_total_bytes":2097152,"offline_ttl_seconds":86400}`)
 		case "/api/v1/p2p/offer":
 			f.offers.Add(1)
 			w.WriteHeader(http.StatusConflict)
@@ -142,11 +148,13 @@ func awaitOutcome(t *testing.T, done <-chan error, want error) {
 }
 
 func (f *sendFixture) queue() *windowsSends {
-	return &windowsSends{store: f.store, stun: []string{}, loopback: true, status: func() relay.Status {
-		p := f.target
-		p.Online = f.online.Load()
-		return relay.Status{Connected: true, Devices: []protocol.DeviceInfo{{DeviceID: "other", Online: true}, p}}
-	}}
+	return &windowsSends{store: f.store, stun: []string{}, loopback: true,
+		prompt:   func(*windowsSends, *sendSelection) error { return nil },
+		noOnline: func() {}, status: func() relay.Status {
+			p := f.target
+			p.Online = f.online.Load()
+			return relay.Status{Connected: true, Devices: []protocol.DeviceInfo{{DeviceID: "other", Online: true}, p}}
+		}}
 }
 
 func beginSend(t *testing.T, q *windowsSends, files []string, wait time.Duration) <-chan error {
@@ -166,7 +174,7 @@ func beginSend(t *testing.T, q *windowsSends, files []string, wait time.Duration
 func offerForTest(t *testing.T, q *windowsSends, old string) string {
 	t.Helper()
 	for limit := time.Now().Add(2 * time.Second); time.Now().Before(limit); time.Sleep(time.Millisecond) {
-		if o := q.waiting(); o != nil && o.CanStore && o.ID != "" && o.ID != old {
+		if o := q.waiting(); o != nil && (o.CanStore || o.CanWAN) && o.ID != "" && o.ID != old {
 			return o.ID
 		}
 	}
@@ -179,7 +187,9 @@ func TestWindowsSendWait(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newSendFixture(t, name == "online")
 			q := f.queue()
-			f.intent = "allow"
+			if name != "online" {
+				f.intent = "allow"
+			}
 			f.lost = name == "unknown"
 			f.reject = name == "refused"
 			wait := 4 * time.Second
@@ -195,13 +205,27 @@ func TestWindowsSendWait(t *testing.T) {
 			var grants, uploads int32
 			switch name {
 			case "timeout":
-				want = context.DeadlineExceeded
+				key := offerForTest(t, q, "")
+				select {
+				case err := <-done:
+					t.Fatalf("legacy timeout closed consent: %v", err)
+				case <-time.After(2 * wait):
+				}
+				if err := q.chooseRoute(key, 0); err != nil {
+					t.Fatal(err)
+				}
+				want = context.Canceled
 			default:
 				key := offerForTest(t, q, "")
 				if f.auth.Load() != 0 || f.pushes.Load() != 0 {
 					t.Fatal("upload before choice")
 				}
 				switch name {
+				case "online":
+					if q.decide(key, true) == nil || q.chooseRoute(key, explicitWAN) != nil {
+						t.Fatal("online-only consent")
+					}
+					grants, uploads = 1, 1
 				case "wake":
 					f.online.Store(true)
 					if _, route := q.probe(t.Context(), &sendSelection{auth: f.store.Network(), peer: "phone"}); route != 0 {
@@ -315,6 +339,14 @@ func TestWindowsSendDirectDeadline(t *testing.T) {
 				}
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/routes" {
+					io.WriteString(w, `{"version":2,"routes":{},"policies":{}}`)
+					return
+				}
+				if r.URL.Path == "/api/v1/devices" {
+					io.WriteString(w, `{"ok":true,"devices":[{"device_id":"phone","online":true}]}`)
+					return
+				}
 				if r.URL.Path == "/api/v1/relay/control" {
 					return
 				}
@@ -353,7 +385,18 @@ func TestWindowsSendDirectDeadline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := q.send(ctx, c, "phone", clipboard.Content{Kind: clipboard.ContentText, Text: "sample"}, deadline)
+			q.setupTimeout = 650 * time.Millisecond
+			done := make(chan struct{})
+			var res sender.PushResult
+			go func() {
+				defer close(done)
+				res, err = q.send(ctx, c, "phone", clipboard.Content{Kind: clipboard.ContentText, Text: "sample"}, deadline)
+			}()
+			key := offerForTest(t, q, "")
+			if offers.Load() != 0 || q.chooseRoute(key, explicitWAN) != nil {
+				t.Fatal("expected explicit WAN consent")
+			}
+			<-done
 			if offers.Load() != 1 || q.waiting() != nil {
 				t.Fatalf("offers=%d waiting=%v", offers.Load(), q.waiting())
 			}
@@ -426,15 +469,15 @@ func TestWindowsSendStaleLANThenDirect(t *testing.T) {
 	old := offerForTest(t, q, "")
 	f.online.Store(true)
 	key := offerForTest(t, q, old)
-	if f.offers.Load() != 1 || f.auth.Load() != 0 || q.decide(old, true) == nil {
+	if f.offers.Load() != 0 || f.auth.Load() != 0 || q.decide(old, true) == nil {
 		t.Fatal("unsafe direct handoff")
 	}
-	f.online.Store(false)
-	if err := q.decide(key, true); err != nil {
+	f.intent = "online"
+	if err := q.chooseRoute(key, explicitWAN); err != nil {
 		t.Fatal(err)
 	}
 	awaitOutcome(t, done, nil)
-	if f.auth.Load() != 1 || f.pushes.Load() != 1 {
+	if f.offers.Load() != 1 || f.auth.Load() != 1 || f.pushes.Load() != 1 {
 		t.Fatal("expected a single authorized upload")
 	}
 }
@@ -539,9 +582,7 @@ func TestWindowsSendStalePicker(t *testing.T) {
 }
 
 func TestWindowsSendChoiceUI(t *testing.T) {
-	for _, s := range []string{"改用公网暂存", "取消等待", "sendChoice"} {
-		if !strings.Contains(desktopJS, s) {
-			t.Errorf("missing %q", s)
-		}
+	if !strings.Contains(desktopJS, "等待确认通道") || strings.Contains(desktopJS, "call('sendChoice'") || strings.Contains(desktopJS, "call('useWAN'") {
+		t.Fatal("desktop must not authorize pending sends")
 	}
 }

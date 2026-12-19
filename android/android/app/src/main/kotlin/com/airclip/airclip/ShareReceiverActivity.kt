@@ -24,7 +24,7 @@ import android.widget.Toast
  * Pure native Kotlin Share Receiver Activity.
  * Does NOT boot the Flutter engine — zero screen flash and minimal battery impact.
  */
-class ShareReceiverActivity : Activity() {
+class ShareReceiverActivity : NativeTargetActivity() {
 
     private sealed class SharePayload {
         data class Text(val text: String) : SharePayload()
@@ -34,6 +34,7 @@ class ShareReceiverActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        if (isFinishing || restoredSend) return
         val payload = extractPayload(intent)
         if (payload == null) {
             Toast.makeText(this, "未获取到可分享的内容", Toast.LENGTH_SHORT).show()
@@ -41,43 +42,11 @@ class ShareReceiverActivity : Activity() {
             return
         }
 
-        val prefs = AirClipPrefs(this)
-        val config = prefs.loadConfig()
-        if (!config.isConfigured) {
-            Toast.makeText(this, "请先打开 AirClip 完成配对配置", Toast.LENGTH_LONG).show()
-            finishSilently()
-            return
+        val label = when (payload) {
+            is SharePayload.Text -> "发送文本到目标设备"
+            is SharePayload.Uris -> "发送 ${payload.uris.size} 个文件到目标设备"
         }
-
-        val remoteDevices = prefs.getRemoteDevices()
-
-        // 0 or 1 remote device (<= 2 total devices): dispatch immediately with zero UI flash!
-        if (remoteDevices.isEmpty()) {
-            dispatchPayload(payload, null)
-            Toast.makeText(this, "AirClip 正在后台发送...", Toast.LENGTH_SHORT).show()
-            finishSilently()
-            return
-        }
-
-        if (remoteDevices.size == 1 && (config.defaultTargetId.isBlank() ||
-                config.defaultTargetId == remoteDevices[0].deviceId)) {
-            val target = remoteDevices[0]
-            dispatchPayload(payload, target.deviceId)
-            Toast.makeText(this, "AirClip 正在发送到 ${target.name}", Toast.LENGTH_SHORT).show()
-            finishSilently()
-            return
-        }
-
-        // >= 2 remote devices (>= 3 total devices): respect defaultTarget + askWhenMultiple
-        val defaultDevice = remoteDevices.firstOrNull { it.deviceId == config.defaultTargetId }
-        if (!config.askWhenMultiple && defaultDevice != null) {
-            dispatchPayload(payload, defaultDevice.deviceId)
-            Toast.makeText(this, "AirClip 正在发送到 ${defaultDevice.name}", Toast.LENGTH_SHORT).show()
-            finishSilently()
-            return
-        }
-
-        showNativeTargetPicker(config, remoteDevices, payload)
+        chooseTarget(AirClipPrefs(this).targetChoices(), label) { target -> dispatchPayload(payload, target) }
     }
 
     private fun extractPayload(intent: Intent?): SharePayload? {
@@ -96,7 +65,7 @@ class ShareReceiverActivity : Activity() {
                 } else {
                     val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                         ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-                        ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+                        ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
                     if (!text.isNullOrBlank()) SharePayload.Text(text) else null
                 }
             }
@@ -120,18 +89,100 @@ class ShareReceiverActivity : Activity() {
         }
     }
 
-    private fun dispatchPayload(payload: SharePayload, targetDeviceId: String?) {
+    private fun dispatchPayload(payload: SharePayload, target: TargetChoice) {
         when (payload) {
-            is SharePayload.Text -> UploadForegroundService.startForText(this, payload.text, targetDeviceId)
-            is SharePayload.Uris -> UploadForegroundService.startForUris(this, payload.uris, targetDeviceId)
+            is SharePayload.Text -> UploadForegroundService.startForText(this, payload.text, target)
+            is SharePayload.Uris -> UploadForegroundService.startForUris(this, payload.uris, target)
         }
     }
 
-    private fun showNativeTargetPicker(
-        config: AirClipConfig,
-        devices: List<DeviceInfo>,
-        payload: SharePayload
-    ) {
+}
+
+/** Both translucent entry points use the same immutable rows and one-shot dispatch. */
+abstract class NativeTargetActivity : Activity() {
+    private var picker: Dialog? = null
+    protected var restoredSend = false
+        private set
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        restoredSend = SendPrompt.restore(this, savedInstanceState)
+        if (!restoredSend && (savedInstanceState != null ||
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)) {
+            Toast.makeText(this, "原操作已失效，请重新选择", Toast.LENGTH_LONG).show()
+            finishSilently()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        SendPrompt.save(this, outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        SendPrompt.resume(this)
+    }
+
+    override fun onPause() {
+        SendPrompt.pause(this)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        SendPrompt.destroy(this)
+        picker?.dismiss()
+        picker = null
+        super.onDestroy()
+    }
+
+    internal fun chooseTarget(choices: TargetChoices, payloadLabel: String, pull: Boolean = false,
+                              dispatch: (TargetChoice) -> Unit) {
+        if (!pull && choices.devices.size > 1 && choices.devices.none { it.online || it.lanReachable }) {
+            val prefs = AirClipPrefs(applicationContext)
+            Thread({
+                val error = SendRouteCheck.checkTargets(prefs, choices)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val refreshed = prefs.targetChoices()
+                    if (error != null || choices.devices.any { choices.resolve(it.deviceId) != refreshed.resolve(it.deviceId) }) {
+                        Toast.makeText(this, error ?: "设备信息已变化，请重选", Toast.LENGTH_LONG).show()
+                        finishSilently()
+                    } else showTargets(refreshed, payloadLabel, false, dispatch)
+                }
+            }, "AirClip-SendTargets").start()
+            return
+        }
+        showTargets(choices, payloadLabel, pull, dispatch)
+    }
+
+    private fun showTargets(choices: TargetChoices, payloadLabel: String, pull: Boolean, dispatch: (TargetChoice) -> Unit) {
+        val config = choices.config
+        val devices = choices.devices
+        if (!config.isConfigured || devices.isEmpty()) {
+            val hint = if (!config.isConfigured) "请先打开 AirClip 完成配对配置" else "没有可选设备，请打开 AirClip 刷新设备"
+            Toast.makeText(this, hint, Toast.LENGTH_LONG).show()
+            finishSilently()
+            return
+        }
+        fun submit(choice: TargetChoice) {
+            if (isFinishing || isDestroyed) return
+            var dispatched = false
+            val message = if (if (pull) !AirClipPrefs(this).targetChoices().accepts(choice) else !AirClipPrefs(this).confirmTarget(choice)) {
+                "设备已变更，请重新选择"
+            } else try {
+                dispatch(choice)
+                dispatched = true
+                if (pull) "正在拉取剪贴板" else null
+            } catch (_: Exception) {
+                "无法启动传输，请检查内容和权限后重试"
+            }
+            if (message != null) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            if (!dispatched) finishSilently()
+        }
+        val single = choices.resolve()
+        if (single != null && (!pull || devices.single().clipboardPullSupported != false)) return submit(single)
+
         val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val surfaceBg = if (isDark) Color.parseColor("#1B1D24") else Color.parseColor("#F8F9FC")
         val cardBg = if (isDark) Color.parseColor("#252833") else Color.parseColor("#FFFFFF")
@@ -141,6 +192,7 @@ class ShareReceiverActivity : Activity() {
         val accentColor = config.seedColor
 
         val dialog = Dialog(this)
+        picker = dialog
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setCanceledOnTouchOutside(true)
 
@@ -170,10 +222,6 @@ class ShareReceiverActivity : Activity() {
         }
         root.addView(handle)
 
-        val payloadLabel = when (payload) {
-            is SharePayload.Text -> "发送文本到目标设备"
-            is SharePayload.Uris -> if (payload.uris.size == 1) "发送 1 个文件到目标设备" else "发送 ${payload.uris.size} 个文件到目标设备"
-        }
         val titleView = TextView(this).apply {
             text = "AirClip"
             setTextColor(titleColor)
@@ -193,14 +241,10 @@ class ShareReceiverActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        val sortedDevices = devices.sortedWith(
-            compareByDescending<DeviceInfo> { it.deviceId == config.defaultTargetId }
-                .thenByDescending { it.lanReachable }
-                .thenByDescending { it.online }
-        )
-
-        for (device in sortedDevices) {
-            val isDefault = device.deviceId == config.defaultTargetId
+        for (device in devices) {
+            val choice = choices.resolve(device.deviceId) ?: continue
+            val isPinned = !pull && device.deviceId == config.defaultTargetId
+            val unsupported = pull && device.clipboardPullSupported == false
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -208,7 +252,7 @@ class ShareReceiverActivity : Activity() {
                 background = GradientDrawable().apply {
                     setColor(cardBg)
                     cornerRadius = dp(18).toFloat()
-                    setStroke(dp(1), if (isDefault) accentColor else borderStroke)
+                    setStroke(dp(1), if (isPinned) accentColor else borderStroke)
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -216,11 +260,13 @@ class ShareReceiverActivity : Activity() {
                 ).apply {
                     bottomMargin = dp(10)
                 }
-                setOnClickListener {
+                if (unsupported) {
+                    alpha = 0.55f
+                    isEnabled = false
+                } else setOnClickListener {
+                    if (!dialog.isShowing || !it.hasWindowFocus()) return@setOnClickListener
                     dialog.dismiss()
-                    dispatchPayload(payload, device.deviceId)
-                    Toast.makeText(this@ShareReceiverActivity, "AirClip 正在发送到 ${device.name}", Toast.LENGTH_SHORT).show()
-                    finishSilently()
+                    submit(choice)
                 }
             }
 
@@ -246,18 +292,21 @@ class ShareReceiverActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val nameTv = TextView(this).apply {
-                text = if (isDefault) "${device.name} · 默认" else device.name
+                text = if (isPinned) "${device.name} · 置顶" else device.name
                 setTextColor(titleColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 setTypeface(null, Typeface.BOLD)
             }
             val metaText = buildString {
                 append(platformLabel(device.platform))
+                append(" · ${device.deviceId}")
                 append(" · ")
                 when {
+                    unsupported -> append("当前版本不支持拉取")
+                    pull && device.lanProbeFailed -> append("局域网探测失败")
                     device.lanReachable -> append("局域网直连 ${device.lanLatencyMs}ms")
                     device.online -> append("公网在线")
-                    else -> append("离线 · 等待 15 秒，点通知查看选项")
+                    else -> append("离线")
                 }
             }
             val metaTv = TextView(this).apply {
@@ -271,7 +320,7 @@ class ShareReceiverActivity : Activity() {
             row.addView(textCol)
 
             val sendBadge = TextView(this).apply {
-                text = "发送"
+                text = if (pull) "拉取" else "发送"
                 setTextColor(accentColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTypeface(null, Typeface.BOLD)
@@ -322,7 +371,7 @@ class ShareReceiverActivity : Activity() {
         ).toInt()
     }
 
-    private fun finishSilently() {
+    protected fun finishSilently() {
         finish()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)

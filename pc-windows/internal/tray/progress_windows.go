@@ -2,10 +2,7 @@ package tray
 
 import (
 	"fmt"
-	"image"
-	"image/color"
-	"math"
-	"slices"
+
 	"syscall"
 	"time"
 	"unsafe"
@@ -45,36 +42,11 @@ type progressPanel struct {
 	active, opened, pending, confirming bool
 	detail, message                     string
 	revision                            int
-	last                                time.Time
+	button                              taskbarButton
 }
 
 func progressIcon(percent int) []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	base := loadBaseTrayIcon(32)
-	for y := 0; y < 32; y++ {
-		for x := 0; x < 32; x++ {
-			dx, dy := float64(x)-15.5, float64(y)-15.5
-			d := math.Hypot(dx, dy)
-			if d <= 11.5 {
-				img.SetNRGBA(x, y, base.NRGBAAt((x-4)*32/24, (y-4)*32/24))
-				continue
-			}
-			if d < 12 || d > 16 {
-				continue
-			}
-			a := math.Atan2(dx, -dy)
-			if a < 0 {
-				a += 2 * math.Pi
-			}
-			c := color.NRGBA{144, 153, 168, 255}
-			if a*100 < float64(percent)*2*math.Pi {
-				c = color.NRGBA{48, 145, 255, 255}
-			}
-			c.A = uint8(255 * min(1.0, 16.0-d, d-12))
-			img.SetNRGBA(x, y, c)
-		}
-	}
-	return encodeIconDIB(img)
+	return TaskbarIconDIB(percent, "running", "")
 }
 func percentOf(done, total int64) int {
 	if total <= 0 {
@@ -162,6 +134,7 @@ func (p *progressPanel) init(a *App) {
 }
 func (p *progressPanel) destroy() {
 	procKillTimer.Call(p.app.hWnd, progressTimer)
+	p.button.close()
 	if p.handle != 0 {
 		procDestroyWindow.Call(p.handle)
 		p.handle = 0
@@ -172,11 +145,13 @@ func (p *progressPanel) destroy() {
 	p.fonts.releaseFonts()
 }
 func (p *progressPanel) ring(percent int) {
-	if p.percent == percent {
+	p.setFrame(TaskbarFrame{State: "running", Percent: percent})
+}
+func (p *progressPanel) setFrame(frame TaskbarFrame) {
+	if p.icon != 0 && p.button.frame == frame {
 		return
 	}
-	p.percent = percent
-	icon := createIconFromDIB(progressIcon(percent))
+	icon := createIconFromDIB(TaskbarIconDIB(frame.Percent, frame.State, frame.Color))
 	if icon == 0 {
 		return
 	}
@@ -187,49 +162,20 @@ func (p *progressPanel) ring(percent int) {
 		procDestroyIcon.Call(p.icon)
 	}
 	p.icon = icon
+	p.button.frame = frame
+	p.percent = frame.Percent
 }
 func (p *progressPanel) tick() {
 	if p.handle == 0 {
 		return
 	}
-	// Failed rows and retries belong to the desktop task list. Do not keep
-	// a permanently stalled progress window for a completed or failed batch.
-	var vs []transfer.View
-	for _, v := range transfer.Snapshot() {
-		if v.State != transfer.Failed {
-			vs = append(vs, v)
+	if read := p.app.cb.TaskbarFrame; read != nil {
+		if frame, ok := read(); ok {
+			p.present(frame)
 		}
 	}
-	if !slices.ContainsFunc(vs, func(v transfer.View) bool { return v.State != transfer.Done }) {
-		vs = nil
-	}
-	if len(vs) == 0 && !p.opened && !p.active {
-		return
-	}
-	rows, percent := progressRows(vs, p.detail)
-	if p.detail != "" && len(rows) == 0 {
-		p.reset("")
-		rows, percent = progressRows(vs, "")
-	}
-	if !p.pending {
-		p.rows = rows
-	}
-	if len(vs) > 0 {
-		p.ring(percent)
-		p.last = time.Now()
-		if !p.active && !p.opened {
-			procShowWindow.Call(p.handle, 7)
-		}
-		p.active = true
-	} else if p.active {
-		if time.Since(p.last) < 850*time.Millisecond && transfer.LastSuccessful() {
-			p.ring(100)
-		} else {
-			p.active = false
-			if !p.pending {
-				p.collapse()
-			}
-		}
+	if p.opened && !p.pending {
+		p.rows, p.percent = progressRows(transfer.Snapshot(), p.detail)
 	}
 	if p.opened {
 		p.scroll = min(p.scroll, max(0, len(p.rows)-p.capacity))
@@ -323,14 +269,16 @@ func progressProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			return 0
 		case wmEraseBkgnd:
 			return 1
+		case 0x112: // WM_SYSCOMMAND: intercept restore before the old panel is shown
+			if w&0xfff0 == 0xf120 && p.activateTransfer() {
+				return 0
+			}
 		case 16:
 			p.collapse()
 			return 0
 		case 6:
 			if w&0xffff != 0 {
-				if !p.opened && a.cb.OnTransfers != nil {
-					procShowWindow.Call(p.handle, 7)
-					go a.cb.OnTransfers()
+				if p.activateTransfer() {
 					return 0
 				}
 				if !p.opened {

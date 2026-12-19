@@ -36,6 +36,9 @@ func peerList(cfg config.Config, remote, local []protocol.DeviceInfo, includeHid
 	}
 	out := make([]protocol.DeviceInfo, 0, len(byID))
 	for _, d := range byID {
+		if cfg.WindowsRemoved(d.DeviceID) {
+			continue
+		}
 		if includeHidden || (!cfg.Hidden(d.DeviceID) && (d.Online || d.LANFound || cfg.Routes[d.DeviceID].Address != "" || cfg.Pinned[d.DeviceID] || cfg.DefaultTargetID == d.DeviceID)) {
 			if alias := cfg.Aliases[d.DeviceID]; !includeHidden && alias != "" {
 				d.Name = alias
@@ -54,7 +57,7 @@ func routePeers(cfg config.Config, discovered []protocol.DeviceInfo) []protocol.
 		seen[peer.DeviceID] = true
 	}
 	for id, r := range cfg.Routes {
-		if !seen[id] && r.Address != "" && r.Fingerprint != "" && !cfg.Hidden(id) {
+		if !seen[id] && r.Address != "" && r.Fingerprint != "" && !cfg.Hidden(id) && !cfg.WindowsRemoved(id) {
 			out = append(out, protocol.DeviceInfo{DeviceID: id, LANCertFP: r.Fingerprint, LANAddrs: []string{r.Address}})
 		}
 	}

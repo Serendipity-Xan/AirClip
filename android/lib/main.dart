@@ -13,7 +13,9 @@ import 'services/native_bridge.dart';
 import 'theme/airclip_page_route.dart';
 import 'theme/airclip_theme.dart';
 import 'widgets/fl_capsule_nav.dart';
+import 'widgets/lan_outbox_panel.dart';
 import 'widgets/route_panel.dart';
+import 'widgets/target_picker.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -34,12 +36,15 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
 
   AirClipConfig _config = AirClipConfig.empty();
   List<DeviceInfo> _devices = const [];
+  int _deviceRevision = 0;
   List<TransferRecord> _history = const [];
+  int _historyGeneration = 0;
   ProbeSummary? _lastProbe;
   ReceiverState _receiverState = ReceiverState.stopped();
   ServerBufferConfig? _serverBufferConfig;
   bool _probing = false;
   bool _pullingClipboard = false;
+  bool _awaitingPullConsent = false;
   bool _pushingClipboard = false;
   bool _savingServerBuffer = false;
   bool _hasNotifPerm = true;
@@ -47,6 +52,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   String? _pendingInstallUri;
   String? _pendingInstallFilename;
   bool _installDialogOpen = false;
+  final _outbox = GlobalKey<LanOutboxPanelState>();
   int _batches = 0;
   Timer? _monitor, _hideNotice;
   OverlayEntry? _notice;
@@ -75,7 +81,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
           .map((r) => r['batch'])
           .toSet()
           .length;
-      if (mounted && count != _batches) setState(() => _batches = count);
+      if (count < _batches) _outbox.currentState?.refresh();
+      if (count != _batches) setState(() => _batches = count);
     } on MissingPluginException {
       // No native bridge during widget tests.
     } on PlatformException {
@@ -100,6 +107,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_discardPullConsent());
     _monitor?.cancel();
     _hideNotice?.cancel();
     _notice?.remove();
@@ -111,6 +119,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _watch();
+      _outbox.currentState?.refresh();
       unawaited(_onAppResumed());
     } else {
       _monitor?.cancel();
@@ -124,6 +133,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       return;
     }
     try {
+      final revision = _deviceRevision;
+      final historyGeneration = _historyGeneration;
       final results = await Future.wait<Object?>([
         NativeBridge.getConfig(),
         NativeBridge.getReceiverState(),
@@ -131,7 +142,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         NativeBridge.getCachedDevices(),
         NativeBridge.getActiveTransferProgress(),
       ]);
-      if (!mounted) return;
+      if (!mounted || revision != _deviceRevision) return;
       final cfg = results[0] as AirClipConfig;
       final rxState = results[1] as ReceiverState;
       final history = results[2] as List<TransferRecord>;
@@ -144,15 +155,23 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
           history.length != _history.length ||
           (history.isNotEmpty &&
               _history.isNotEmpty &&
-              history.first.id != _history.first.id) ||
+              (history.first.id != _history.first.id ||
+                  history.first.historyId != _history.first.historyId)) ||
           devices.length != _devices.length ||
           devices.asMap().entries.any(
             (e) =>
                 e.value.deviceId != _devices[e.key].deviceId ||
                 e.value.name != _devices[e.key].name ||
+                !e.value.samePullIdentity(_devices[e.key]) ||
+                e.value.defaultPullSource != _devices[e.key].defaultPullSource ||
+                e.value.pullBlocked != _devices[e.key].pullBlocked ||
+                e.value.canDefaultPull != _devices[e.key].canDefaultPull ||
                 e.value.platform != _devices[e.key].platform ||
                 e.value.online != _devices[e.key].online ||
                 e.value.lanReachable != _devices[e.key].lanReachable ||
+                e.value.lanProbeFailed != _devices[e.key].lanProbeFailed ||
+                e.value.clipboardPullSupported !=
+                    _devices[e.key].clipboardPullSupported ||
                 e.value.bestLanAddr != _devices[e.key].bestLanAddr ||
                 e.value.lanLatencyMs != _devices[e.key].lanLatencyMs,
           );
@@ -161,7 +180,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         setState(() {
           _config = cfg;
           _receiverState = rxState;
-          _history = history;
+          if (historyGeneration == _historyGeneration) _history = history;
           _devices = devices;
         });
       }
@@ -215,6 +234,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   Future<void> _bootstrap() async {
     try {
       _lastBootstrapAt = DateTime.now();
+      final historyGeneration = _historyGeneration;
       final boot = await NativeBridge.getBootstrapState();
       if (!mounted || boot == null) return;
 
@@ -222,7 +242,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       setState(() {
         _config = cfg;
         _devices = boot.devices;
-        _history = boot.history;
+        if (historyGeneration == _historyGeneration) _history = boot.history;
         _hasNotifPerm = boot.hasNotificationPermission;
         _receiverState = boot.receiverState;
       });
@@ -235,6 +255,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       _eventSub = NativeBridge.events.listen((event) {
         final type = event['type'] as String?;
         if (type == 'history_updated') {
+          _outbox.currentState?.refresh();
           _reloadHistoryAndDevices();
         } else if (type == 'receiver_state_changed') {
           final rawState = event['state'];
@@ -326,39 +347,253 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _handlePullClipboardFromPc(String? targetId) async {
-    if (_pullingClipboard) return;
-    if (!_config.isConfigured) {
-      _showSnack('请先完成扫码配对');
-      setState(() => _tabIndex = 2);
+  (String, String, String, String, String)? _confirmedPeer;
+
+  (String, String, String, String, String) _confirmationKey(
+    AirClipConfig cfg,
+    DeviceInfo peer,
+  ) =>
+      (cfg.deviceId, cfg.token, cfg.serverUrl, peer.deviceId, peer.lanCertFp);
+
+  bool _needsConfirmation(AirClipConfig cfg, List<DeviceInfo> peers) =>
+      (cfg.needsTargetSelection ||
+          (cfg.defaultTargetId.isNotEmpty && cfg.defaultTargetId != cfg.deviceId &&
+              !peers.any((d) => d.deviceId == cfg.defaultTargetId))) &&
+      (peers.length != 1 || _confirmedPeer != _confirmationKey(cfg, peers.single));
+
+  bool _validPeer(AirClipConfig cfg, DeviceInfo peer, int revision) {
+    if (!mounted) return false;
+    if (revision == _deviceRevision && cfg.deviceId == _config.deviceId &&
+        cfg.token == _config.token && cfg.serverUrl == _config.serverUrl &&
+        _devices.any((d) => d.deviceId == peer.deviceId &&
+            d.lanCertFp == peer.lanCertFp)) {
+      return true;
+    }
+    _showSnack('设备或配对信息已变化，请重新选择');
+    return false;
+  }
+
+  Future<void> _withTarget(
+    String title,
+    Future<void> Function(DeviceInfo peer, bool Function() valid) action,
+  ) async {
+    final ctx = _navKey.currentContext;
+    if (ctx == null) return;
+    final cfg = _config;
+    final revision = _deviceRevision;
+    var peers = targetPeers(cfg, _devices);
+    if (!cfg.isConfigured || peers.isEmpty) {
+      _showSnack(cfg.isConfigured ? '暂无设备，请探测设备或重新配对' : '请先完成扫码配对');
       return;
     }
+    if (peers.length > 1 &&
+        !peers.any((peer) => peer.lanReachable || peer.online)) {
+      final reason = await NativeBridge.checkSendTargets();
+      if (!mounted || !ctx.mounted) return;
+      if (reason != null) {
+        _showSnack(reason);
+        return;
+      }
+      await _reloadHistoryAndDevices();
+      if (!mounted || !ctx.mounted) return;
+      final updated = targetPeers(cfg, _devices);
+      if (revision != _deviceRevision || updated.length != peers.length ||
+          peers.any((old) => !updated.any(old.samePullIdentity))) {
+        _showSnack('设备列表已变化，请重新选择');
+        return;
+      }
+      peers = updated;
+    }
+    final confirm = _needsConfirmation(cfg, peers);
+    final DeviceInfo peer;
+    if (peers.length == 1 && !confirm) {
+      peer = peers.single;
+    } else {
+      final id = await showTargetPicker(
+        ctx,
+        peers: peers,
+        pinnedId: cfg.defaultTargetId,
+        title: title,
+      );
+      if (id == null || !mounted) return;
+      peer = peers.singleWhere((d) => d.deviceId == id);
+    }
+    bool valid() => _validPeer(cfg, peer, revision);
+
+    if (!valid()) return;
+    // A one-off confirmation is not a pin. Never save a hand-picked ID.
+    if (confirm) setState(() => _confirmedPeer = _confirmationKey(cfg, peer));
+    await action(peer, valid);
+  }
+
+  bool _selectingPull = false;
+
+  Future<void> _startPull({bool choose = false, DeviceInfo? explicit}) async {
+    final ctx = _navKey.currentContext;
+    if (_selectingPull || _pullingClipboard || ctx == null) return;
+    final cfg = _config;
+    final revision = _deviceRevision;
+    bool current() => mounted && revision == _deviceRevision && cfg.token == _config.token &&
+        cfg.deviceId == _config.deviceId && cfg.serverUrl == _config.serverUrl;
+    bool valid(DeviceInfo peer) {
+      if (!_validPeer(cfg, peer, revision)) return false;
+      final latest = _devices.where(peer.samePullIdentity).firstOrNull;
+      if (latest != null && latest.pullBlocked == null) return true;
+      _showSnack(latest?.pullBlocked ?? '设备已变化，请重新选择');
+      return false;
+    }
+
+    _selectingPull = true;
+    try {
+      var peers = targetPeers(cfg, _devices);
+      if (!cfg.isConfigured || peers.isEmpty) {
+        _showSnack(cfg.isConfigured ? '暂无来源，请探测设备或重新配对' : '请先完成扫码配对');
+        return;
+      }
+      final direct = explicit ?? (choose ? null : automaticPullSource(peers));
+      if (direct == null && !choose) {
+        // Re-read the local TTL snapshot before deciding to open a picker on a long-lived dashboard.
+        final latest = targetPeers(cfg, await NativeBridge.getCachedDevices());
+        if (!current()) return;
+        if (latest.length != peers.length || peers.any((p) => !latest.any(p.samePullIdentity))) {
+          await _reloadHistoryAndDevices();
+          if (mounted) _showSnack('来源设备已变化，请重新选择');
+          return;
+        }
+        peers = latest;
+        setState(() => _devices = latest);
+      }
+      String? failure;
+      if (direct != null && (explicit != null || direct.pullBlocked == null || peers.length == 1)) {
+        if (!valid(direct)) return;
+        await _handlePullClipboard(direct, () => valid(direct),
+          automatic: explicit == null,
+          onUnavailable: explicit == null && direct.defaultPullSource && peers.length > 1
+              ? (reason) => failure = reason : null,
+        );
+        if (!current() || failure == null) return;
+        peers = targetPeers(cfg, _devices);
+        if (!peers.any((p) => p.deviceId != direct.deviceId && p.pullOnline)) {
+          _showSnack(failure!);
+          return;
+        }
+      } else if (!choose && !peers.any((p) => p.pullOnline)) {
+        if (direct?.pullBlocked != null) {
+          _showSnack(direct!.pullBlocked!);
+          return;
+        }
+        final message = await NativeBridge.checkPullSources();
+        if (!current()) return;
+        if (message.isNotEmpty) {
+          _showSnack(message);
+          return;
+        }
+        await _reloadHistoryAndDevices();
+        if (!current()) return;
+        peers = targetPeers(cfg, _devices);
+      }
+      if (!ctx.mounted || !current()) return;
+      if (peers.isEmpty || !choose && !peers.any((p) => p.pullOnline)) {
+        _showSnack('无法确认设备状态，本次未拉取');
+        return;
+      }
+      final selection = await showPullPicker(ctx, peers, failure: failure);
+      if (selection == null || !valid(selection.peer)) return;
+      final peer = selection.peer;
+      if (selection.remember) {
+        final saved = await NativeBridge.setDefaultPullSource(peer, true);
+        if (!current()) return;
+        if (!saved) {
+          _showSnack('默认拉取来源未保存，请刷新后重试');
+          return;
+        }
+        await _reloadHistoryAndDevices();
+        if (!valid(peer)) return;
+      }
+      await _handlePullClipboard(peer, () => valid(peer));
+    } on Exception {
+      if (mounted) _showSnack('无法核对来源设备，请刷新后重试');
+    } finally {
+      _selectingPull = false;
+    }
+  }
+
+  Future<void> _discardPullConsent() async {
+    if (!_awaitingPullConsent) return;
+    _awaitingPullConsent = false;
+    await NativeBridge.cancelClipboardPull();
+  }
+
+  Future<void> _handlePullClipboard(DeviceInfo peer, bool Function() valid, {
+    bool automatic = false,
+    ValueChanged<String>? onUnavailable,
+  }) async {
+    if (_pullingClipboard) return;
+    final targetId = peer.deviceId;
     setState(() => _pullingClipboard = true);
     try {
-      final res = await NativeBridge.pullClipboardFromPc(
-        targetDeviceId: targetId,
+      var res = await NativeBridge.pullClipboard(
+        targetDeviceId: targetId, source: peer, automatic: automatic,
       );
+      if (res.kind == 'unreachable' && onUnavailable != null) {
+        await _reloadHistoryAndDevices();
+        if (mounted && valid()) onUnavailable(res.message);
+        return;
+      }
+      _awaitingPullConsent = res.kind == 'wan_choice';
       if (!mounted) return;
+      if (_awaitingPullConsent) {
+        final ctx = _navKey.currentContext;
+        if (ctx == null || !ctx.mounted || !valid()) return;
+        final approved = await showDialog<bool>(
+          context: ctx,
+          builder: (context) => AlertDialog(
+            title: const Text('局域网不可达'),
+            scrollable: true,
+            content: Text(
+              '本次是否通过公网在线中转获取「${peer.name}」的剪贴板？不会离线暂存。'
+              '\nID：$targetId',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('通过公网获取')),
+            ],
+          ),
+        );
+        if (approved != true || !valid()) return;
+        res = await NativeBridge.pullClipboard(
+          targetDeviceId: targetId,
+          source: peer,
+          allowWan: true,
+        );
+        _awaitingPullConsent = res.kind == 'wan_choice';
+        if (!mounted) return;
+      }
       await _reloadHistoryAndDevices();
+      if (!mounted) return;
       if (res.ok && res.kind == 'image' && res.savedUri != null) {
         _showSnackWithAction(
-          res.message.isNotEmpty ? res.message : '已保存电脑截图到相册',
+          res.message.isNotEmpty ? res.message : '图片已保存到相册',
           actionLabel: '查看',
           onAction: () => _openHistoryUri(res.savedUri!, 'image', ''),
         );
       } else {
         _showSnack(
-          res.message.isNotEmpty ? res.message : (res.error ?? '获取电脑剪贴板失败'),
+          res.message.isNotEmpty
+              ? res.message
+              : (res.error ?? (res.ok ? '拉取请求已处理' : '拉取剪贴板失败')),
         );
       }
-    } catch (e) {
-      _showSnack('获取电脑剪贴板失败：$e');
+    } catch (_) {
+      if (mounted) _showSnack('拉取剪贴板失败，请检查来源设备和网络');
     } finally {
+      // Close the native prompt before allowing a new pull, even on dismissal.
+      await _discardPullConsent();
       if (mounted) setState(() => _pullingClipboard = false);
     }
   }
 
-  Future<void> _handlePushClipboardToPc(String? targetId) async {
+  Future<void> _handlePushClipboardToPc(DeviceInfo peer, bool Function() valid) async {
     if (_pushingClipboard) return;
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
@@ -373,15 +608,16 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
         clipText = clip?.text;
       } catch (_) {}
 
+      if (!valid()) return;
       final res = await NativeBridge.pushClipboardToPc(
         text: clipText,
-        targetDeviceId: targetId,
+        targetDeviceId: peer.deviceId,
+        target: peer,
       );
       if (!mounted) return;
-      await _reloadHistoryAndDevices();
-      _showSnack(
-        res.message.isNotEmpty ? res.message : (res.error ?? '发送手机剪贴板失败'),
-      );
+      if (!res.ok) {
+        _showSnack(res.message.isNotEmpty ? res.message : (res.error ?? '发送手机剪贴板失败'));
+      }
     } catch (e) {
       _showSnack('发送手机剪贴板失败：$e');
     } finally {
@@ -423,7 +659,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 6),
               Text(
-                '放在手机桌面一点即用，零后台耗电；也可长按桌面 AirClip 图标直接触发。',
+                '也可长按桌面 AirClip 图标发起操作。有多台设备且未设默认拉取来源时，请先选择来源。',
                 style: TextStyle(
                   fontSize: 12.5,
                   color: Theme.of(sheetCtx).colorScheme.onSurfaceVariant,
@@ -432,8 +668,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
               const SizedBox(height: 14),
               ListTile(
                 leading: const Icon(Icons.download_rounded),
-                title: const Text('取电脑剪贴板'),
-                subtitle: const Text('拉取电脑最新文本或截图到手机'),
+                title: const Text('拉取剪贴板'),
+                subtitle: const Text('从其他设备拉取'),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
                 ),
@@ -569,18 +805,35 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
+  void _onDeviceRemoved(String id) {
+    if (!mounted) return;
+    _deviceRevision++;
+    _confirmedPeer = null;
+    RoutePanel.removeLocalRow(id);
+    setState(() {
+      _devices = _devices.where((d) => d.deviceId != id).toList();
+      _lastProbe = null;
+      if (_config.defaultTargetId == id) {
+        _config = _config.copyWith(defaultTargetId: '', needsTargetSelection: true);
+      }
+    });
+    unawaited(_reloadHistoryAndDevices());
+  }
+
   Future<void> _reloadHistoryAndDevices() async {
+    final historyGeneration = _historyGeneration;
+    final revision = _deviceRevision;
     try {
       final results = await Future.wait<Object?>([
         NativeBridge.getHistory(),
         NativeBridge.getCachedDevices(),
         NativeBridge.getConfig(),
       ]);
-      if (!mounted) return;
+      if (!mounted || revision != _deviceRevision) return;
       final history = results[0] as List<TransferRecord>;
       final devices = results[1] as List<DeviceInfo>;
       setState(() {
-        _history = history;
+        if (historyGeneration == _historyGeneration) _history = history;
         _config = results[2] as AirClipConfig;
         _devices = devices;
       });
@@ -593,11 +846,12 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       if (!silent) _showSnack('请先在「设置」中扫码或填入配置');
       return;
     }
+    final revision = _deviceRevision;
     setState(() => _probing = true);
     try {
       final summary = await NativeBridge.probeAndRefreshDevices();
       final refreshedCfg = await NativeBridge.getConfig();
-      if (!mounted) return;
+      if (!mounted || revision != _deviceRevision) return;
       setState(() {
         _config = refreshedCfg;
         _lastProbe = summary;
@@ -612,7 +866,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
             '公网连接正常 (${summary.vpsLatencyMs}ms) · 发现 ${summary.devices.length} 台设备',
           );
         } else {
-          _showSnack(summary.vpsError ?? '未检测到在线设备，请确认电脑端已启动');
+          _showSnack(summary.vpsError ?? '未检测到在线设备，请确认对方已启动 AirClip');
         }
       }
     } catch (e) {
@@ -630,6 +884,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       return;
     }
     setState(() {
+      _deviceRevision++;
+      _confirmedPeer = null;
       if (res.config != null) _config = res.config!;
       _devices = res.devices;
     });
@@ -702,7 +958,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _handlePickMedia(String? targetId, String? targetName) async {
+  Future<void> _handlePickMedia(DeviceInfo peer, bool Function() valid) async {
+    final targetId = peer.deviceId;
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
       setState(() => _tabIndex = 2);
@@ -714,63 +971,77 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     final selectedUris = await nav.push<List<String>>(
       AirClipPageRoute<List<String>>(
         builder: (_) => MediaPickerPage(
-          targetName: targetName,
+          targetName: peer.name,
           onFallbackSystemPicker: () {
-            unawaited(_fallbackSystemMediaPicker(targetId));
+            if (valid()) unawaited(_fallbackSystemMediaPicker(peer));
           },
         ),
       ),
     );
-    if (!mounted || selectedUris == null || selectedUris.isEmpty) return;
+    if (selectedUris == null || selectedUris.isEmpty || !valid()) return;
 
     final res = await NativeBridge.sendMediaUris(
       selectedUris,
       targetDeviceId: targetId,
+      target: peer,
     );
-    if ((res['ok'] as bool?) == true) {
-      final count = (res['count'] as num?)?.toInt() ?? selectedUris.length;
-      _showSnack('已提交 $count 个媒体文件发送');
-    } else {
+    if (mounted && res['ok'] != true) {
       _showSnack((res['error'] as String?) ?? '提交媒体发送失败');
     }
   }
 
-  Future<void> _fallbackSystemMediaPicker(String? targetId) async {
-    final res = await NativeBridge.pickMediaAndSend(targetDeviceId: targetId);
-    if ((res['ok'] as bool?) == true && mounted) {
-      final count = (res['count'] as num?)?.toInt() ?? 1;
-      _showSnack('已提交 $count 个媒体文件发送');
+  Future<void> _fallbackSystemMediaPicker(DeviceInfo peer) async {
+    final res = await NativeBridge.pickMediaAndSend(targetDeviceId: peer.deviceId, target: peer);
+    if (mounted && res['ok'] != true && res['cancelled'] != true) {
+      _showSnack((res['error'] as String?) ?? '无法准备媒体文件');
     }
   }
 
-  Future<void> _handlePickFiles(String? targetId) async {
+  Future<void> _handlePickFiles(DeviceInfo peer) async {
     if (!_config.isConfigured) {
       _showSnack('请先完成扫码配对');
       setState(() => _tabIndex = 2);
       return;
     }
     final res = await NativeBridge.pickFilesAndSend(
-      targetDeviceId: targetId,
+      targetDeviceId: peer.deviceId,
+      target: peer,
     );
-    if ((res['ok'] as bool?) == true) {
-      final count = (res['count'] as num?)?.toInt() ?? 1;
-      _showSnack('已提交 $count 个文件发送');
+    if (mounted && res['ok'] != true && res['cancelled'] != true) {
+      _showSnack((res['error'] as String?) ?? '无法准备文件');
     }
   }
 
-  Future<void> _selectDefaultTarget(DeviceInfo device) async {
-    final updated = await NativeBridge.saveConfig({
-      'default_target_id': device.deviceId,
-    });
-    if (!mounted) return;
-    setState(() => _config = updated);
-    _showSnack('默认目标已切换为「${device.name}」');
-  }
-
-  Future<void> _toggleAskWhenMultiple(bool value) async {
-    final updated = await NativeBridge.saveConfig({'ask_when_multiple': value});
-    if (!mounted) return;
-    setState(() => _config = updated);
+  Future<void> _choosePinnedDevice() async {
+    final ctx = _navKey.currentContext;
+    if (ctx == null) return;
+    final cfg = _config;
+    final revision = _deviceRevision;
+    final peers = targetPeers(cfg, _devices);
+    final id = await showTargetPicker(ctx, peers: peers,
+        pinnedId: cfg.defaultTargetId, title: '置顶设备', settings: true);
+    if (!mounted || id == null || id == cfg.defaultTargetId) return;
+    if (revision != _deviceRevision || cfg.token != _config.token) return;
+    if (id.isNotEmpty && !_validPeer(cfg,
+        peers.singleWhere((d) => d.deviceId == id), revision)) {
+      return;
+    }
+    try {
+      final updated = await NativeBridge.saveConfig({'default_target_id': id});
+      if (!mounted || revision != _deviceRevision) return;
+      if (updated.defaultTargetId != id || !updated.isConfigured) {
+        _showSnack('置顶设置未保存，请刷新后重试');
+        return;
+      }
+      setState(() {
+        _deviceRevision++;
+        _confirmedPeer = null;
+        _config = updated;
+      });
+      _showSnack(id.isEmpty ? '已取消置顶' : '已置顶，多台设备时仍需每次选择');
+    } on PlatformException {
+      _showSnack('置顶设置未保存，请刷新后重试');
+    }
   }
 
   Future<void> _saveServerSettings({
@@ -786,7 +1057,14 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
       'manual_lan_addr': manualLanAddr,
     });
     if (!mounted) return;
-    setState(() => _config = updated);
+    setState(() {
+      if (updated.token != _config.token || updated.serverUrl != _config.serverUrl) {
+        _deviceRevision++;
+        _confirmedPeer = null;
+        _devices = const [];
+      }
+      _config = updated;
+    });
     _showSnack('配置已保存，正在探测连接...');
     await _probeAndRefresh(silent: false);
     if (!updated.isPureLanMode) {
@@ -843,11 +1121,13 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
     _showSnack(granted ? '通知权限已授予' : '未授予通知权限，可在系统设置中开启');
   }
 
-  Future<void> _clearHistory() async {
-    await NativeBridge.clearHistory();
-    if (!mounted) return;
-    setState(() => _history = const []);
-    _showSnack('传输记录已清空');
+  void _historyRemoved(Set<String> ids) {
+    // Invalidate reads started before the local commit, including resume/bootstrap.
+    _historyGeneration++;
+    setState(() {
+      _history = _history.where((r) => !ids.contains(r.historyId)).toList();
+    });
+    unawaited(_reloadHistoryAndDevices());
   }
 
   void _showSnack(String message) => _notify(message);
@@ -938,6 +1218,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final seed = _config.seedColor;
+    final peers = targetPeers(_config, _devices);
     return MaterialApp(
       title: 'AirClip',
       debugShowCheckedModeBanner: false,
@@ -972,36 +1253,48 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                       children: [
                         RepaintBoundary(
                           child: DashboardPage(
-                            config: _config,
-                            devices: _devices
-                                .where(
-                                  (d) =>
-                                      d.deviceId.trim().isNotEmpty &&
-                                      d.deviceId != _config.deviceId,
-                                )
-                                .toList(),
+                            config: _config.copyWith(
+                              needsTargetSelection: _needsConfirmation(_config, peers),
+                            ),
+                            devices: peers,
                             lastProbe: _lastProbe,
                             probing: _probing,
                             receiverState: _receiverState,
                             pullingClipboard: _pullingClipboard,
                             pushingClipboard: _pushingClipboard,
-                            onProbe: () => _probeAndRefresh(silent: false),
-                            onPullClipboardFromPc: _handlePullClipboardFromPc,
-                            onPushClipboardToPc: _handlePushClipboardToPc,
+                            lanOutbox: _config.isConfigured
+                                ? LanOutboxPanel(
+                                    key: _outbox,
+                                    revision: _deviceRevision,
+                                    notify: _showSnack,
+                                  )
+                                : null,
+                            onProbe: () {
+                              _outbox.currentState?.refresh();
+                              unawaited(_probeAndRefresh(silent: false));
+                            },
+                            onPullClipboard: () => _startPull(),
+                            onChoosePullSource: () => _startPull(choose: true),
+                            onPushClipboardToPc: () => _withTarget(
+                              '发送手机剪贴板到', _handlePushClipboardToPc,
+                            ),
                             onPinShortcutMenu: _showPinShortcutSheet,
-                            onSelectDefaultTarget: _selectDefaultTarget,
-                            onPickMedia: _handlePickMedia,
-                            onPickFiles: _handlePickFiles,
+                            onPickMedia: () => _withTarget('发送图片或视频到', _handlePickMedia),
+                            onPickFiles: () => _withTarget(
+                              '发送文件到', (peer, _) => _handlePickFiles(peer),
+                            ),
                             onOpenPairing: _openQrScanner,
                           ),
                         ),
                         RepaintBoundary(
                           child: HistoryPage(
                             visible: _tabIndex == 1,
+                            revision: _deviceRevision,
+                            showLanReceipts: _config.isConfigured,
                             activeBatches: _batches,
                             records: _history,
                             onRefresh: _reloadHistoryAndDevices,
-                            onClear: _clearHistory,
+                            onRemoved: _historyRemoved,
                             onCopyText: _copyHistoryText,
                             onOpenUri: _openHistoryUri,
                           ),
@@ -1012,6 +1305,8 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                             hasNotificationPermission: _hasNotifPerm,
                             serverBufferConfig: _serverBufferConfig,
                             savingServerBuffer: _savingServerBuffer,
+                            onDeviceRemoved: _onDeviceRemoved,
+                            onPullFromDevice: (peer) => _startPull(explicit: peer),
                             onSaveServerSettings: _saveServerSettings,
                             onSaveVpsBufferMb: _saveVpsBufferMb,
                             onScanQr: _openQrScanner,
@@ -1019,7 +1314,12 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                             onPinShortcut: _handlePinShortcut,
                             onChangeThemeMode: _changeThemeMode,
                             onChangeSeedColor: _changeSeedColor,
-                            onToggleAskWhenMultiple: _toggleAskWhenMultiple,
+                            onChoosePinnedDevice: _choosePinnedDevice,
+                            onDeviceEdited: () {
+                              _deviceRevision++;
+                              _confirmedPeer = null;
+                              unawaited(_reloadHistoryAndDevices());
+                            },
                             onToggleExcludeFromRecents:
                                 _toggleExcludeFromRecents,
                             onChangeLanTimeout: _changeLanTimeout,
@@ -1040,6 +1340,7 @@ class _AirClipAppState extends State<AirClipApp> with WidgetsBindingObserver {
                           selectedIndex: _tabIndex,
                           onSelected: (idx) {
                             setState(() => _tabIndex = idx);
+                            if (idx == 0) _outbox.currentState?.refresh();
                             if (idx == 1) _reloadHistoryAndDevices();
                             if (idx == 2 && _config.effectiveVpsEnabled) {
                               _loadServerBufferConfig();

@@ -70,7 +70,7 @@ void main() {
             records: const [],
             activeBatches: 1,
             onRefresh: () async {},
-            onClear: () {},
+            onRemoved: (_) {},
             onCopyText: (_) {},
             onOpenUri: (_, _, _) {},
           ),
@@ -94,7 +94,8 @@ void main() {
       expect(find.text('首页'), findsOneWidget);
       expect(find.text('传输'), findsOneWidget);
       expect(find.text('设置'), findsOneWidget);
-      expect(find.text('取电脑剪贴板'), findsOneWidget);
+      expect(find.text('拉取剪贴板'), findsOneWidget);
+      expect(find.text('从其他设备拉取'), findsOneWidget);
       expect(find.text('发手机剪贴板'), findsOneWidget);
       expect(find.text('图片 / 视频'), findsOneWidget);
       expect(find.text('任意文件'), findsOneWidget);
@@ -151,12 +152,11 @@ void main() {
               pullingClipboard: false,
               pushingClipboard: false,
               onProbe: () {},
-              onPullClipboardFromPc: (_) {},
-              onPushClipboardToPc: (_) {},
+              onPullClipboard: () {},
+              onPushClipboardToPc: () {},
               onPinShortcutMenu: () {},
-              onSelectDefaultTarget: (_) {},
-              onPickMedia: (_, _) {},
-              onPickFiles: (_) {},
+              onPickMedia: () {},
+              onPickFiles: () {},
               onOpenPairing: () {},
             ),
           ),
@@ -233,7 +233,7 @@ void main() {
           home: HistoryPage(
             records: records,
             onRefresh: () async {},
-            onClear: () {},
+            onRemoved: (_) {},
             onCopyText: (t) => copied = t,
             onOpenUri: (uri, _, __) => openedUri = uri,
           ),
@@ -295,7 +295,7 @@ void main() {
             onPinShortcut: (_) {},
             onChangeThemeMode: (_) {},
             onChangeSeedColor: (_) {},
-            onToggleAskWhenMultiple: (_) {},
+            onChoosePinnedDevice: () {},
             onToggleExcludeFromRecents: (_) {},
             onChangeLanTimeout: (_) {},
             onChangeRelayMaxThreads: (_) {},
@@ -442,7 +442,7 @@ void main() {
               onPinShortcut: (_) {},
               onChangeThemeMode: (_) {},
               onChangeSeedColor: (_) {},
-              onToggleAskWhenMultiple: (_) {},
+              onChoosePinnedDevice: () {},
               onToggleExcludeFromRecents: (_) {},
               onChangeLanTimeout: (_) {},
               onChangeRelayMaxThreads: (_) {},

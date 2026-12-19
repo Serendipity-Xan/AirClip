@@ -73,8 +73,8 @@ object DesktopPullPeer {
             fun send(consent: SendWindow?) = AirClipNet.streamPushRelaySmart(cfg.serverUrl, cfg.token, item,
                 { opens++; bytes.inputStream() }, consent = consent) {}
             check(send(null).errorCode == "PREFLIGHT_OFFLINE" && opens == 0 && pending().isEmpty())
-            val choice = SendWindow(listOf(item), true, { true })
-            check(choice.choose(true))
+            val choice = SendWindow(listOf(item), SendOption.STORAGE, { true })
+            check(choice.choose(SendOption.STORAGE))
             val result = send(choice)
             check(result.ok && result.mode == "offline" && opens == 1) { "offline send $index ${result.errorCode} ${result.errorMessage}" }
             val selected = pending().single()

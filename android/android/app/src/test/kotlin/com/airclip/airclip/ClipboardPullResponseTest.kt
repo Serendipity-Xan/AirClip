@@ -40,7 +40,8 @@ class ClipboardPullResponseTest {
             val expected = platform in listOf("windows", "macos")
             row.put("platform", platform)
             assertEquals(expected, "desk" in ClipboardPull.desktops(JSONArray().put(row)))
-            assertEquals(expected, lan.allowed(cfg, cfg, mac.copy(platform = platform)))
+            assertEquals(expected || platform == "android", lan.allowed(cfg, cfg, mac.copy(platform = platform)))
+            assertEquals(expected, relay.allowed(cfg, cfg, mac.copy(platform = platform)))
         }
         assertTrue(ClipboardPull.desktops(JSONArray().put(row).put(row)).isEmpty())
     }

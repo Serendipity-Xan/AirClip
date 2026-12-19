@@ -1,6 +1,9 @@
 package tray
 
 import (
+	"cmp"
+	"slices"
+	"strings"
 	"unsafe"
 
 	"airclip/pc-windows/internal/config"
@@ -29,46 +32,90 @@ func cursorMonitor(pt point) uintptr {
 func scale(v, dpi int32) int32               { return (v*dpi + 48) / 96 }
 func (dz *dropZoneOverlay) px(v int32) int32 { return scale(v, dz.dpi) }
 
-// Work in client pixels, including hit testing. Wrap before squeezing cards.
-func dropLayout(work rect, dpi, width int32, slots []dropSlot) rect {
+// H: one wide online default above the other cards, or an equal grid.
+// Client-pixel bounds are shared by paint and hit testing. Only a change of
+// monitor may resize them during the drag, never a name or presence change.
+func dropLayout(work rect, dpi int32, slots []dropSlot) (box, picker rect) {
+	return dropLayoutAt(work, dpi, slots, config.DropPosition{})
+}
+
+func dropLayoutAt(work rect, dpi int32, slots []dropSlot, pos config.DropPosition) (box, picker rect) {
 	px := func(v int32) int32 { return scale(v, dpi) }
-	n := int32(len(slots))
 	w, h := work.Right-work.Left, work.Bottom-work.Top
-	pad, gap, header := px(20), px(14), px(54)
-	cardW := max(px(280), min(width+px(44), px(480)))
-	if n == 1 {
-		cardW = max(cardW, px(360))
+	width := min(w, px(248))
+	pad, gap, footer := px(7), px(5), px(28)
+	left, right := pad, width-pad
+	y := pad
+	n := len(slots)
+	if n == 0 {
+		left = width/2 + gap
+	} else {
+		wide := n == 1 || slots[0].primary
+		rows := int32(1)
+		if (wide && n > 1) || n == 4 {
+			rows = 2
+		}
+		cardH := min(px(62), (h-2*pad-footer-(rows-1)*gap-px(8))/rows)
+		if wide {
+			slots[0].bounds = rect{pad, y, right, y + cardH}
+			slots = slots[1:]
+			y += cardH
+			if len(slots) > 0 {
+				y += gap
+			}
+		}
+		if len(slots) > 0 {
+			cols := int32(len(slots))
+			if cols == 4 {
+				cols = 2
+			}
+			cardW := (right - pad - (cols-1)*gap) / cols
+			start := (width - cols*cardW - (cols-1)*gap) / 2
+			for i := range slots {
+				x := start + int32(i)%cols*(cardW+gap)
+				top := y + int32(i)/cols*(cardH+gap)
+				slots[i].bounds = rect{x, top, x + cardW, top + cardH}
+			}
+			y = slots[len(slots)-1].bounds.Bottom
+		}
+		y += px(8)
 	}
-	cols := min(n, max(1, (w-pad*2+gap)/(cardW+gap)))
-	if cols < n && n == 4 && cols == 3 {
-		cols = 2
+	picker = rect{left, y, right, y + footer}
+	height := picker.Bottom + pad
+	return positionDrop(work, width, height, dpi, pos), picker
+}
+
+// Retain the original 24 DIP edge inset, clamped independently of the
+// travel axis. Work coordinates can be negative on secondary monitors.
+func positionDrop(work rect, width, height, dpi int32, pos config.DropPosition) rect {
+	if !pos.Valid() {
+		pos = config.DropPosition{Edge: "top", Percent: 50}
 	}
-	// Prefer two columns on short landscape screens.
-	if n > 2 && cols == 1 && h < header+pad+n*px(104)+(n-1)*gap && w >= px(420) {
-		cols = 2
+	w, h := work.Right-work.Left, work.Bottom-work.Top
+	width, height = min(w, width), min(h, height)
+	dx, dy := w-width, h-height
+	inset := scale(24, dpi)
+	travel := func(space int32) int32 { return int32(int64(space) * int64(pos.Percent) / 100) }
+	x, y := travel(dx), min(inset, dy)
+	switch pos.Edge {
+	case "bottom":
+		y = dy - min(inset, dy)
+	case "left":
+		x, y = min(inset, dx), travel(dy)
+	case "right":
+		x, y = dx-min(inset, dx), travel(dy)
 	}
-	rows := (n + cols - 1) / cols
-	cardW = min(cardW, (w-2*pad-(cols-1)*gap)/cols)
-	cardH := min(px(104), (h-header-pad-(rows-1)*gap)/rows)
-	totalW := 2*pad + cols*cardW + (cols-1)*gap
-	totalH := header + pad + rows*cardH + (rows-1)*gap
-	for i := range slots {
-		row, col := int32(i)/cols, int32(i)%cols
-		left := pad + col*(cardW+gap)
-		top := header + row*(cardH+gap)
-		slots[i].bounds = rect{left, top, left + cardW, top + cardH}
-	}
-	x := work.Left + (w-totalW)/2
-	y := work.Top + min(px(24), h-totalH)
-	return rect{x, y, x + totalW, y + totalH}
+	x, y = x+work.Left, y+work.Top
+	return rect{x, y, x + width, y + height}
 }
 
 func (dz *dropZoneOverlay) place(mon uintptr) {
-	dz.monitor = mon
 	mi := monitorInfo{cbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
 	if ok, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok == 0 {
-		mi.rcWork = rect{0, 0, 1920, 1080}
+		dz.geometryDirty = true
+		return // the monitor disappeared; retry with the next cursor sample
 	}
+	dz.monitor, dz.geometryDirty = mon, false
 	var x, y int32
 	if monitorDPI.Find() == nil {
 		monitorDPI.Call(mon, 0, uintptr(unsafe.Pointer(&x)), uintptr(unsafe.Pointer(&y)))
@@ -77,20 +124,10 @@ func (dz *dropZoneOverlay) place(mon uintptr) {
 		x = 96
 	}
 	if x != dz.dpi {
-		dz.setFonts(x)
+		dz.setDropFonts(x)
 	}
-	var width int32
-	if dc, _, _ := getDropDC.Call(dz.hWnd); dc != 0 {
-		old, _, _ := procSelectObject.Call(dc, dz.fontDevice)
-		for _, s := range dz.slots {
-			var r rect
-			drawWinText(dc, s.name, &r, dtSingleLine|0x400) // DT_CALCRECT
-			width = max(width, r.Right-r.Left)
-		}
-		procSelectObject.Call(dc, old)
-		releaseDropDC.Call(dz.hWnd, dc)
-	}
-	box := dropLayout(mi.rcWork, x, width, dz.slots)
+	box, picker := dropLayoutAt(mi.rcWork, x, dz.slots, dz.position)
+	dz.picker = picker
 	dz.lastWidth, dz.lastHeight = box.Right-box.Left, box.Bottom-box.Top
 	radius := uintptr(dz.px(26))
 	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(dz.lastWidth+1), uintptr(dz.lastHeight+1), radius, radius)
@@ -103,72 +140,68 @@ func (dz *dropZoneOverlay) place(mon uintptr) {
 	procInvalidateRect.Call(dz.hWnd, 0, 1)
 }
 
-func (t TargetOption) dropSlot() dropSlot {
-	return dropSlot{
-		deviceID: t.DeviceID, name: t.Name, allowed: t.Allowed,
-		online: t.Online && t.Allowed&(config.Direct|config.Relay) != 0,
-		lanFound: t.LANFound && t.Allowed&config.Local != 0,
-	}
+type dropSlot struct {
+	deviceID          string
+	version           uint64
+	number            int
+	name, platform    string
+	primary           bool
+	offline, disabled bool
+	bounds            rect
+}
+
+func (t TargetOption) dropOnline() bool {
+	return t.LANFound && t.Allowed&config.Local != 0 || t.Online && t.Allowed&(config.Direct|config.Relay) != 0
 }
 
 func dropSlots(st MenuState) []dropSlot {
 	var slots []dropSlot
-	for _, t := range st.Targets {
-		s := t.dropSlot()
-		if !s.lanFound && !s.online {
+	for i, t := range st.Targets {
+		if strings.TrimSpace(t.DeviceID) == "" || !t.dropOnline() {
 			continue
 		}
-		slots = append(slots, s)
-		if len(slots) == 4 {
-			break
+		number := t.Number
+		if number <= 0 {
+			number = i + 1
 		}
+		slots = append(slots, dropSlot{
+			deviceID: t.DeviceID, version: t.PeerVersion, number: number,
+			name: t.Name, platform: t.Platform, primary: t.DeviceID == st.DefaultID,
+		})
 	}
-	if len(slots) > 0 {
-		return slots
-	}
-	// No live targets. Never offer multiple stale identities as equivalent phones.
-	if st.DefaultID != "" {
-		for _, t := range st.Targets {
-			if t.DeviceID == st.DefaultID {
-				return []dropSlot{t.dropSlot()}
+	slices.SortStableFunc(slots, func(a, b dropSlot) int {
+		if a.primary != b.primary {
+			if a.primary {
+				return -1
 			}
+			return 1
 		}
-		return []dropSlot{{deviceID: st.DefaultID, name: "指定设备", allowed: st.DefaultAllowed}}
-	}
-	fallback := dropSlot{name: "自动选择设备", allowed: st.DefaultAllowed}
-	if len(st.Targets) == 1 {
-		fallback.allowed = st.Targets[0].Allowed
-		if fallback.allowed&config.Relay != 0 {
-			fallback.fallback = st.Targets[0].Name
-		}
-	}
-	return []dropSlot{fallback}
+		return cmp.Compare(a.number, b.number)
+	})
+	return slots[:min(len(slots), 4)]
 }
 
-func (s dropSlot) subtitle() string {
-	if s.allowed == 0 {
-		return "暂无可用通道"
-	}
-	lanOnly := s.allowed == config.Local
-	if s.deviceID == "" {
-		if lanOnly {
-			return "仅局域网 · 请打开手机 AirClip"
+// Targets includes known offline peers. Disappearance (hidden/removed), a
+// changed identity or lost permission permanently invalidates this old card.
+func (dz *dropZoneOverlay) refreshSlots(st MenuState) bool {
+	changed := st.GroupGeneration != dz.group && !dz.stale
+	dz.stale = dz.stale || changed
+	for i := range dz.slots {
+		s := &dz.slots[i]
+		if s.disabled {
+			continue
 		}
-		if s.fallback != "" {
-			return "未发现时可暂存至 " + s.fallback
+		var peer TargetOption
+		for _, t := range st.Targets {
+			if t.DeviceID == s.deviceID && t.PeerVersion == s.version {
+				peer = t
+				break
+			}
 		}
-		return "松手时重新发现 · 优先局域网"
+		s.disabled = dz.stale || peer.Allowed == 0
+		offline := !s.disabled && !peer.dropOnline()
+		changed = changed || s.disabled || s.offline != offline
+		s.offline = offline
 	}
-	status := "离线 · 可公网暂存"
-	switch {
-	case s.lanFound:
-		status = "局域网已发现"
-	case lanOnly:
-		status = "等待局域网发现"
-	case s.online:
-		status = "公网在线"
-	case s.allowed&config.Relay == 0:
-		status = "等待设备上线"
-	}
-	return status
+	return changed
 }
