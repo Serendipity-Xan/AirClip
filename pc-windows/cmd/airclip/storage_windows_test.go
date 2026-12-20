@@ -12,6 +12,7 @@ import (
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/receiver"
+	"golang.org/x/sys/windows"
 )
 
 // Isolated fixtures with fixed settings. The running tray uses store.Get.
@@ -225,8 +226,23 @@ func TestWindowsCacheRetargetedInbox(t *testing.T) {
 	if err := ingest(); err != nil {
 		t.Fatal(err)
 	}
-	if len(clip.paths) != 1 || !strings.EqualFold(clip.paths[0], filepath.Join(safe, meta.Filename)) {
-		t.Fatalf("did not publish the resolved path: %v", clip.paths)
+	// TEMP itself may use an 8.3 alias or a junction. Resolve the known
+	// destination independently, keeping the published path untouched so
+	// returning a retargetable inbox path still fails this assertion.
+	resolvedSafe, err := finalWindowsPath(safe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resolvedSafe) < windows.MAX_PATH && !strings.HasPrefix(safe, `\\?\`) {
+		if unc, ok := strings.CutPrefix(resolvedSafe, `\\?\UNC\`); ok {
+			resolvedSafe = `\\` + unc
+		} else {
+			resolvedSafe = strings.TrimPrefix(resolvedSafe, `\\?\`)
+		}
+	}
+	want := filepath.Join(resolvedSafe, meta.Filename)
+	if len(clip.paths) != 1 || !strings.EqualFold(clip.paths[0], want) {
+		t.Fatalf("did not publish the resolved path: got %v, want %q", clip.paths, want)
 	}
 	if b, err := os.ReadFile(filepath.Join(safe, meta.Filename)); err != nil || string(b) != "synthetic" {
 		t.Fatalf("retry after repairing inbox: %q %v", b, err)
