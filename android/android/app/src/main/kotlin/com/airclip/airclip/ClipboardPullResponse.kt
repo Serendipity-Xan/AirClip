@@ -2,7 +2,6 @@ package com.airclip.airclip
 
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.RequestBody
 import okio.BufferedSink
 import org.json.JSONArray
@@ -13,10 +12,35 @@ import java.net.Proxy
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+internal enum class PullHint(val wire: String) { LOCKED("locked"), OPEN("open"), CONFIRM("confirm") }
+
 /** desktop = original requester (including Android over LAN), phone = this source. */
 internal data class ClipboardPull(val desktop: String, val phone: String, val requestId: String? = null,
                                  val timeoutMs: Int = 15000, val acceptsFile: Boolean = false,
-                                 val confirmId: String? = null) {
+                                 val confirmId: String? = null, val extendedConsent: Boolean = false,
+                                 val acceptsHints: Boolean = false) {
+    val legacyRelay get() = requestId != null && !extendedConsent
+    val totalMs get() = when {
+        extendedConsent -> 40_000
+        legacyRelay -> 10_000
+        else -> timeoutMs
+    }
+
+    fun decisionDeadline(start: Long, expires: Long, now: Long): Long = when {
+        legacyRelay -> minOf(start + 6_000_000_000L, expires - 500_000_000L)
+        // 30000 is the Dev21 capability on the wire. Limit only the local decision.
+        extendedConsent -> minOf(now + 20_000_000_000L, expires - 500_000_000L)
+        else -> expires - 500_000_000L
+    }
+
+    fun reportPending(out: OutputStream, hint: PullHint) {
+        if (!extendedConsent || confirmId == null || requestId != null) return
+        out.write(("HTTP/1.1 102 Processing\r\nX-AirClip-Pull-State: pending\r\n" +
+            "X-AirClip-Pull-Hint: ${hint.wire}\r\n" +
+            "X-AirClip-From-Id: $phone\r\nX-AirClip-To-Id: $desktop\r\n\r\n").toByteArray(Charsets.US_ASCII))
+        out.flush()
+    }
+
     fun allowed(original: AirClipConfig, current: AirClipConfig, visible: DeviceInfo?): Boolean =
         visible?.deviceId == desktop && (visible.platform in platforms || requestId == null && visible.platform == "android") &&
             phone == original.deviceId && current.deviceRevision == original.deviceRevision &&
@@ -43,7 +67,10 @@ internal data class ClipboardPull(val desktop: String, val phone: String, val re
             val confirm = headers["x-airclip-pull-id"]
             if (confirm != null && (!LivePullTicket.format.matches(confirm) || file != "1" ||
                     "x-airclip-pull-timeout-ms" !in headers)) return null
-            return ClipboardPull(from, phone, timeoutMs = ms, acceptsFile = file == "1", confirmId = confirm)
+            val consent = headers["x-airclip-consent-ms"]
+            if (consent != null && (consent != "30000" || confirm == null)) return null
+            return ClipboardPull(from, phone, timeoutMs = ms, acceptsFile = file == "1", confirmId = confirm,
+                extendedConsent = consent != null, acceptsHints = consent != null && headers["x-airclip-pull-hints"] == "1")
         }
 
         fun ws(json: JSONObject, phone: String): ClipboardPull? {
@@ -52,7 +79,11 @@ internal data class ClipboardPull(val desktop: String, val phone: String, val re
             if (json.opt("type") != "clipboard_pull_request" || !valid(from, phone) ||
                 (json.has("to_device_id") && json.opt("to_device_id") != phone) ||
                 !request.startsWith("cp_") || request.length <= 3 || !id.matches(request)) return null
-            return ClipboardPull(from, phone, request)
+            if (json.has("consent_ms")) {
+                val ms = json.opt("consent_ms")
+                if (ms != 30000 && ms != 30000L || json.opt("to_device_id") != phone) return null
+            }
+            return ClipboardPull(from, phone, request, extendedConsent = json.has("consent_ms"))
         }
 
         // DeviceInfo.fromJson defaults a missing platform to Windows for legacy UI. Never
@@ -107,6 +138,9 @@ internal class PullReply private constructor(val kind: String, val body: ByteArr
         const val DENIED = "请在来源设备刷新设备列表，确认请求方可见并开启对应传输通道后重试"
         const val FILE_DENIED = "无法安全读取此文件，请在来源设备通过系统分享发送"
         const val NOT_SENT = "本次未发送"
+        const val CANCELLED = "手机已取消本次拉取"
+        const val LEGACY_EXPIRED = "当前中转服务的短时授权已过期，请打开手机 AirClip 后重试"
+        const val REVERSE_FAILED = "无法核实请求设备，请在手机刷新设备列表并检查局域网连接"
         const val EXPIRED = "拉取请求已过期，请重新拉取"
         const val FILE_UNAVAILABLE = "本次拉取不支持该文件，请在来源设备通过系统分享发送"
         fun file(name: String, bytes: ByteArray): PullReply =
@@ -120,6 +154,9 @@ internal class PullReply private constructor(val kind: String, val body: ByteArr
         private val path = Regex("""(?i)^(?:[a-z]:[/\\]|[/\\]|(?:file|content)://)""")
         fun pathText(value: String) = value.lineSequence().any { path.containsMatchIn(it.trim()) }
 
+        fun containsPrivateMaterial(value: String, token: String) =
+            (token.isNotEmpty() && value.contains(token)) || material.containsMatchIn(value)
+
         fun text(value: String, token: String, sensitive: Boolean = false): PullReply {
             if (sensitive) return error(PRIVATE)
             if (value.isEmpty()) return empty()
@@ -127,7 +164,7 @@ internal class PullReply private constructor(val kind: String, val body: ByteArr
             if ('\u0000' in value) return error(UNSUPPORTED)
             val bytes = value.toByteArray(Charsets.UTF_8)
             if (bytes.size > LIMIT) return error(TOO_LARGE)
-            if (value.contains(token) || material.containsMatchIn(value)) return error(PRIVATE)
+            if (token.isEmpty() || containsPrivateMaterial(value, token)) return error(PRIVATE)
             if (pathText(value)) return error(FILE_DENIED)
             return PullReply("text", bytes, "")
         }
@@ -146,20 +183,25 @@ internal class PullResponder(
     private val authorized: () -> Boolean,
     private val focused: () -> Boolean,
     private val inTime: () -> Boolean = { true },
+    private val trace: PullTrace? = null,
+    private val unchanged: () -> Boolean = { true },
     private val read: (() -> Boolean) -> PullReply
 ) {
-    private fun canRead() = authorized() && focused()
+    private fun canRead() = authorized() && focused() && unchanged()
 
     private fun capture(): PullReply {
         if (!inTime()) return PullReply.error(PullReply.EXPIRED)
         if (!authorized()) return PullReply.error(PullReply.DENIED)
+        if (!unchanged()) return PullReply.error(PullReply.NOT_SENT)
         if (!focused()) return PullReply.error(PullReply.FOCUS)
         if (!inTime()) return PullReply.error(PullReply.EXPIRED)
+        trace?.step("read", "start")
         val result = read { inTime() && canRead() }
         return when {
             !authorized() -> PullReply.error(PullReply.DENIED)
             !inTime() -> PullReply.error(PullReply.EXPIRED)
             result.kind == "file" && (!request.acceptsFile || request.requestId != null) -> PullReply.error(PullReply.FILE_UNAVAILABLE)
+            !unchanged() -> PullReply.error(PullReply.NOT_SENT)
             !focused() -> PullReply.error(PullReply.FOCUS)
             else -> result
         }
@@ -167,46 +209,68 @@ internal class PullResponder(
 
     fun lan(out: OutputStream) {
         val reply = capture()
+        trace?.captured(reply)
         val head = buildString {
             append("HTTP/1.1 200 OK\r\nConnection: close\r\n")
             reply.headers(request).forEach { (k, v) -> append("$k: $v\r\n") }
             append("Content-Type: ${reply.mime}\r\nContent-Length: ${reply.body.size}\r\n\r\n")
         }
-        out.write(head.toByteArray(Charsets.US_ASCII))
-        reply.writeBody(::canRead, out::write)
-        out.flush()
+        try {
+            out.write(head.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            trace?.step("headers", "sent")
+            reply.writeBody(::canRead, out::write)
+            out.flush()
+            trace?.step("body", "sent")
+        } catch (e: IOException) {
+            trace?.step("response", "interrupted", true)
+            throw e
+        }
     }
 
-    fun relay() {
-        val id = request.requestId ?: return
-        if (!authorized()) return
-        val url = "${config.normalizedServerUrl()}/api/v1/clipboard/pull/$id"
-        fun builder() = Request.Builder().url(url).header("Authorization", "Bearer ${config.token}")
-        fun pending(): Boolean {
-            val head = builder().head().header("X-AirClip-From-Id", request.desktop)
-                .header("X-AirClip-To-Id", request.phone).build()
-            return client.newCall(head).execute().use { it.code == 204 }
+    fun relay(lease: RelayPullLease = RelayPullLease(request, config, client, authorized)) {
+        if (!lease.owns(request, config) || !authorized()) {
+            trace?.step("requester", "revoked", true)
+            return
         }
-        if (!pending() || !authorized()) return
+        if (!lease.pending() || !authorized()) {
+            trace?.step("pending", "denied", true)
+            return
+        }
         val result = capture()
-        if (!authorized() || !pending() || !authorized()) return
-        val reply = if (focused()) result else PullReply.error(PullReply.FOCUS)
-        val post = builder()
+        trace?.captured(result)
+        if (!authorized() || !lease.pending() || !authorized()) {
+            trace?.step("confirm", "revoked", true)
+            return
+        }
+        val reply = when {
+            !unchanged() -> PullReply.error(PullReply.NOT_SENT)
+            !focused() -> PullReply.error(PullReply.FOCUS)
+            else -> result
+        }
+        val post = lease.builder()
         reply.headers(request).forEach { (name, value) -> post.header(name, value) }
         post.post(object : RequestBody() {
             override fun isOneShot() = true
             override fun contentType() = reply.mime.toMediaType()
             override fun contentLength() = reply.body.size.toLong()
             override fun writeTo(sink: BufferedSink) {
-                if (!authorized()) throw IOException("剪贴板请求已失效")
-                reply.writeBody(::canRead) { data, start, n -> sink.write(data, start, n) }
+                if (!authorized() || !lease.inTime()) throw IOException("剪贴板请求已失效")
+                reply.writeBody({ lease.inTime() && canRead() }) { data, start, n -> sink.write(data, start, n) }
             }
         })
-        client.newCall(post.build()).execute().close()
+        try {
+            client.newCall(post.build()).execute().use {
+                trace?.step("response", if (it.isSuccessful) "accepted" else "denied", !it.isSuccessful)
+            }
+        } catch (e: IOException) {
+            trace?.step("response", "interrupted", true)
+            throw e
+        }
     }
 
     companion object {
-        private val client by lazy {
+        internal val client by lazy {
             OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
                 .retryOnConnectionFailure(false).callTimeout(8, TimeUnit.SECONDS).build()
         }

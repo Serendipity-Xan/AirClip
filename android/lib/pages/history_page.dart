@@ -533,6 +533,7 @@ class _HistoryItemCard extends StatelessWidget {
     final isText = record.primaryKind == 'text';
     final copyableText = record.textPreview ?? record.summary;
     final previewOnly = isText &&
+        !record.hasFullText &&
         copyableText.isNotEmpty &&
         (record.textPreview == null ||
             utf8.encode(copyableText).length != record.totalBytes);
@@ -541,7 +542,26 @@ class _HistoryItemCard extends StatelessWidget {
 
     VoidCallback? cardTap;
     if (isText && copyableText.isNotEmpty) {
-      cardTap = () => onCopyText(copyableText);
+      cardTap = () async {
+        if (!record.hasFullText) {
+          onCopyText(copyableText);
+          return;
+        }
+        String? body;
+        try {
+          body = await NativeBridge.getHistoryText(record.historyId);
+        } on Exception {
+          // A removed, expired or unreadable body must never fall back to its preview.
+        }
+        if (!context.mounted) return;
+        if (body == null || utf8.encode(body).length != record.totalBytes) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('正文已过期、已移除或无法读取')),
+          );
+          return;
+        }
+        onCopyText(body);
+      };
     } else if (canOpenUri) {
       cardTap = () =>
           onOpenUri(record.savedUri!, record.primaryKind, record.summary);

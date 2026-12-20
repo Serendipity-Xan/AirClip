@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,17 @@ import (
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/transfer"
 )
+
+func TestDev24LANClosedDuringUpload(t *testing.T) {
+	if !temporaryLANFailure(&url.Error{Op: "Put", Err: net.ErrClosed}) {
+		t.Fatal("closed socket prevented rediscovery")
+	}
+	for _, err := range []error{context.Canceled, ErrNoAllowedRoute, ErrDeliveryUnconfirmed, &APIError{StatusCode: 400}, &APIError{StatusCode: 400, Code: "INVALID_CHUNK_INDEX"}, &APIError{StatusCode: 409}} {
+		if temporaryLANFailure(err) {
+			t.Fatalf("unexpected retry for %v", err)
+		}
+	}
+}
 
 func TestWindowsLANRecovery(t *testing.T) {
 	for _, mode := range []string{"recover", "lost-init", "expired", "conflict", "bad-ack", "revoked", "cancel", "lost-commit"} {

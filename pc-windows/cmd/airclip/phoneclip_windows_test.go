@@ -91,11 +91,15 @@ func phoneTestHost(t *testing.T, serve http.HandlerFunc) (*desktop, *config.Stor
 }
 
 func TestDesktopPhonePullNoImplicitRelay(t *testing.T) {
- var calls atomic.Int32
- d,store,w,_:=phoneTestHost(t,func(http.ResponseWriter,*http.Request){calls.Add(1)})
- if _,err:=d.handle(command{Action:"pullPhone",ID:"and-test",Value:store.Network().ServerURL});err!=nil{t.Fatal(err)}
- waitDesktopPhone(t,d)
- if calls.Load()!=0||w.writes!=0{t.Fatal("unapproved relay pull")}
+	var calls atomic.Int32
+	d, store, w, _ := phoneTestHost(t, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+	if _, err := d.handle(command{Action: "pullPhone", ID: "and-test", Value: store.Network().ServerURL}); err != nil {
+		t.Fatal(err)
+	}
+	waitDesktopPhone(t, d)
+	if calls.Load() != 0 || w.writes != 0 {
+		t.Fatal("unapproved relay pull")
+	}
 }
 
 func TestDesktopPhonePullExplicitOnly(t *testing.T) {
@@ -257,9 +261,14 @@ func TestDesktopPhonePullDisconnectedLAN(t *testing.T) {
 		rw.Write([]byte("local"))
 	}))
 	defer srv.Close()
-	cfg, err := store.Update(func(c *config.Config) {
+	// Route pins belong to the new group and are installed after switching.
+	if _, err := store.Update(func(c *config.Config) {
 		c.Disconnect = true
 		c.Token = config.GenerateToken()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.Update(func(c *config.Config) {
 		c.Routes = map[string]config.Route{"and-test": {
 			Address: strings.TrimPrefix(srv.URL, "https://"), Fingerprint: lan.CertFingerprintDER(srv.Certificate().Raw),
 		}}

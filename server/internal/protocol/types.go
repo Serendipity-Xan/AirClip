@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const Version = "1.6.0"
+const Version = "1.8.0"
 
 // HTTP headers defined by PROTOCOL.md.
 const (
@@ -217,6 +217,7 @@ type ClipboardPullRequest struct {
 
 // WSClipboardPullRequestMessage asks an online peer to read its current clipboard and post it back.
 type WSClipboardPullRequestMessage struct {
+	ConsentMS    int    `json:"consent_ms,omitempty"`
 	Type         string `json:"type"`
 	RequestID    string `json:"request_id"`
 	FromDeviceID string `json:"from_device_id"`

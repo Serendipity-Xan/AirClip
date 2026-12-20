@@ -18,7 +18,7 @@ import (
 )
 
 func TestDirectHandoff(t *testing.T) {
-	for _, name := range []string{"offline", "timeout", "decline", "cancel", "aba", "wrong-peer", "wrong-sender", "revoked", "denied", "unauthorized", "unknown", "blocked", "paused"} {
+	for _, name := range []string{"offline", "timeout", "decline", "cancel", "aba", "wrong-peer", "wrong-sender", "revoked", "denied", "unauthorized", "unknown", "blocked", "late-consent", "paused"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -75,10 +75,13 @@ func TestDirectHandoff(t *testing.T) {
 			defer srv.Close()
 			store := routeStore(t, "pc", srv.URL)
 			setRoute(t, store, "phone", config.Direct|config.Relay)
-			if name == "blocked" {
+			if name == "blocked" || name == "late-consent" {
 				setRoute(t, store, "phone", config.Direct)
 			}
 			s := NewDirectSender(store, store.Get(), "phone", []string{}, true)
+			if name == "late-consent" {
+				setRoute(t, store, "phone", config.Direct|config.Relay)
+			}
 			var tasks []*transfer.Task
 			s.OnTask = func(v *transfer.Task, _, _ string) { tasks = append(tasks, v); batch.Store(v.View().Batch) }
 			var next *Sender
@@ -140,7 +143,7 @@ func TestDirectHandoff(t *testing.T) {
 				}
 			default:
 				want := int32(1)
-				if name == "denied" || name == "unauthorized" || name == "unknown" || name == "blocked" {
+				if name == "denied" || name == "unauthorized" || name == "unknown" || name == "blocked" || name == "late-consent" {
 					want = 0
 				}
 				if err == nil || calls.Load() != want || auth.Load() != 0 || push.Load() != 0 {

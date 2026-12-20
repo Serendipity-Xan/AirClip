@@ -13,6 +13,8 @@ on:
   push:
     tags:
       - "v*"
+      # This release uses locally verified, signed assets uploaded to a draft.
+      - "!v1.8.0"
   workflow_dispatch:
     inputs:
       tag:
@@ -212,7 +214,7 @@ jobs:
             -alias "${AIRCLIP_KEY_ALIAS}" >/dev/null
           echo "Release keystore decoded and alias verified."
 
-      - name: Build signed split-per-ABI release APKs
+      - name: Build signed Android ARM64 release APK
         working-directory: android
         env:
           AIRCLIP_KEYSTORE_PATH: ${{ runner.temp }}/airclip-release.jks
@@ -222,31 +224,27 @@ jobs:
         run: |
           flutter --version
           flutter pub get
-          flutter build apk --release --split-per-abi
+          flutter build apk --release --target-platform android-arm64
 
-      - name: Stage APKs and verify non-debug release signature
+      - name: Verify ARM64 libraries and release signature
         run: |
           mkdir -p release-artifacts
-          cp android/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-artifacts/AirClip-arm64-v8a.apk
-          cp android/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk release-artifacts/AirClip-armeabi-v7a.apk
+          apk=release-artifacts/AirClip-arm64-v8a.apk
+          cp android/build/app/outputs/flutter-apk/app-release.apk "$apk"
+          abis=$(unzip -Z1 "$apk" | awk -F/ '$1 == "lib" && /\.so$/ {print $2}' | sort -u)
+          test "$abis" = arm64-v8a
+          unzip -tq "$apk" lib/arm64-v8a/libapp.so lib/arm64-v8a/libflutter.so
 
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$(find "${SDK_DIR}/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
 
-          for apk in release-artifacts/AirClip-arm64-v8a.apk release-artifacts/AirClip-armeabi-v7a.apk; do
-            echo "=== Verifying signature: ${apk} ==="
-            if [ -n "${APKSIGNER}" ]; then
-              CERT_INFO="$("${APKSIGNER}" verify --verbose --print-certs "${apk}")"
-            else
-              CERT_INFO="$(keytool -printcert -jarfile "${apk}")"
-            fi
-            echo "${CERT_INFO}"
-
-            if echo "${CERT_INFO}" | grep -qi "Android Debug"; then
-              echo "::error::${apk} is signed with the Android Debug keystore! Check build.gradle.kts signing config and release secrets."
-              exit 1
-            fi
-          done
+          test -n "$APKSIGNER"
+          CERT_INFO="$("$APKSIGNER" verify --verbose --print-certs "$apk")"
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -qi "Android Debug"; then
+            echo "::error::${apk} is signed with the Android Debug keystore! Check build.gradle.kts signing config and release secrets."
+            exit 1
+          fi
 
           ls -lh release-artifacts/AirClip-*.apk
 
@@ -260,7 +258,6 @@ jobs:
           name: airclip-android
           path: |
             release-artifacts/AirClip-arm64-v8a.apk
-            release-artifacts/AirClip-armeabi-v7a.apk
           if-no-files-found: error
           retention-days: 7
 
@@ -305,7 +302,6 @@ jobs:
 
           expected=(
             "AirClip-arm64-v8a.apk"
-            "AirClip-armeabi-v7a.apk"
             "AirClip.exe"
             "airclip-server-linux-amd64"
             "airclip-server-linux-arm64"
@@ -339,7 +335,6 @@ jobs:
             airclip-server-linux-arm64 \
             AirClip.exe \
             AirClip-arm64-v8a.apk \
-            AirClip-armeabi-v7a.apk \
             > SHA256SUMS.txt
 
           ls -lh
@@ -360,5 +355,4 @@ jobs:
             release-artifacts/airclip-server-linux-arm64
             release-artifacts/AirClip.exe
             release-artifacts/AirClip-arm64-v8a.apk
-            release-artifacts/AirClip-armeabi-v7a.apk
             release-artifacts/SHA256SUMS.txt

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -13,21 +14,43 @@ import (
 	"airclip/pc-windows/internal/protocol"
 )
 
+const pullSentMessage = "拉取请求已发出，请查看手机"
+
+func pullProgressMessage(state string) string {
+	switch state {
+	case "sent":
+		return pullSentMessage
+	case "locked":
+		return "请先解锁手机，再确认拉取"
+	case "open":
+		return "请打开手机 AirClip 确认"
+	case "confirm":
+		return "请在手机弹窗中确认拉取"
+	default:
+		return "请在手机上确认拉取"
+	}
+}
+
 // Only the ticket and a local status message cross the WebView bridge.
 // The clipboard bytes stay in the tray process.
 type phonePullStatus struct {
-	ID      int64
-	Message string
-	Choice  *pullChoice `json:",omitempty"`
-	Silent  bool        `json:",omitempty"`
+	Progress string `json:",omitempty"`
+	ID       int64
+	Message  string
+	Choice   *pullChoice `json:",omitempty"`
+	Silent   bool        `json:",omitempty"`
 }
 
 type desktopPhonePull struct {
 	mu           sync.Mutex
 	state        phonePullStatus
+	nextTicket   int64
+	hot          *pullShortcut
+	trace        *phoneclip.Trace
 	book         *peerBook
 	pick         func(string, []pickerRow, bool) (string, bool)
 	discover     func(context.Context, config.Config) []protocol.DeviceInfo
+	lan          *windowsLANCache
 	noOnline     func()
 	serverOnline func() bool
 	cancel       context.CancelFunc
@@ -47,6 +70,9 @@ type desktopPhonePull struct {
 func (p *desktopPhonePull) status() phonePullStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.hot != nil {
+		return p.hot.previous
+	}
 	return p.state
 }
 
@@ -76,9 +102,23 @@ func explicitPhone(c config.Config, peers []protocol.DeviceInfo, id string) (pro
 }
 
 func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers func() []protocol.DeviceInfo, q command) (int64, error) {
+	return p.startOwned(ctx, store, peers, q, nil)
+}
+
+func (p *desktopPhonePull) startOwned(ctx context.Context, store *config.Store, peers func() []protocol.DeviceInfo, q command, owner *pullShortcut) (int64, error) {
+	trace := newPullTrace(q.ID)
+	started := false
+	defer func() {
+		if !started {
+			trace.Step("selection", "rejected", time.Time{}, true)
+		}
+	}()
 	auth := store.Network()
 	if !currentPeerChoice(auth, uint64(q.Version), q.PeerVersion, q.ID) || q.Value != auth.ServerURL {
 		return 0, errors.New("配对或服务器已更改，请重新选择来源设备")
+	}
+	if owner != nil && q.State != "chosen" && (!auth.SameRoutePeer(owner.auth, q.ID) || auth.Allowed(q.ID) != owner.auth.Allowed(q.ID) || owner.auth.Disconnect != auth.Disconnect) {
+		return 0, errSendChanged
 	}
 	all := peers()
 	if q.State == "sole" {
@@ -93,8 +133,6 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 		}
 	}
 	phone, ok := explicitPhone(auth, all, q.ID)
-	// A paired server is not permission to send this clipboard over it.
-	phone.LANOnly = phone.LANOnly || !q.Flag || p.serverOnline != nil && !p.serverOnline()
 	if !ok || auth.Routes[q.ID].Conflict != 0 {
 		return 0, errors.New("来源设备不可用，请重新探测或检查通道设置")
 	}
@@ -107,7 +145,10 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 	if reason := p.sourceBlocked(auth, phone); reason != "" {
 		return 0, errors.New(reason)
 	}
-	if phone.LANOnly && auth.Allowed(q.ID)&config.Local == 0 {
+	// Check actual relay eligibility above, then restrict this attempt to
+	// LAN until the user has explicitly authorized the selected source.
+	phone.LANOnly = phone.LANOnly || !q.Flag || p.serverOnline != nil && !p.serverOnline()
+	if phone.LANOnly && auth.Allowed(q.ID)&config.Local == 0 && owner == nil {
 		return 0, errors.New("请先启用局域网直连或确认本次公网获取")
 	}
 	if p.discover == nil && !strings.EqualFold(phone.Platform, "android") && len(phone.LANAddrs) == 0 && auth.Routes[q.ID].Address == "" {
@@ -115,6 +156,9 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.hot != owner {
+		return 0, errors.New("正在拉取剪贴板，请稍候")
+	}
 	var relayOnly bool
 	if q.State == "chosen" {
 		choice := p.state.Choice
@@ -137,19 +181,19 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 		return 0, errors.New("正在拉取剪贴板，请稍候或取消本次拉取")
 	}
 	revision := p.writer.Sequence()
-	if q.State == "chosen" && revision != p.revision {
+	if q.State == "chosen" && revision != p.revision || owner != nil && revision != owner.revision {
 		return 0, clipboard.ErrClipboardChanged
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	id := p.state.ID + 1
+	p.nextTicket++
+	id := p.nextTicket
 	p.state = phonePullStatus{ID: id}
+	p.trace, started = trace, true
 	p.revision = revision
 	p.cancel = cancel
 	p.valid = func(c config.Config) bool {
-		if c.Disconnect {
-			c.ServerURL = ""
-		}
-		return (q.State != "default" || c.DefaultPullID == phone.DeviceID) && c.SameRoutePeer(auth, phone.DeviceID) && c.ServerURL == auth.ServerURL &&
+		c = c.NetworkConfig()
+		return !p.lan.conflicted(c, phone.DeviceID) && (q.State != "default" || c.DefaultPullID == phone.DeviceID) && c.SameRoutePeer(auth, phone.DeviceID) && c.ServerURL == auth.ServerURL &&
 			c.Disconnect == auth.Disconnect && c.Routes[phone.DeviceID].Conflict == 0 &&
 			c.Allowed(phone.DeviceID)&(config.Local|config.Relay) == auth.Allowed(phone.DeviceID)&(config.Local|config.Relay)
 	}
@@ -158,22 +202,41 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 		files := &pullFiles{root: p.root, cache: p.cache, dir: receiveDir(p.root, auth)}
 		defer files.cleanup()
 		until := time.Now().Add(time.Second)
+		trace.Step("selection", "bound", until, false)
 		selected := phone
+		hadEndpoint := phone.LANFound && len(phone.LANAddrs) != 0
 		var err error
 		if !relayOnly {
 			selected, err = p.refreshSource(ctx, auth, phone, until)
 		}
 		if err != nil {
+			trace.Step("discovery", "rejected", until, true)
 			p.finish(ctx, id, store, peers, phone, phoneclip.Result{}, err, files)
 			return
 		}
 		phone := selected
-		result, err := phoneclip.PullLive(ctx, store.Network, auth, phone, phoneclip.LiveOptions{
+		options := phoneclip.LiveOptions{
+			Trace: trace,
+			ProgressState: func(state string) {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if ctx.Err() != nil || p.state.ID != id || p.cancel == nil || p.hot != owner {
+					return
+				}
+				p.state.Progress = pullProgressMessage(state)
+				if owner != nil {
+					select {
+					case owner.progress <- struct{}{}:
+					default:
+					}
+				}
+			},
 			ProbeDeadline: until,
 			RelayOnly:     relayOnly,
 			Stage:         files.stage,
 			Waiting: func() error {
 				if p.writer.Sequence() != rev {
+					trace.Step("waiting", "clipboard_changed", time.Time{}, true)
 					return clipboard.ErrClipboardChanged
 				}
 				return nil
@@ -181,6 +244,11 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 			BeforeRead: func() error {
 				now := store.Network()
 				peer, ok := explicitPhone(now, peers(), phone.DeviceID)
+				if ok && phone.LANOnly && phone.LANFound && peer.LANCertFP == "" && !peer.LANFound && !peer.Online {
+					// The visible book keeps identity but drops volatile LAN hints.
+					// Keep the already verified pin, never a replacement address.
+					peer.LANCertFP = phone.LANCertFP
+				}
 				if !ok || !samePullPeer(peer, phone) || ctx.Err() != nil || !now.SameRoutePeer(auth, phone.DeviceID) || !pullPinMatches(now, phone) ||
 					relayOnly && (peer.LANOnly || p.serverOnline == nil || !p.serverOnline()) {
 					return errSendChanged
@@ -195,11 +263,29 @@ func (p *desktopPhonePull) start(ctx context.Context, store *config.Store, peers
 				}
 				return nil
 			},
-		})
+		}
+		trace.Step("discovery", "ready", until, false)
+		result, err := phoneclip.PullLive(ctx, store.Network, auth, phone, options)
+		// Only a failed ping can trigger rediscovery. No GET, confirmation or
+		// relay request is ever repeated, and the original probe deadline holds.
+		if errors.Is(err, phoneclip.ErrUnreachable) && !relayOnly && hadEndpoint &&
+			p.discover != nil && auth.Routes[phone.DeviceID].Address == "" && auth.Allowed(phone.DeviceID)&config.Local != 0 &&
+			ctx.Err() == nil && time.Until(until) > 650*time.Millisecond {
+			stale := phone
+			stale.LANFound, stale.LANAddrs = false, nil
+			fresh, failure := p.refreshSource(ctx, auth, stale, until)
+			if failure != nil {
+				err = failure
+			} else if fresh.LANFound && len(fresh.LANAddrs) != 0 && samePullPeer(phone, fresh) {
+				trace.Step("rediscovery", "same_peer", until, false)
+				phone = fresh
+				result, err = phoneclip.PullLive(ctx, store.Network, auth, phone, options)
+			}
+		}
 		if errors.Is(err, phoneclip.ErrUnreachable) && ctx.Err() == nil {
 			if p.writer.Sequence() != rev {
 				err = clipboard.ErrClipboardChanged
-			} else if (q.State == "default" || q.State == "sole") && !q.Flag && p.offerPullRelay(ctx, id, store, auth, phone, peers) {
+			} else if (owner != nil || q.State == "default" || q.State == "sole") && !q.Flag && p.offerPullRelay(ctx, id, store, auth, phone, peers) {
 				return
 			} else if p.unreachable(ctx, id, store, auth, peers, phone, q.State == "default") {
 				return
@@ -223,22 +309,30 @@ func (p *desktopPhonePull) changed(c config.Config) {
 		p.cancel()
 		p.cancel, p.valid = nil, nil
 		p.state.Message = "设备或会话已变化，请重新拉取"
+		p.trace.Step("session", "revoked", time.Time{}, true)
+		p.signalShortcut()
 	}
 }
 
-// Zero is reserved for the host closing the window. An old UI cancellation
-// must not cancel a subsequent request, even if it targets the same phone.
+// The pipe owns only the WebView session. A tray request survives EOF.
+func (p *desktopPhonePull) closeWindow() { p.stop(0) }
+
 func (p *desktopPhonePull) stop(id int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.hot != nil && id == 0 {
+		return
+	}
 	if p.state.Choice != nil && (id == 0 || id == p.state.ID) {
 		p.state.Choice = nil
 		p.state.Message = "已取消拉取"
 	}
 	if p.cancel != nil && (id == 0 || id == p.state.ID) {
+		p.trace.Step("session", "cancelled", time.Time{}, true)
 		p.cancel()
 		p.cancel, p.valid = nil, nil
 		p.state.Message = "已取消拉取"
+		p.signalShortcut()
 	}
 }
 
@@ -267,6 +361,7 @@ func (p *desktopPhonePull) finish(ctx context.Context, id int64, store *config.S
 	if p.cancel == nil || id != p.state.ID {
 		return
 	}
+	defer p.signalShortcut()
 	defer p.cancel()
 	current := store.Network()
 	active := p.valid != nil && p.valid(current) && ctx.Err() == nil
@@ -277,11 +372,15 @@ func (p *desktopPhonePull) finish(ctx context.Context, id int64, store *config.S
 		if errors.Is(err, phoneclip.ErrUnsupported) && ok && samePullPeer(peer, phone) && active {
 			p.markUnsupported(current, phone)
 		}
+		p.trace.Step("receive", "failed", time.Time{}, true)
 		p.state.Message = err.Error()
 		if errors.Is(err, context.DeadlineExceeded) {
 			p.state.Message = "拉取超时，请检查来源设备和传输记录"
 		}
 		return
+	}
+	if ok && active && result.Via == config.Local && phone.LANFound && peer.LANCertFP == "" && !peer.LANFound && !peer.Online {
+		peer.LANCertFP = phone.LANCertFP
 	}
 	// LAN discovery drops its row after 15 seconds. A completed pinned file
 	// response survives an expired hint, but never a new identity or revocation.
@@ -301,6 +400,7 @@ func (p *desktopPhonePull) finish(ctx context.Context, id int64, store *config.S
 		peer = phone
 	}
 	if !ok || !samePullPeer(peer, phone) || (result.Via == config.Relay && peer.LANOnly) || !result.Valid(current) || !active {
+		p.trace.Step("publish", "identity_changed", time.Time{}, true)
 		p.state.Message = "设备或会话已变化，请重新拉取"
 		return
 	}
@@ -314,6 +414,7 @@ func (p *desktopPhonePull) finish(ctx context.Context, id int64, store *config.S
 		return
 	}
 	if p.writer.Sequence() != p.revision {
+		p.trace.Step("write", "clipboard_changed", time.Time{}, true)
 		p.state.Message = clipboard.ErrClipboardChanged.Error()
 		return
 	}
@@ -330,4 +431,13 @@ func (p *desktopPhonePull) finish(ctx context.Context, id int64, store *config.S
 	} else if err != nil {
 		p.state.Message = "写入本机剪贴板失败，请重试"
 	}
+	if err != nil {
+		p.trace.Step("write", "failed", time.Time{}, true)
+	} else {
+		p.trace.Step("write", "ok", time.Time{}, false)
+	}
+}
+
+func newPullTrace(peer string) *phoneclip.Trace {
+	return phoneclip.NewTrace(time.Now().UnixNano(), peer, func(line string) { log.Print(line) })
 }

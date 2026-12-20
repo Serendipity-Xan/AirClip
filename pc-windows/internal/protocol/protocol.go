@@ -54,16 +54,18 @@ func LocalPlatform() string {
 
 // DeviceInfo matches PROTOCOL.md section 3.1.
 type DeviceInfo struct {
-	DeviceID    string   `json:"device_id"`
-	Name        string   `json:"name"`
-	Platform    string   `json:"platform"`
-	Online      bool     `json:"online"`
-	LANAddrs    []string `json:"lan_addrs"`
-	LANCertFP   string   `json:"lan_cert_fp"`
-	LastSeen    int64    `json:"last_seen"`
-	LANFound    bool     `json:"-"` // Local observation, not a transport grant.
-	LANChecking bool     `json:"-"` // Local UI only, never sent on the wire.
-	LANOnly     bool     `json:"-"` // Never use P2P, relay or offline storage for this send.
+	DeviceID     string        `json:"device_id"`
+	Name         string        `json:"name"`
+	Platform     string        `json:"platform"`
+	Online       bool          `json:"online"`
+	LANAddrs     []string      `json:"lan_addrs"`
+	LANCertFP    string        `json:"lan_cert_fp"`
+	LastSeen     int64         `json:"last_seen"`
+	LANFound     bool          `json:"-"` // Local observation, not a transport grant.
+	LANChecking  bool          `json:"-"` // Local UI only, never sent on the wire.
+	LANDiscovery time.Duration `json:"-"` // Time to first signed UDP response.
+	PublicKnown  bool          `json:"-"` // Explicit online field in the current server roster.
+	LANOnly      bool          `json:"-"` // Never use P2P, relay or offline storage for this send.
 }
 
 func (d DeviceInfo) Hint() string { return IDHint(d.DeviceID) }

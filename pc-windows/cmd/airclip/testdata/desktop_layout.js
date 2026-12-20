@@ -36,7 +36,9 @@
     Route: ['p2p', 'offline', 'lan', 'lan', 'relay', 'stream', 'stream', 'p2p'][i % 8],
     Fallback: i === 13 ? 'P2P 连接超时，已切换到公网中转' : '',
   }));
-  let rect, targetID, captionDark;
+  let rect, targetID, captionDark, preview = false;
+  snapshot.dropPosition = {edge:'top',percent:50};
+  snapshot.sendGroup = 7;
   window.airclip = async (key, q) => {
     check(key === 'test', 'unexpected bridge key');
     switch (q.action) {
@@ -45,10 +47,18 @@
       case 'rect': rect = q.rect; targetID = q.id; return;
       case 'theme': captionDark = q.flag; return;
       case 'system': return {autostart: true, sendTo: true};
+      case 'dropPreview':
+        if (q.state === 'begin') preview = true;
+        else if (q.state === 'end') preview = false;
+        else {
+          check(preview, 'preview command outside editor');
+          if (q.state !== 'save') snapshot.dropPosition = {edge:q.value,percent:q.mask};
+        }
+        return structuredClone(snapshot.dropPosition);
       case 'vps': return {mb: 1024, hours: 24};
       case 'pending': return [{id: 'demo', name: '资料归档.zip', expires: Math.floor(start / 1000) + 86400}, {id:'busy', name:'正在接收.zip', inFlight:true}];
       case 'default': snapshot.target = q.id; return;
-      case 'appearance': snapshot.theme = q.value; return;
+      case 'appearance': if (q.value) snapshot.theme = q.value; return;
       case 'focus': return;
       default: issue(`unexpected action ${q.action}`);
     }
@@ -124,24 +134,37 @@
       document.activeElement.dispatchEvent(e);
       check(e.defaultPrevented, 'Escape was ignored');
     };
+    let rejectRemoval = false;
     window.airclip = async (key, q) => {
       check(key === 'test', 'unexpected bridge key');
-      if (['picker','push','device','default','resolve','control','revoke','appearance'].includes(q.action)) {
+      if (['picker','push','device','default','resolve','control','revoke','appearance','dismissReceived'].includes(q.action)) {
         calls.push(structuredClone(q));
       }
       switch (q.action) {
         case 'pullPhone': calls.push(structuredClone(q)); return q.state === 'multi' ? 30 : 31;
         case 'cancelPhone': calls.push(structuredClone(q)); snapshot.phonePull = {ID:q.version, Message:'已取消拉取'}; return;
         case 'picker': case 'push': return;
-        case 'device': pad.mask = q.mask; pad.conflict = 0; return;
-        case 'resolve': snapshot.tasks = snapshot.tasks.filter(t => t.ID !== q.id); return;
+        case 'device':
+          if (q.state === 'sync') { pad.mask = q.mask; pad.conflict = 0; }
+          return;
+        case 'review': return {count:history.length, failed:snapshot.tasks.filter(t => t.FailureID).length, received:snapshot.lanReceived?.length || 0, token:'reviewed'};
+        case 'dismissReceived':
+          if (rejectRemoval) throw Error('保存接收记录失败');
+          snapshot.lanReceived = snapshot.lanReceived.filter(r => r.Key !== q.id || r.Revision !== q.value);
+          return;
+        case 'clear':
+          calls.push(structuredClone(q));
+          snapshot.tasks = snapshot.tasks.filter(t => !t.FailureID);
+          snapshot.lanReceived = [];
+          return;
+        case 'resolve': snapshot.tasks = snapshot.tasks.filter(t => t.FailureID !== q.value); return;
         case 'control':
           for (const t of snapshot.tasks) if (q.ids.includes(t.ID)) t.State = q.state;
           snapshot.tasks = snapshot.tasks.filter(t => t.State !== 'cancelled');
           return;
         case 'revoke': return [];
         case 'appearance':
-          snapshot.theme = q.value;
+          if (q.value) snapshot.theme = q.value;
           if (q.state) snapshot.accent = q.state;
           return;
         default: return host(key, q);
@@ -152,11 +175,15 @@
       Object.assign(snapshot, {devices: [{...phone, name: '测试手机'}, pad], online: true, target: phone.id, accent: 'indigo'});
       await poll();
       show(0);
-      await click('peer1', {action: 'default', id: pad.id});
+      await click('peer1');
+      check(snapshot.target === phone.id, 'opening details changed the default');
+      await click('setTarget', {action: 'default', id: pad.id});
       await click('target');
       find('dialog #target').value = phone.id;
       await click('confirm', {action: 'default', id: phone.id});
-      await click('peer1', {action: 'default', id: pad.id});
+      await click('peer1');
+      check(snapshot.target === phone.id, 'opening details changed the default');
+      await click('setTarget', {action: 'default', id: pad.id});
       find('#drop').scrollIntoView({block: 'center'});
       await settle();
       verifyDrop(true);
@@ -173,7 +200,7 @@
       snapshot.phonePull = {ID:30, Choice:{ID:phone.id, Platform:phone.platform, Group:7, PeerVersion:2,
         Server:snapshot.server, Disconnect:false, Mask:7}};
       await poll();
-      check(!find('#wanPull').checked && find('dialog').innerText.includes('前台'), 'Android prompt or consent missing');
+      check(!find('#wanPull').checked && find('dialog').innerText.includes('前台') && find('dialog').innerText.includes('弹框中同意') && !find('dialog').innerText.includes('通知') && find('.pull-source h3'), 'Android prompt or consent missing');
       await click('confirm', {action:'pullPhone', id:phone.id, version:7, peerVersion:2, value:snapshot.server, flag:false});
       check(snapshot.target === pad.id, 'changed send target during pull');
       await click('cancelPhone', {action:'cancelPhone', version:31});
@@ -194,16 +221,85 @@
       check(mask() === 2, 'remote preset');
       await click('confirm', {action: 'device', state: 'sync', id: pad.id, mask: 2});
       check(!find('dialog[open]') && s.devices[1].mask === 2, 'channel choice not applied');
+      pad.conflict = 3;
+      const server = snapshot.server;
+      snapshot.server = '';
+      await poll();
+      await click('device1');
+      check(!mask() && find('#opt1').disabled && find('#opt2').disabled && find('dialog [data-action="network"]') &&
+        find('dialog [data-action="useRemote"]').disabled && find('dialog [data-action="useLocal"]').disabled, 'public preset enabled without server');
+      find('#alias').value = '备注';
+      await click('confirm', {action:'device', state:'local', alias:'备注', mask:0});
+      check(pad.conflict === 3 && pad.mask === 2, 'alias resolved suspended conflict');
+      snapshot.server = 'https://clip.example.invalid:65536/';
+      snapshot.serverInvalid = true;
+      await poll();
+      await click('device1');
+      check(!mask() && find('#opt1').disabled && find('#opt2').disabled && find('#routeStatus').textContent.includes('地址无效') &&
+        find('dialog [data-action="network"]').textContent.includes('修改'), 'invalid legacy server permitted or hidden');
+      await click('close');
+      delete snapshot.serverInvalid;
+      snapshot.server = server;
+      snapshot.online = false;
+      await poll();
+      await click('device1');
+      check(mask() === 2 && !find('#opt1').disabled && find('#routeStatus').textContent.includes('暂不可用'), 'temporary disconnect discarded preferences');
+      snapshot.disconnect = true;
+      await poll();
+      check(find('#opt1').disabled && find('dialog [data-action="confirm"]').disabled, 'stale editor still active');
+      await click('close');
+      Object.assign(snapshot, {disconnect:false, online:true});
+      pad.conflict = 0;
+      await poll();
 
       scene = 'dismiss and retry';
-      snapshot.tasks = [job('stopped', {State: 'failed'}), job('interrupted', {State: 'failed', Retryable: true})];
+      snapshot.tasks = [job('stopped', {State: 'failed', FailureID:'first'}), job('interrupted', {State: 'failed', FailureID:'second', Retryable: true})];
       await poll();
       show(1, 0);
-      await click('dismiss');
-      await click('confirm', {action: 'resolve', state: 'dismiss', id: 'stopped'});
+      await click('dismiss', {action: 'resolve', state: 'dismiss', id: 'stopped', value:'first'});
+      check(!find('dialog[open]'), 'single failure required confirmation');
       check(!find('[data-job="stopped"]'), 'dismissed task still visible');
-      await click('retry', {action: 'resolve', state: 'retry', id: 'interrupted'});
+      await click('retry', {action: 'resolve', state: 'retry', id: 'interrupted', value:'second'});
       check(!find('[data-job="interrupted"]'), 'retried task still visible');
+
+      scene = 'pending LAN receipt removal';
+      const receipts = ['a','b'].map(c => ({Key:c.repeat(12), Revision:c.repeat(32), Total:1, Saved:0, Pending:1, Cancelled:false, Unconfirmed:false}));
+      snapshot.lanReceived = receipts;
+      await poll();
+      const remove = r => click('dismissReceived',{action:'dismissReceived',id:r.Key,value:r.Revision});
+      const receiptButtons = () => document.querySelectorAll('[data-action="dismissReceived"]');
+      await shot('23-lan-receipts-live', 1, '已保存 0 · 待确认 1');
+      check(receiptButtons().length === 2 && !find('[data-action="all"]'), 'missing receipt removal or selectable receipt');
+      rejectRemoval = true;
+      await remove(receipts[0]);
+      check(!find('dialog[open]') && receiptButtons().length === 2 && find('#toast').textContent === '保存接收记录失败', 'failed removal lost receipt or feedback');
+      rejectRemoval = false;
+      await remove(receipts[0]);
+      check(!find('dialog[open]') && receiptButtons().length === 1 && receiptButtons()[0].dataset.received === receipts[1].Key, 'wrong live receipt removed');
+      await click('tab2');
+      await remove(receipts[1]);
+      check(!find('dialog[open]') && !receiptButtons().length, 'received tab removal did not finish');
+      snapshot.lanReceived = receipts;
+      await poll();
+      await click('clear');
+      check(find('dialog[open]')?.innerText.includes('2 条局域网接收记录') && !find('dialog').innerText.includes('放弃'), 'incorrect receipt-only confirmation');
+      await shot('24-lan-receipts-clear', 1, '局域网接收记录');
+      await click('confirm', {action:'clear',token:'reviewed'});
+      check(!find('dialog[open]') && !receiptButtons().length && find('#toast').textContent.includes('2 条局域网接收记录'), 'receipt-only clear failed');
+      await click('tab0');
+
+      scene = 'global history clearance';
+      snapshot.tasks = [job('retrying', {State: 'failed'}), job('another', {State:'failed', FailureID:'third', Retryable:true})];
+      await poll();
+      check(!find('[data-job="retrying"]'), 'retrying job still removable');
+      await click('clear');
+      const warning = find('dialog[open]').innerText;
+      check(warning.includes('1 个失败任务') && warning.includes('放弃') && warning.includes('保留已接收文件'), 'missing cleanup scope');
+      await click('close');
+      check(snapshot.tasks.length === 2, 'cancel removed failures');
+      await click('clear');
+      await click('confirm', {action: 'clear', token:'reviewed'});
+      check(!find('dialog[open]') && !find('[data-job="another"]'), 'global clear did not finish');
 
       scene = 'batch and individual controls';
       snapshot.tasks = [job('a:0',{Total: 3}), job('a:1'), job('a:2',{State: 'done'}), job('b:0')];
@@ -254,7 +350,7 @@
       check(!captionDark && find('html.light'), 'light theme not applied');
       const accent = () => document.documentElement.style.getPropertyValue('--accent');
       const initial = accent();
-      await click('accent-teal', {action: 'appearance', value: 'light', state: 'teal'});
+      await click('accent-teal', {action: 'appearance', value: '', state: 'teal'});
       check(accent() !== initial, 'unchanged accent');
       await click('theme-dark', {action: 'appearance', value: 'dark', state: ''});
       check(captionDark && !find('html.light') && find('[data-action="accent-teal"][aria-pressed="true"]'), 'theme lost accent');
@@ -301,11 +397,15 @@
     await shot('07-devices', 2, phone.name);
     show(3);
     await shot('08-settings', 3);
-    for (const sub of ['connection','performance','shortcuts','general','appearance','about']) {
-      await openSettings(sub);
-      if (sub === 'performance') await readVps();
-      await shot('09-' + sub, 3);
-      if (sub === 'connection') {
+    const categories = ['devices','network','clipboard','dropPosition','shortcuts','storage','appearance','about'];
+    check(document.querySelectorAll('#body [data-action^="pref-"]').length === categories.length, 'settings index categories');
+    for (const sub of categories) {
+      const entry = find(`[data-action="pref-${sub}"]`);
+      check(entry?.querySelector('small')?.textContent, 'missing category summary ' + sub);
+      entry.click();
+      if (sub === 'network') await readVps();
+      await shot('09-' + sub.toLowerCase(), 3, settingTitles[sub]);
+      if (sub === 'network') {
         const endpoint = find('#endpoint');
         check(find('#secret').type === 'password' && !find('#secret').value, 'shared key fetched without user action');
         endpoint.focus();
@@ -315,8 +415,7 @@
         check(document.activeElement === endpoint && endpoint.value === 'https://draft.invalid', 'network draft lost');
         snapshot.online = true;
         await poll();
-      }
-      if (sub === 'performance') {
+        check(document.querySelectorAll('[data-toggle="disconnect"]').length === 1 && !find('#offlineOnly'), 'duplicate disconnect');
         check(find('#hours').value === '24' && find('#mb').value === '1024', 'server settings not loaded');
         const hours = find('#hours');
         hours.focus();
@@ -327,10 +426,23 @@
         phone.pending = false;
         await poll();
         find('main').scrollTop = find('main').scrollHeight;
-        await shot('09-performance-bottom', 3, '保存到本机');
+        await shot('09-network-bottom', 3, '保存到本机');
         check(find('[data-action="saveThreads"]').getBoundingClientRect().bottom <= innerHeight, 'thread control unreachable');
       }
-      await openSettings('');
+      if (sub === 'dropPosition') {
+        check(preview && find('header [aria-label="返回设置"]'), 'drop preview navigation');
+        const slider = find('#dropPercent');
+        slider.value = '72';
+        slider.dispatchEvent(new Event('input'));
+        await poll();
+        check(find('#dropPercent') === slider && slider.value === '72', 'drop slider lost on snapshot');
+        find('[data-edge="left"]').click();
+        check(slider.value === '50', 'drop edge not centered');
+        const back = new KeyboardEvent('keydown', {key:'ArrowLeft',altKey:true,bubbles:true,cancelable:true});
+        slider.dispatchEvent(back);
+        check(back.defaultPrevented && !preview, 'Alt+Left did not end preview');
+      } else openSettings('');
+      check(document.activeElement.matches(`[data-action="pref-${sub}"]`), 'wrong return focus ' + sub);
     }
     show(0);
     await resize(1360, 820);
@@ -373,12 +485,19 @@
     const pos = main.scrollTop;
     await poll();
     check(main.scrollTop === pos, 'lost settings scroll position');
+    await openSettings('dropPosition');
+    await shot('19-narrow-drop', 3, '位置与实时预览');
+    const back = new KeyboardEvent('keydown', {key:'Escape', bubbles:true,cancelable:true});
+    document.activeElement.dispatchEvent(back);
+    check(back.defaultPrevented && !preview && document.activeElement.matches('[data-action="pref-dropPosition"]'), 'Escape did not return to floating window setting');
+    await settle();
+    check(Math.abs(main.scrollTop-pos) <= 1, 'lost scroll on preview exit');
     await openSettings('appearance');
     await shot('19-narrow-appearance', 3);
     await openSettings('');
     await settle();
     check(Math.abs(main.scrollTop - pos) <= 1, 'settings return did not restore scroll');
-    snapshot.tasks = [{...snapshot.tasks[0], State: 'failed', Note: '连接已断开', Retryable: true}];
+    snapshot.tasks = [{...snapshot.tasks[0], State: 'failed', FailureID:'screenshot-failure', Note: '连接已断开', Retryable: true}];
     await poll();
     show(1, 0);
     await shot('20-failure', 1, '连接已断开');

@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -48,7 +49,7 @@ func (c Config) Allowed(peer string) int {
 			m = Local
 		}
 	}
-	if c.Disconnect || c.ServerURL == "" {
+	if c.NetworkConfig().ServerURL == "" {
 		m &= Local
 	}
 	return m
@@ -67,7 +68,9 @@ var incoming = struct {
 }{accepted: map[batchKey]time.Time{}}
 
 func (c Config) Accept(peer, batch string, total, via int) bool {
-	if c.Disconnect && via != Local {
+	// An old Windows session must not keep admitting a public batch after
+	// its server was cleared. The saved policy can still be synced over LAN.
+	if via != Local && (c.Disconnect || runtime.GOOS == "windows" && !ValidServerURL(c.ServerURL)) {
 		return false
 	}
 	m := c.Routes[peer].Effective()
@@ -82,6 +85,12 @@ func (c Config) Accept(peer, batch string, total, via int) bool {
 	for k, t := range incoming.accepted {
 		if now.Sub(t) > 24*time.Hour {
 			delete(incoming.accepted, k)
+			continue
+		}
+		// A new group can start with a more permissive default policy. It
+		// still cannot resume a batch admitted by an earlier generation.
+		if k.device == key.device && k.peer == key.peer && k.batch == key.batch && k.generation != key.generation {
+			return false
 		}
 	}
 	if _, exists := incoming.accepted[key]; exists {
@@ -93,11 +102,7 @@ func (c Config) Accept(peer, batch string, total, via int) bool {
 	return ok
 }
 func (s *Store) Network() Config {
-	c := s.Get()
-	if c.Disconnect {
-		c.ServerURL = ""
-	}
-	return c
+	return s.Get().NetworkConfig()
 }
 
 // The server's original routes.a/b are string device IDs. Only policies.a/b
@@ -107,6 +112,8 @@ type routeMeta struct {
 	Mask     int    `json:"mask"`
 	Waiting  string `json:"waiting"`
 }
+
+var ErrRouteNetwork = errors.New("无法连接通道同步服务，请检查网络和服务器地址")
 
 func (s *Store) SyncRoutes(ctx context.Context) error {
 	return s.syncRoutes(ctx, s.Network())
@@ -154,12 +161,13 @@ func (s *Store) syncRoutes(ctx context.Context, c Config) error {
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := directhttp.Client.Do(req)
+	directhttp.Observe(ctx, resp, err)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		// A URL error can include the full configured endpoint.
-		return errors.New("无法连接通道同步服务，请检查网络和服务器地址")
+		return ErrRouteNetwork
 	}
 	defer resp.Body.Close()
 	var answer struct {

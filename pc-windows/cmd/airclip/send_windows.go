@@ -31,9 +31,11 @@ var (
 type sendOffer struct {
 	ID, DisplayID, Target, Summary string
 	CanStore, CanWAN, Online       bool
+	Unknown                        bool
 	WANMask                        int
 	Seconds                        int // legacy wire field, always zero
-	Detail, Reason                 string
+	Detail                         string
+	platform                       string // Native icon only, never used for routing.
 }
 
 type windowsSends struct {
@@ -47,6 +49,7 @@ type windowsSends struct {
 	store          *config.Store
 	status         func() relay.Status
 	local          func() []protocol.DeviceInfo
+	lan            *windowsLANCache
 	discover       func(context.Context, config.Config) []protocol.DeviceInfo
 	stun           []string
 	loopback       bool
@@ -79,12 +82,16 @@ type sendSelection struct {
 	draftable    bool   // under q.mu, between admission and exclusive handoff
 	displayPhase string // non-actionable preparation only; guarded by q.mu
 
+	peerHint      string // display only, resolved alongside probe's roster
+	proof         sendProof
+	trace         *sendTrace
 	pin           string // authenticated identity frozen for this selection
 	first         *sendProbe
 	discovered    []protocol.DeviceInfo
 	promptDone    chan struct{}
 	closeOnce     sync.Once
 	uploadStarted chan struct{}
+	hasTasks      bool // set by the sender before routing, read after workers join
 	stop          context.CancelFunc
 	choice        chan int
 }
@@ -150,17 +157,15 @@ func (q *windowsSends) chooseRoute(id string, route int) error {
 	if w == nil || id == "" || w.offer.ID != id || w.expired() || route == explicitStorage && !w.offer.CanStore || route == explicitWAN && !w.offer.CanWAN || route != 0 && route != explicitStorage && route != explicitWAN {
 		return errSendChanged
 	}
-	st := q.status()
 	if route != 0 && !w.valid(q.store.Network()) {
 		q.pending = nil
 		w.stop()
 		return errSendChanged
 	}
-	if route != 0 && (!knownSendPeer(st, w.peer) || onlinePeer(st, w.peer) != (route == explicitWAN)) {
-		q.disableOfferLocked(w, errSendUnknown)
-		return errSendChanged
-	}
+	// Consume only the displayed intent. The transfer goroutine owns all
+	// revalidation, including a peer going online between press and release.
 	q.pending = nil
+	w.closePrompt()
 	if route == 0 {
 		w.draftable = false
 		w.displayPhase = ""
@@ -179,9 +184,7 @@ func knownSendPeer(st relay.Status, id string) bool {
 // Revocation is permanent, including a server or route change followed by
 // restoration before a probe or permit request returns.
 func (q *windowsSends) changed(c config.Config) {
-	if c.Disconnect {
-		c.ServerURL = ""
-	}
+	c = c.NetworkConfig()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.ledger.changed(c)
@@ -203,7 +206,10 @@ func (q *windowsSends) begin(w *sendSelection) error {
 		return errExiting
 	}
 	c := q.store.Network()
-	if c.Routes[w.peer].Conflict != 0 || c.Allowed(w.peer) == 0 {
+	if c.Routes[w.peer].Conflict != 0 || q.lan.conflicted(c, w.peer) {
+		return errSendIdentity
+	}
+	if c.Allowed(w.peer) == 0 {
 		return errSendPermission
 	}
 	if !w.valid(c) {
@@ -267,21 +273,40 @@ func (q *windowsSends) begin(w *sendSelection) error {
 
 // A change in meaning always rotates the decision ID, even for the same peer.
 func (q *windowsSends) publish(w *sendSelection, p protocol.DeviceInfo, canStore bool) {
+	q.publishOption(w, p, canStore, false)
+}
+
+func (q *windowsSends) publishOption(w *sendSelection, p protocol.DeviceInfo, canStore, unknown bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.pending != w || w.expired() {
 		return
 	}
-	target := p.DisplayName() + " · " + protocol.IDHint(w.peer)
+	// Preserve the complete label for DPI-aware ellipsis. Other surfaces still
+	// receive the combined target and short ID.
+	hint := w.peerHint
+	if hint == "" {
+		hint = protocol.IDHint(w.peer)
+	}
+	target := channelName(p.DisplayName()) + " · " + hint
+	platform := p.Platform
+	if platform == "" {
+		platform = w.auth.WindowsPeers[w.peer].Platform
+	}
 	wan := w.auth.Allowed(w.peer) & (config.Direct | config.Relay)
 	canStore = canStore && !p.Online && wan&config.Relay != 0
 	if !canStore && (!p.Online || wan == 0) {
 		return
 	}
-	if w.offer.ID == "" || w.offer.Reason != "" || w.offer.Online != p.Online || w.offer.CanStore != canStore || w.offer.Target != target {
+	if w.offer.ID == "" || w.offer.Unknown != unknown || w.offer.Online != p.Online || w.offer.CanStore != canStore || w.offer.Target != target || w.offer.platform != platform {
 		q.seq++
-		w.offer = sendOffer{ID: strconv.FormatUint(q.seq, 10), DisplayID: w.displayID, Target: target, Summary: w.summary(), Detail: w.detail(), CanStore: canStore, Online: p.Online, CanWAN: p.Online, WANMask: wan}
+		w.offer = sendOffer{ID: strconv.FormatUint(q.seq, 10), DisplayID: w.displayID, Target: target, platform: platform, Summary: w.summary(), Detail: w.detail(), CanStore: canStore, Unknown: unknown, Online: p.Online, CanWAN: p.Online, WANMask: wan}
 	}
+}
+
+func (w *sendSelection) matchesPin(fp string) bool {
+	saved := w.auth.Routes[w.peer].Fingerprint
+	return fp == "" || (saved == "" || strings.EqualFold(saved, fp)) && (w.pin == "" || strings.EqualFold(w.pin, fp))
 }
 
 // A stale signed discovery entry is only a probe hint. Never hand a failed
@@ -304,12 +329,16 @@ func (q *windowsSends) probe(ctx context.Context, w *sendSelection) (protocol.De
 		local = append(slices.Clone(q.local()), local...)
 	}
 	w.discovered = local
+	if q.lan.conflicted(c, w.peer) {
+		return protocol.DeviceInfo{}, 0
+	}
 	if mask&config.Local == 0 {
 		local = nil
 	}
 	st := q.status()
 	p := protocol.DeviceInfo{DeviceID: w.peer, Name: c.Routes[w.peer].Name}
-	for _, d := range peerList(c, st.Devices, local, true) {
+	candidates := peerList(c, st.Devices, local, true)
+	for _, d := range candidates {
 		if d.DeviceID == w.peer {
 			p = d
 			break
@@ -318,13 +347,17 @@ func (q *windowsSends) probe(ctx context.Context, w *sendSelection) (protocol.De
 	if alias := c.Aliases[w.peer]; alias != "" {
 		p.Name = alias
 	}
+	w.peerHint = confirmationHint(p, candidates, c.Aliases)
 	p.Online = p.Online && st.Connected && c.ServerURL != "" && !c.Disconnect
 	p.LANOnly = false
+	if !w.matchesPin(p.LANCertFP) {
+		return protocol.DeviceInfo{}, 0
+	}
+	if w.pin == "" {
+		w.pin = p.LANCertFP
+	}
 	if mask&config.Local != 0 {
 		r := c.Routes[w.peer]
-		if r.Fingerprint != "" && p.LANCertFP != "" && !strings.EqualFold(r.Fingerprint, p.LANCertFP) {
-			return protocol.DeviceInfo{}, 0
-		}
 		if r.Address != "" {
 			p.LANAddrs = append(slices.Clone(p.LANAddrs), r.Address)
 			p.LANCertFP = r.Fingerprint
@@ -332,17 +365,15 @@ func (q *windowsSends) probe(ctx context.Context, w *sendSelection) (protocol.De
 		if ctx.Err() != nil || !w.valid(q.store.Network()) {
 			return p, 0
 		}
-		if w.pin != "" && p.LANCertFP != "" && !strings.EqualFold(w.pin, p.LANCertFP) {
-			return protocol.DeviceInfo{}, 0
-		}
-		if w.pin == "" && p.LANCertFP != "" {
-			w.pin = p.LANCertFP
-		}
 		p.LANOnly = true
 		if !w.valid(q.store.Network()) || ctx.Err() != nil || p.DeviceID != w.peer {
 			return protocol.DeviceInfo{}, 0
 		}
-		if sender.New(func() config.Config { return c }).RecheckLAN(ctx, p) != "" && ctx.Err() == nil && w.valid(q.store.Network()) {
+		addr := sender.New(func() config.Config { return c }).RecheckLAN(ctx, p)
+		if q.lan.conflicted(c, w.peer) {
+			return protocol.DeviceInfo{}, 0
+		}
+		if addr != "" && ctx.Err() == nil && w.valid(q.store.Network()) {
 			return p, config.Local
 		}
 	}
@@ -388,21 +419,10 @@ func (q *windowsSends) waitRoute(ctx context.Context, w *sendSelection, p protoc
 		if choice == 0 {
 			return p, 0, context.Canceled
 		}
-		st := q.status()
-		if !knownSendPeer(st, w.peer) || onlinePeer(st, w.peer) != (choice == explicitWAN) {
-			return p, 0, errSendChanged
-		}
-		// A concurrent discovery may have been cancelled halfway through.
-		p.DeviceID = w.peer
-		p.LANOnly = false
-		p.Online = choice == explicitWAN
-		if p.Online {
-			if w.auth.Allowed(w.peer)&config.Direct != 0 {
-				return p, config.Direct, nil
-			}
-			return p, config.Relay, nil
-		}
-		return p, explicitStorage, nil
+		// A cancelled discovery may have no usable address. Preserve the
+		// intent until both LAN and the server have been checked again.
+		p.DeviceID, p.LANOnly = w.peer, false
+		return p, choice, nil
 	default:
 		if probe.Err() != nil {
 			return p, 0, errSendMerged
@@ -435,6 +455,9 @@ func (q *windowsSends) send(ctx context.Context, c config.Config, id string, con
 		var err error
 		id, err = q.selectSend(ctx, c, false, w)
 		if err != nil {
+			if errors.Is(err, errSendServer) {
+				newSendTrace(w.peer).record("selection", "push", time.Now(), err)
+			}
 			return sender.PushResult{}, err
 		}
 		w.peer = id
@@ -465,8 +488,19 @@ func (q *windowsSends) send(ctx context.Context, c config.Config, id string, con
 
 func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result sender.PushResult, retErr error) {
 	c, id := w.auth, w.peer
+	w.trace = newSendTrace(id)
+	defer func() {
+		w.trace.finishRoute(result, retErr)
+		w.trace.finish(retErr)
+	}()
 	w.notice = q.notices.begin(c, id, w.content, w.noticeID, w.draftID != "")
 	defer func() {
+		if retErr != nil && !silentSendEnd(retErr) && !w.hasTasks && w.displayID != "" &&
+			!errors.Is(retErr, errSendOffline) && !errors.Is(retErr, errDraftSaved) {
+			if w.notice == nil || w.notice.ref.valid(q.store.Network()) {
+				w.recordUnsent(retErr)
+			}
+		}
 		if errors.Is(retErr, errSendOffline) || errors.Is(retErr, errSendChanged) && !w.valid(q.store.Network()) {
 			// A revoked identity may no longer own a clickable notice.
 			q.noticeError(retErr)
@@ -516,21 +550,59 @@ func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result s
 		local, via := q.probe(attempt, w)
 		stop()
 		if local.DeviceID != id {
-			return sender.PushResult{}, errSendChanged
+			return sender.PushResult{}, errSendIdentity
 		}
 		if via == config.Local {
 			p, route = local, via
 		}
 	}
 	if route != config.Local {
-		if err = q.checkPublic(ctx, w, route != explicitStorage); err != nil {
+		p.Online, err = q.publicState(ctx, w, route)
+		if err != nil {
 			if ctx.Err() != nil {
 				return sender.PushResult{}, context.Cause(ctx)
 			}
 			return sender.PushResult{}, err
 		}
+		if route == explicitStorage && c.Allowed(id)&config.Local != 0 && q.local != nil {
+			// Only probe new local evidence that appeared during server I/O.
+			if w.newLANHint(q.local()) {
+				w.discovered = []protocol.DeviceInfo{}
+				attempt, stop := context.WithTimeout(ctx, time.Second)
+				local, via := q.probe(attempt, w)
+				stop()
+				if local.DeviceID != id {
+					return sender.PushResult{}, errSendIdentity
+				}
+				if via == config.Local {
+					p, route = local, via
+				}
+			}
+		}
+		if route != config.Local && p.Online {
+			route = w.onlineRoute()
+		} else if route == explicitWAN {
+			return sender.PushResult{}, errSendWentOffline
+		}
 	}
-	if ctx.Err() != nil || w.expired() || !w.valid(q.store.Network()) {
+	result, retErr = q.sendOnRoute(ctx, w, p, route)
+	if local, ok := retErr.(*recoveredLAN); ok && !w.hasTasks {
+		// No task, payload or control was started. Discard the unused grant.
+		if err := w.checkContent(); err != nil {
+			return sender.PushResult{}, err
+		}
+		return q.sendOnRoute(ctx, w, local.peer, config.Local)
+	}
+	return result, retErr
+}
+
+type recoveredLAN struct{ peer protocol.DeviceInfo }
+
+func (*recoveredLAN) Error() string { return "局域网连接已恢复" }
+
+func (q *windowsSends) sendOnRoute(ctx context.Context, w *sendSelection, p protocol.DeviceInfo, route int) (sender.PushResult, error) {
+	c, id := w.auth, w.peer
+	if ctx.Err() != nil || w.expired() || !w.valid(q.store.Network()) || q.lan.conflicted(c, id) {
 		return sender.PushResult{}, errSendChanged
 	}
 	stopWatching := w.watchStart(route)
@@ -538,7 +610,7 @@ func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result s
 	if route == config.Local && w.content.Kind == clipboard.ContentFiles && q.ledger != nil {
 		lan := lanSendOnly(func() config.Config {
 			now := q.store.Network()
-			if ctx.Err() != nil || !w.valid(now) {
+			if ctx.Err() != nil || !w.valid(now) || q.lan.conflicted(now, id) {
 				return config.Config{}
 			}
 			return now
@@ -580,18 +652,42 @@ func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result s
 		if q.restoring == w.draftID {
 			q.restoring = ""
 		}
+		w.draftID = "" // Already consumed even if LAN recovers before the first body.
 		q.mu.Unlock()
 	}
 	current := func() config.Config {
 		now := q.store.Network()
-		if ctx.Err() != nil || !w.valid(now) || !knownSendPeer(q.status(), id) {
+		_, presenceErr := q.rosterHint(w)
+		if presenceErr != nil {
+			w.trace.record("guard", "live_push", time.Now(), presenceErr)
+		}
+		if ctx.Err() != nil || !w.valid(now) || now.Routes[id].Pending() || presenceErr != nil || q.lan.conflicted(now, id) {
 			return config.Config{}
 		}
 		return now
 	}
-	storage := func() *sender.Sender {
-		s := sender.NewStorageSender(current, c, id)
-		s.EnableOnlineRelay()
+	if route != config.Local {
+		hint, err := q.activeHint(ctx, w)
+		if err != nil {
+			w.trace.record("guard", "before_route", time.Now(), err)
+			return sender.PushResult{}, err
+		}
+		if time.Since(w.proof.at) > sendPresenceFresh || hint != w.proof.hint {
+			choice := explicitWAN
+			if route == explicitStorage {
+				choice = explicitStorage
+			}
+			p.Online, err = q.publicState(ctx, w, choice)
+			if err != nil {
+				return sender.PushResult{}, err
+			}
+			if p.Online {
+				route = w.onlineRoute()
+			}
+		}
+	}
+	guardRelay := func(s *sender.Sender) *sender.Sender {
+		s.GuardRelayUpload(q.relayGuard(w), w.notice.markUnsent, w.trace.record, w.trace.bodyStarted)
 		return s
 	}
 	var client *sender.Sender
@@ -599,41 +695,55 @@ func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result s
 	case config.Local:
 		client = lanSendOnly(func() config.Config {
 			now := q.store.Network()
-			if !w.valid(now) || ctx.Err() != nil {
+			if !w.valid(now) || ctx.Err() != nil || q.lan.conflicted(now, id) {
 				return config.Config{}
 			}
 			return now
 		})
 	case config.Direct:
-		if !onlinePeer(q.status(), id) {
-			return sender.PushResult{}, errSendChanged
-		}
 		client = sender.NewDirectSender(q.store, c, id, q.stun, q.loopback)
+		client.P2PLogf = w.trace.directLogf
 		setup := q.setupTimeout
 		if setup <= 0 {
 			setup = sendWait
 		}
 		client.SetDirectSetupDeadline(time.Now().Add(setup))
-		if c.Allowed(id)&config.Relay != 0 {
+		if w.offer.WANMask&config.Relay != 0 {
 			client.UseOnlineFallback(func(prompt context.Context) *sender.Sender {
-				if prompt.Err() != nil || !onlinePeer(q.status(), id) {
+				if prompt.Err() != nil || q.checkPublic(prompt, w, true) != nil {
 					return nil
 				}
-				return sender.NewOnlineSender(current, c, id)
+				return guardRelay(sender.NewOnlineSender(current, c, id))
 			})
 		}
 	case config.Relay:
-		if !onlinePeer(q.status(), id) {
-			return sender.PushResult{}, errSendChanged
-		}
-		client = sender.NewOnlineSender(current, c, id)
+		client = guardRelay(sender.NewOnlineSender(current, c, id))
 	case explicitStorage:
-		if st := q.status(); !knownSendPeer(st, id) || onlinePeer(st, id) {
-			return sender.PushResult{}, errSendChanged
-		}
-		client = storage()
+		client = guardRelay(sender.NewStorageSender(current, c, id))
 	default:
 		return sender.PushResult{}, errSendChanged
+	}
+	if w.offer.CanStore && route != config.Local && route != config.Direct && c.Allowed(id)&config.Local != 0 && q.local != nil {
+		client.CheckBeforeRelayBatch(func(check context.Context) error {
+			if _, err := q.activeHint(check, w); err != nil {
+				w.trace.record("guard", "after_permit", time.Now(), err)
+				return err
+			}
+			if !w.newLANHint(q.local()) {
+				return nil
+			}
+			w.discovered = []protocol.DeviceInfo{}
+			attempt, stop := context.WithTimeout(check, time.Second)
+			defer stop()
+			local, via := q.probe(attempt, w)
+			if local.DeviceID != id {
+				return errSendIdentity
+			}
+			if via == config.Local {
+				return &recoveredLAN{local}
+			}
+			return nil
+		})
 	}
 	// Bind only to the actual tasks created by this sender, never a UI key.
 	w.observeUpload(client)
@@ -645,10 +755,29 @@ func (q *windowsSends) dispatch(ctx context.Context, w *sendSelection) (result s
 	case clipboard.ContentFiles:
 		return client.SendSelectedFiles(ctx, p, w.content.Files, protocol.SyncSourceShare, w.approved)
 	case clipboard.ContentText:
-		return client.SendText(ctx, p, w.content.Text, protocol.SyncSourceClipboard)
+		// A manual send must survive offline queue coalescing, even for identical text.
+		return client.SendText(ctx, p, w.content.Text, protocol.SyncSourceShare)
 	default:
 		return client.SendImageBytes(ctx, p, "", w.content.PNGBytes, protocol.SyncSourceClipboard)
 	}
+}
+
+func (w *sendSelection) newLANHint(local []protocol.DeviceInfo) bool {
+	for _, p := range local {
+		if p.DeviceID == w.peer && len(p.LANAddrs) > 0 {
+			return !slices.ContainsFunc(w.discovered, func(old protocol.DeviceInfo) bool {
+				return old.DeviceID == w.peer && old.LastSeen == p.LastSeen && old.LANCertFP == p.LANCertFP && slices.Equal(old.LANAddrs, p.LANAddrs)
+			})
+		}
+	}
+	return false
+}
+
+func (w *sendSelection) onlineRoute() int {
+	if w.offer.WANMask&config.Direct != 0 {
+		return config.Direct
+	}
+	return config.Relay
 }
 
 // A per-device route can override SendLANOnly. Removing the server from the

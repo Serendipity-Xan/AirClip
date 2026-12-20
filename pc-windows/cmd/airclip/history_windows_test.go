@@ -47,12 +47,18 @@ func TestKeepUnrelatedAndReplacedFiles(t *testing.T) {
 	h.received(receiver.DeliveryEvent{Paths: []string{own, changed}})
 	h = openHistory(root)
 	os.WriteFile(changed, []byte("changed by owner"), 0600)
-	var deleted []string
-	clear := func(p string) error { deleted = append(deleted, p); return nil }
-	if h.clear(999, clear) == nil || len(deleted) > 0 {
+	if h.clearLocked(999) == nil {
 		t.Fatal("stale confirmation")
 	}
-	if err := h.clear(0, clear); err != nil || len(deleted) != 1 || deleted[0] != own {
-		t.Fatal(err, deleted, keep)
+	if err := h.clearLocked(0); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{own: "original", changed: "changed by owner", keep: "original"} {
+		if b, err := os.ReadFile(p); err != nil || string(b) != want {
+			t.Fatalf("changed file %s: %v", p, err)
+		}
+	}
+	if rows, _ := openHistory(root).snapshot(); len(rows) != 0 {
+		t.Fatal("clear did not persist")
 	}
 }

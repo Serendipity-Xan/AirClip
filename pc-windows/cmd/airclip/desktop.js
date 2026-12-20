@@ -113,10 +113,19 @@ dark.onchange = appearance;
 
 function serverState() {
   if (!s.server) return "纯局域网";
+  if (s.serverInvalid) return "服务器地址无效";
   if (s.disconnect) return "已断开服务器";
   return s.online ? "服务器已连接" : "服务器未连接";
 }
 const visible = () => s.devices.filter((d) => !d.hidden);
+function peerHint(d, peers) {
+  const suffix = d.id.slice(-6);
+  return peers.some(p => p.id !== d.id && p.id.slice(-6) === suffix) ? d.id : suffix;
+}
+function homePeerName(d, peers) {
+  const name = nameOf(d);
+  return peers.some(p => p.id !== d.id && nameOf(p) === name) ? `${name} · ${peerHint(d, peers)}` : name;
+}
 function target() {
   const peers = visible();
   if (s.target) return peers.find((d) => d.id === s.target);
@@ -124,7 +133,7 @@ function target() {
 }
 function sendTarget() {
   const peerVersion = s.devices?.find(d => d.id === s.target)?.peerVersion || 0;
-  return { id: s.target || "", version: s.sendGroup, peerVersion, listVersion: s.listVersion, value: s.disconnect ? "" : s.server };
+  return { id: s.target || "", version: s.sendGroup, peerVersion, listVersion: s.listVersion, value: pullServer(s) };
 }
 // Authorization belongs exclusively to the independent native dialog.
 function waitingCard(d, draft = false) {
@@ -156,7 +165,7 @@ function targetOptions(current, allPeers = false) {
   const peers = visible().filter((d) => allPeers || d.available);
   return `<option value="">多台设备时询问</option>` +
     (current && !peers.some((d) => d.id === current) ? `<option selected value="${esc(current)}">未发现 · ${esc(current.slice(-6))}</option>` : "") +
-    peers.map((d) => `<option value="${esc(d.id)}" ${current === d.id ? "selected" : ""}>${esc(nameOf(d))} · ${esc(d.id.slice(-6))} · ${esc(d.presence)}</option>`).join("");
+    peers.map((d) => `<option value="${esc(d.id)}" ${current === d.id ? "selected" : ""}>${esc(nameOf(d))} · ${esc(peerHint(d, peers))} · ${esc(d.presence)}</option>`).join("");
 }
 let phoneRequest = 0, lastPullTicket = 0;
 function pullBlocked(d) {
@@ -170,11 +179,11 @@ function pullBlocked(d) {
 }
 function canPullWAN(d, state) {
   return /^android$/i.test(d.platform) && d.online && !!(d.mask & 4) &&
-    state.online && !state.disconnect && !!state.server && !pullBlocked(d);
+    state.online && publicRoutes(state) && !pullBlocked(d);
 }
 const pullPeers = () => visible().filter(d => d.id && d.id !== s.id);
 const pullDefault = peers => s.pullSource ? peers.find(d => d.id === s.pullSource) : peers.length === 1 ? peers[0] : undefined;
-const pullServer = snapshot => snapshot.disconnect ? '' : snapshot.server;
+function pullServer(snapshot) { return publicRoutes(snapshot) ? snapshot.server : ''; }
 const pullWAN = () => check('wanPull', '本次允许通过公网获取', false, '仅局域网不可用时使用在线中转，不会暂存');
 async function pullTicket(data) {
   if (phoneRequest) throw Error('正在拉取剪贴板，请稍候或取消本次拉取');
@@ -193,6 +202,10 @@ async function readPhone(d, snapshot, state, flag = false, ticket = 0) {
   if (await pullTicket({...peerCommand(d), value:pullServer(snapshot), state, listVersion:state === 'chosen' ? ticket : snapshot.listVersion, flag}))
     toast(`正在从 ${nameOf(d)} 拉取剪贴板`);
 }
+function pullSourceHeader(d) {
+  const hint = peerHint(d, visible());
+  return `<div class="row pull-source">${tile(deviceIcon(d), 'blue')}<div class="caption grow selectable"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3><p class="cut">Android · ${hint === d.id ? '' : '…'}${esc(hint)}</p></div></div>`;
+}
 function useSource(d, state, relayOnly = false) {
   const snapshot = s, ticket = lastPullTicket;
   if (relayOnly) {
@@ -200,14 +213,14 @@ function useSource(d, state, relayOnly = false) {
     const confirm = () => {
       if (dlg.open && submit === confirm) return readPhone(d, snapshot, state, true, ticket);
     };
-    return modal('本次通过公网获取？', `<p class="selectable">${esc(nameOf(d))} · ${esc(d.id)}</p><p>局域网无法连接。本次通过在线中转读取当前剪贴板，不会离线暂存。请保持安卓端在前台。</p>`, '允许本次在线中转', confirm);
+    return modal('本次通过公网获取？', `${pullSourceHeader(d)}<p>仅本次在线中转，不会暂存。手机在后台时，请在手机弹框中同意。若未显示，请解锁并打开手机 AirClip 确认。收到后将替换电脑剪贴板。</p>`, '允许本次在线中转', confirm);
   }
   if (pullBlocked(d)) return toast(pullBlocked(d));
   if ((state === 'chosen' || !(d.mask & 1)) && canPullWAN(d, snapshot)) {
     const confirm = () => {
       if (dlg.open && submit === confirm) return readPhone(d, snapshot, state, !!$('#wanPull')?.checked, ticket);
     };
-    return modal('拉取剪贴板', `<p class="selectable">${esc(nameOf(d))} · ${esc(d.id)}</p><p>请解锁安卓设备并保持 AirClip 在前台。拉取会替换本机剪贴板。</p>${pullWAN()}`, '拉取剪贴板', confirm);
+    return modal('拉取剪贴板', `${pullSourceHeader(d)}<p>手机已解锁且 AirClip 在前台获得焦点时直接响应。后台请在手机弹框中同意。若未显示，请解锁并打开手机 AirClip 确认。收到后将替换电脑剪贴板。</p>${pullWAN()}`, '拉取剪贴板', confirm);
   }
   return readPhone(d, snapshot, state, false, ticket);
 }
@@ -229,7 +242,7 @@ function chooseTarget() {
   modal("默认发送目标", `<select aria-label="目标设备" id="target">${targetOptions(s.target, true)}</select>
     <p>仅一台设备时直接发送；多台设备未设默认时，每次发送前选择。默认设备离线且有其他在线设备时，可临时改选。</p>`, "确定", async () => {
     const id = $("#target").value;
-    await call("default", { id, version: snapshot.sendGroup, peerVersion: snapshot.devices.find(d => d.id === id)?.peerVersion });
+    await call("default", { id, state:'check', value:snapshot.target || '', version: snapshot.sendGroup, peerVersion: snapshot.devices.find(d => d.id === id)?.peerVersion });
   });
 }
 function groups() {
@@ -242,28 +255,30 @@ function groups() {
   return [...batches.values()].filter((g) => g.some((t) => t.State !== "done"));
 }
 const needsAction = t => t.State === "failed";
-// These are read-only observations, not jobs. A missing receipt says nothing
-// about whether the sender dispatched the corresponding file.
+// Dismissing a summary only changes its visibility, never the transfer or receipt.
 let showAllReceived = false;
-function receiveSummaries() {
-  if (!Array.isArray(s.lanReceived)) return '';
-  const rows = s.lanReceived.filter(r => r && typeof r.Key === 'string' && /^[a-f0-9]{12}$/.test(r.Key) &&
+function receivedRows() {
+  if (!Array.isArray(s.lanReceived)) return [];
+  return s.lanReceived.filter(r => r && typeof r.Key === 'string' && /^[a-f0-9]{12}$/.test(r.Key) &&
+    typeof r.Revision === 'string' && /^[a-f0-9]{32}$/.test(r.Revision) &&
     [r.Total, r.Saved, r.Pending].every(n => Number.isSafeInteger(n) && n >= 0) &&
     r.Saved < r.Total && r.Saved + r.Pending > 0 && r.Saved + r.Pending <= r.Total &&
     typeof r.Cancelled === 'boolean' && typeof r.Unconfirmed === 'boolean').slice(0, 20);
+}
+function receiveSummaries() {
+  const rows = receivedRows();
   if (!rows.length) return '';
   const more = rows.length > 3 ? btn('toggleReceived', showAllReceived ? '收起' : `查看全部 ${rows.length} 批`, '', 'small') : '';
   const cards = rows.slice(0, showAllReceived ? rows.length : 3).map(r => {
     const unknown = r.Total - r.Saved - r.Pending;
     const state = r.Unconfirmed ? '取消未确认' : r.Cancelled ? '已取消' : '接收未完成';
-    const hint = r.Unconfirmed ? '请在发送设备核对取消结果，不要整批重发。' : r.Cancelled ?
-      (r.Pending ? '已保存的文件保留。待确认项仅可在发送设备核对。' : '已保存的文件保留，本批不再继续。') :
-      (r.Pending ? '请在发送设备核对结果，找到有效断点后再继续。' : '请在发送设备核对后继续未发送项。');
-    return `<div class="row">${tile('download', 'blue')}<div class="grow"><h3>接收批次 · ${esc(r.Key)}</h3>
-      <p>共 ${r.Total} 项 · 已保存 ${r.Saved} · 待确认 ${r.Pending}${unknown ? ` · 无记录 ${unknown}` : ''}</p>
-      <p>${hint}</p></div>${pill(state, r.Cancelled && !r.Unconfirmed ? '' : 'warn')}</div>`;
+    return `<div class="row">${tile('download', 'blue')}<div class="grow">
+      <div class="actions"><h3>接收批次 · ${r.Key}</h3>${pill(state, r.Cancelled && !r.Unconfirmed ? '' : 'warn')}</div>
+      <p>共 ${r.Total} 项 · 已保存 ${r.Saved} · 待确认 ${r.Pending}${unknown ? ` · 无记录 ${unknown}` : ''}</p></div>
+      <button class="small" data-action="dismissReceived" data-received="${r.Key}" data-revision="${r.Revision}" aria-label="移除接收记录 ${r.Key}">移除</button></div>`;
   });
-  return heading('局域网接收记录', more) + '<p>近 7 天的未完成批次。无记录不代表对方未发送。</p>' + list(cards.join(''));
+  const hint = rows.some(r => r.Total > r.Saved + r.Pending) ? '无记录不代表对方未发送。' : '';
+  return heading('局域网接收记录', more) + `<p>近 7 天的未完成批次，请在发送设备核对。${hint}移除记录不影响已收文件和续传。</p>` + list(cards.join(''));
 }
 function lanBatches() {
   if (!s.lanBatches?.length) return '';
@@ -284,8 +299,8 @@ function attention() {
   if (!tasks.length) return "";
   return heading("需要处理") + list(tasks.map(t => {
     const why = t.Note || "传输中断";
-    const cmd = (a, label, cls = "") => `<button class="small ${cls}" data-action="${a}" data-job="${esc(t.ID)}">${label}</button>`;
-    const buttons = cmd("dismiss", "移除") + (t.Retryable ? cmd("retry", "重试", "secondary") : "");
+    const cmd = (a, label, cls = "") => `<button class="small ${cls}" data-action="${a}" data-job="${esc(t.ID)}" data-failure="${esc(t.FailureID)}">${label}</button>`;
+    const buttons = !t.FailureID ? pill('重试中') : cmd("dismiss", "移除") + (t.Retryable ? cmd("retry", "重试", "secondary") : "");
     return `<div class="row attention"><div class="grow"><h3 class="cut">${esc(t.Name)} · ${esc(t.Peer)}</h3>
       <p class="warn">${esc(why)}</p><p>${bytes(t.Bytes)} / ${bytes(t.Size)}</p></div><div class="actions">${buttons}</div></div>`;
   }).join(""));
@@ -329,7 +344,8 @@ function record(r, mini = false) {
   return `<div class="row record ${mini ? '' : 'full'}">${fileIcon(r)}<div class="grow">
     <h3 class="cut selectable" title="${esc(r.Path || r.Name)}">${esc(r.Name || '未命名文件')}</h3>
     <p class="cut" title="${peer}">${peer} · ${bytes(r.Size)}</p>
-    <div class="actions">${routePill(r.Route)}${time}</div>
+    <div class="actions">${routePill(r.Route)}${time}
+    ${r.TextID && !mini && !noticeTarget ? `<button class="secondary" data-action="copyHistoryText" data-job="${esc(r.TextID)}">复制全文</button><button class="danger" data-action="removeHistoryText" data-job="${esc(r.TextID)}">移除</button>` : ''}</div>
     ${r.Fallback ? `<p class="selectable">${esc(r.Fallback)}</p>` : ''}</div></div>`;
 }
 function historyCards(rows) {
@@ -348,34 +364,66 @@ function historyCards(rows) {
     return heading(`${label} · ${entries.length} 条`) + entries.map(r => record(r)).join('');
   }).join('');
 }
+let probingDevices = false;
+function homeConnection(d, peers) {
+  const valid = ms => Number.isSafeInteger(ms) && ms >= 0;
+  const lan = d?.lan && (d.mask & 1) && !d.lanChecking;
+  const server = publicRoutes(s);
+  let status = '状态未知', tone = 'warn', hint = serverState();
+  if (!d) {
+    tone = 'accent';
+    status = s.target ? '状态未知' : peers.length ? '待选择' : '待配对';
+  } else if (lan) {
+    status = '局域网直连';
+    tone = 'good';
+  } else if (s.serverInvalid) status = '服务器地址无效';
+  else if (s.disconnect) status = '已断开服务器';
+  else if (!routeMask(d)) status = s.server ? '暂无可用通道' : '未配置服务器';
+  else if (!s.server || !(d.mask & 6)) status = '仅局域网';
+  else if (!s.online) {
+    if (s.serverUnreachable) status = '服务器不可达';
+    else if (valid(s.serverMs)) hint = '服务器可达，设备名单未连接';
+  } else if (d.online) {
+    status = '公网在线';
+    tone = 'teal';
+    if (d.mask === 4) hint = '仅公网中转';
+  } else if (d.publicKnown) {
+    status = '设备离线';
+    if ((d.mask & 4) && !d.conflict) hint += '，可公网暂存';
+  }
+  const ms = lan ? d.lanMs : server && (d?.mask & 6) && !s.serverUnreachable ? s.serverMs : null;
+  const title = lan ? '本机发起局域网发现到收到目标设备首次有效回复的耗时' : '本机与服务器同步传输通道设置的耗时';
+  const latency = !probingDevices && valid(ms)
+    ? `<span class="pill latency ${lan ? 'good' : 'blue'}" title="${title}">${ms}ms</span>` : '';
+  return {tone, hint, badges: pill(status, tone) + latency};
+}
 function home() {
   const d = target(), peers = visible(), live = groups();
-  const name = d ? nameOf(d) : s.target ? "目标暂不可用" : peers.length ? "选择目标设备" : "尚未配对设备";
-  const tone = d?.lan ? 'good' : d?.online ? 'blue' : d ? 'warn' : 'accent';
-  const status = d?.presence || (d ? '状态未知' : peers.length ? '待选择' : '待配对');
+  const name = d ? homePeerName(d, peers) : s.target ? "目标暂不可用" : peers.length ? "选择目标设备" : "尚未配对设备";
+  const {tone, hint:connectionHint, badges} = homeConnection(d, peers);
   const receiving = s.tasks?.some(t => !t.Sending && t.State === 'running' && !t.RemotePaused);
   const choices = peers.length > 1 ? `<div class="actions peers">${peers.slice(0, 3).map(p =>
-    `<button data-action="peer${s.devices.indexOf(p)}" aria-pressed="${d === p}" title="${esc(nameOf(p))}">${svg(deviceIcon(p))}<span class="cut">${esc(nameOf(p))}</span></button>`).join('')}${peers.length > 3 ? btn('target', `+${peers.length-3}`) : ''}</div>` : '';
+    `<button data-action="peer${s.devices.indexOf(p)}" aria-pressed="${d === p}" title="${esc(nameOf(p))} · ${esc(p.id)}">${svg(deviceIcon(p))}<span class="cut">${esc(homePeerName(p, peers))}</span></button>`).join('')}${peers.length > 3 ? btn('target', `+${peers.length-3}`) : ''}</div>` : '';
   const card = (id, icon, color, label, hint) => {
     const content = `${tile(icon, color)}<strong>${label}</strong><small class="cut" title="${esc(hint)}">${esc(hint)}</small>`;
     return id === 'drop' ? `<div id="drop" class="quick">${content}</div>` : `<button class="quick" data-action="${id}">${content}</button>`;
   };
   const source = pullDefault(pullPeers());
-  const sourceHint = source ? `${nameOf(source)}${pullBlocked(source) ? ' · ' + pullBlocked(source) : ''}` : peers.length ? '选择来源设备' : '暂无来源设备';
-  const pullCard = phoneRequest ? card('cancelPhone','close','warn','取消拉取','正在拉取剪贴板') :
+  const sourceHint = source ? `${homePeerName(source, peers)}${pullBlocked(source) ? ' · ' + pullBlocked(source) : ''}` : peers.length ? '选择来源设备' : '暂无来源设备';
+  const pullCard = phoneRequest ? card('cancelPhone','close','warn','取消拉取',s.phonePull?.ID === phoneRequest && s.phonePull.Progress || '正在拉取剪贴板') :
     `<div class="pull-card">${card('pullPhone','download','accent','拉取剪贴板',sourceHint)}<button class="pull-arrow" data-action="pickSource" title="临时选择拉取来源" aria-label="临时选择拉取来源">${svg('down')}</button></div>`;
   const received = records.filter((r) => !r.Sending).slice(live.length ? -3 : -4).reverse();
   const active = live.length ? heading("正在传输", btn("live", "查看全部", "", "small")) +
     list(live.slice(0, 2).map((g, i) => progress(g, i, true)).join("")) : "";
-  const hint = d ? `${s.target ? '默认发送目标' : '唯一设备 · 直接发送'} · ${serverState()}` :
+  const hint = d ? `${s.target ? '默认发送目标' : '唯一设备'} · ${connectionHint}` :
     peers.length ? '发送时选择设备，点击设备可设置默认' : '用手机打开 AirClip，扫描本机二维码';
   return `<header class="brand"><span id="homeLogo"></span><div class="grow"><h1>AirClip</h1><small class="cut" title="${esc(s.name)}">${esc(s.name)}</small></div>
       ${pill(receiving ? '正在接收' : '接收已开启', 'good', 'wifi')}</header>
     <div class="home"><div>
-      <div class="connection ${tone}"><div class="row">${pill(status, tone)}<span class="grow"></span>${btn('refresh','探测','radar','tonal')}</div>
+      <div class="connection ${tone}"><div class="row"><div class="actions grow badges">${badges}</div>${btn('refresh',probingDevices ? '探测中' : '探测','radar','tonal')}</div>
         <button class="target" data-action="${peers.length || s.target ? 'target' : 'pair'}"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
         <p>${hint}</p>${choices}
-        ${d ? `<button class="routes row" data-action="device${s.devices.indexOf(d)}">${svg('route')}<span class="grow">传输通道<small class="${d.conflict ? 'warn' : ''}">${maskName(d.mask)} · ${esc(syncText(d))}</small></span>${svg('right')}</button>` : btn(peers.length ? 'target' : 'pair', peers.length ? '选择设备' : '扫码配对', peers.length ? 'devices' : 'pair', 'primary wide')}
+        ${d ? `<button class="routes row" data-action="device${s.devices.indexOf(d)}">${svg('route')}<span class="grow">传输通道<small class="${d.conflict ? 'warn' : ''}">${esc(routeSummary(d))}</small></span>${svg('right')}</button>` : btn(peers.length ? 'target' : 'pair', peers.length ? '选择设备' : '扫码配对', peers.length ? 'devices' : 'pair', 'primary wide')}
       </div>
       ${heading('发送文件', btn('pair', '扫码配对', 'pair', 'small'))}
       <div class="grid">${card('picker','folder','good','选择文件','支持多选文件')}${card('drop','upload','blue','拖到这里发送','从资源管理器拖入')}</div>
@@ -384,8 +432,8 @@ function home() {
     </div><div>
       ${lanBatches()}${attention()}${active}
       ${heading('最近收到', btn('recent', '全部记录', 'right', 'small more'))}
-      ${list(received.map(r => record(r, true)).join('') || empty('inbox', '暂无收件'))}
-      <div class="row location">${btn('open','打开接收目录','folder','small')}<span class="grow cut selectable" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('local', '更改', '', 'small')}</div>
+      ${list(received.map(r => record(r, true)).join('') || empty('inbox', deferHomeHistory ? '正在读取收件记录…' : '暂无收件'))}
+      <div class="row location">${btn('open','打开接收目录','folder','small')}<span class="grow cut selectable" title="${esc(s.dir)}">${esc(s.dir)}</span>${btn('directory', '更改', '', 'small')}</div>
     </div></div>`;
 }
 
@@ -514,26 +562,65 @@ async function loadPending() {
 }
 const channels = ["局域网直连", "P2P 直连", "公网中转"];
 const maskName = (mask) => channels.filter((_, i) => mask & (1 << i)).join(" → ");
+function publicRoutes(state) {
+  return !!state.server && !state.serverInvalid && !state.disconnect;
+}
+function routeMask(d, state = s) {
+  return (d.allowed ?? d.mask) & (publicRoutes(state) ? 7 : 1);
+}
+function routeReason(state) {
+  if (!state.server) return '未配置服务器，无法开启 P2P 和公网中转';
+  if (state.serverInvalid) return '服务器地址无效，请先修改地址再开启 P2P 或公网中转';
+  if (state.disconnect) return '已完全断开服务器，P2P 和公网中转已停用';
+  return state.online ? '' : '服务器暂未连接，公网通道暂不可用，仍可编辑偏好';
+}
+function routeSummary(d) {
+  const mask = routeMask(d), reason = routeReason(s);
+  const current = maskName(mask) || '暂无可用通道';
+  const paused = !publicRoutes(s) && (d.mask & 6);
+  return [current, d.conflict ? '通道设置有冲突' : '',
+    paused ? reason : mask & 6 && !s.online ? '公网暂不可用' : '',
+    !paused && !d.conflict ? syncText(d) : ''].filter(Boolean).join(' · ');
+}
 function syncText(d) {
-  if (d.conflict) return "本机已生效 · 通道设置有冲突";
+  if (d.conflict) return "通道设置有冲突";
+  if (routeMask(d) !== d.mask) return '已保留原通道偏好';
   if (d.pending) return "本机已生效 · 对方连接后自动同步";
   if (!d.source) return "本机生效";
   const source = s.devices.find((peer) => peer.id === d.source);
   return d.source === s.id ? "本机已生效 · 由本机修改" : `同步自 ${source ? nameOf(source) : "设备"} · ${d.source.slice(-6)}`;
 }
+function managedCandidates(rows, restore) {
+  return list(rows.map(d => `<div class="row">${tile(deviceIcon(d), 'sub')}
+    <div class="grow"><h3 class="cut">${esc(nameOf(d))}</h3>
+    <small class="cut selectable" title="${esc(d.id)}">${esc(d.platform || '设备')} · ${esc(d.id)}</small>
+    <small>${esc(d.presence || '离线 · 时间未知')}</small></div>
+    <button class="small" data-action="${restore ? 'restoreDevice' : 'addDevice'}" data-job="${esc(d.id)}">${restore ? '恢复' : '添加'}</button></div>`).join(''));
+}
+function confirmAddition(action, id, original) {
+  const restore = action === 'restoreDevice';
+  const d = (restore ? s.removedDevices : s.otherDevices)?.find(p => p.id === id);
+  if (!d || original && (d.group !== original.group || d.peerVersion !== original.peerVersion)) throw Error('设备列表已变化，请重新选择');
+  const label = restore ? '恢复设备' : '添加设备';
+  modal(label, `<p class="selectable">${esc(nameOf(d))} · ${esc(d.platform || '设备')} · ${esc(d.id)}</p>
+    <p>仅在本机显示，离线时仍保留在设备列表。${restore ? '不会恢复旧备注和默认设置。' : ''}</p>`,
+    label, () => call(action, peerCommand(d)));
+}
 function devices() {
   const row = (d, i) => `<div class="row managed-peer"><button class="row grow" data-action="device${i}">${tile(deviceIcon(d), d.hidden ? 'sub' : d.lan ? 'good' : 'blue')}
-    <span class="grow"><span class="cut">${d.number ? d.number + ' · ' : ''}${esc(nameOf(d))} · ${esc(d.id.slice(-6))}${d.id === s.target ? ' <small class="accent">默认发送</small>' : ""}${d.id === s.pullSource ? ' <small class="accent">默认拉取</small>' : ''}</span>
-    <small class="cut ${d.conflict ? "warn" : ""}">${esc(d.hidden ? "已隐藏" : `${maskName(d.mask)} · ${syncText(d)}`)}</small></span>
-    ${pill(d.presence || '离线', d.lan ? 'good' : d.online ? 'blue' : 'sub')}</button>
+    <span class="grow"><span class="cut">${d.number ? d.number + ' · ' : ''}${esc(nameOf(d))} · ${esc(peerHint(d, s.devices))}${d.id === s.target ? ' <small class="accent">默认发送</small>' : ""}${d.id === s.pullSource ? ' <small class="accent">默认拉取</small>' : ''}</span>
+    <small class="cut ${d.conflict ? "warn" : ""}">${esc(d.hidden ? "已隐藏" : routeSummary(d))}</small>
+    ${!d.lan && !d.online ? `<small>${esc(d.presence || '离线 · 时间未知')}</small>` : ''}</span>
+    ${pill(d.lan || d.online ? d.presence : '离线', d.lan ? 'good' : d.online ? 'blue' : 'sub')}</button>
     <button class="bare" data-action="options${i}" title="更多操作" aria-label="${esc(nameOf(d))} 的更多操作">⋯</button></div>`;
   const rows = (hidden) => s.devices.map((d, i) => !!d.hidden === hidden ? row(d, i) : "").join("");
   const hidden = rows(true);
   return heading("本机") + list(`<div class="row">${tile("computer")} <div class="grow"><h3 class="cut">${esc(s.name)}</h3>
     <p class="cut selectable">${esc(s.id)}</p></div><span class="value">${serverState()}</span></div>`) +
-    heading("其他设备", btn("target", "默认发送目标", "", "small")) + list(rows(false) || empty("pair", "暂无设备，请使用手机 AirClip 扫码配对")) +
+    heading("已添加设备", btn("target", "默认发送目标", "", "small")) + list(rows(false) || empty("pair", "请用手机扫码配对，或从其他设备中添加")) +
+    (s.otherDevices?.length ? heading('其他设备') + managedCandidates(s.otherDevices, false) : '') +
     (hidden ? heading("已隐藏") + list(hidden) : "") +
-    (s.canRepair ? heading('已移除的设备', btn('repair', '重新配对')) : '');
+    (s.canRepair ? heading('已移除的设备', btn('repair', '重新配对')) + managedCandidates(s.removedDevices || [], true) : '');
 }
 const peerCommand = d => ({ id: d.id, version: d.group, peerVersion: d.peerVersion });
 function deviceOptions(d) {
@@ -548,7 +635,7 @@ function bindDeviceActions(d) {
   dlg.querySelector('[data-action="forget"]').onclick = () => modal('移除设备？',
     `<p class="selectable">${esc(nameOf(d))} · ${esc(d.platform)} · ${esc(d.id)}</p>
      <p>仅移除本机记录，清除备注和默认身份，后续设备编号将自动补位。不退出设备组，不删除已收文件。</p>
-     <p>如需重新添加，请在同一局域网打开对方的 AirClip，点击「重新配对」。</p>`,
+     <p>设备再次上线也不会自动恢复。可在「已移除的设备」中恢复，或在同一局域网重新配对。</p>`,
     '移除设备', () => call('removeDevice', peer), true);
 }
 async function repairDevice() {
@@ -565,20 +652,29 @@ async function repairDevice() {
     });
 }
 function editDevice(d) {
-  const id = d.id, snapshot = s;
+  const id = d.id, snapshot = s, initial = routeMask(d, snapshot);
   const info = `<p class="selectable">${esc(d.name)} · ${esc(d.platform || "设备")} · ${esc(id)}</p>`;
   if (d.hidden) {
     modal('恢复显示此设备？', info + btn('forget','移除设备','','danger'), '恢复显示', () => call('hide', { ...peerCommand(d), flag:false }));
     return bindDeviceActions(d);
   }
+  let explicitPreset = false;
+  const stale = () => {
+    const current = s.devices.find(v => v.id === id);
+    return !current || snapshot.server !== s.server || snapshot.disconnect !== s.disconnect ||
+      ['group','peerVersion','routeRevision','mask','conflict','hidden','alias','address','keep'].some(k => current[k] !== d[k]);
+  };
+  const selected = () => channels.reduce((v, _, i) => v | (+$('#opt' + i).checked << i), 0);
+  const changed = () => explicitPreset || selected() !== initial;
+  const canSelect = mask => mask > 0 && mask <= 7 && (publicRoutes(s) || mask === 1);
   const save = async () => {
-    const current = s.devices.find((v) => v.id === id);
-    if (!current || ['group','peerVersion','mask','conflict','hidden','alias','address','keep'].some(k => current[k] !== d[k]))
-      throw Error("设备或通道状态已变化，请关闭后重新打开。");
-    const mask = channels.reduce((v, _, i) => v | (+$("#opt" + i).checked << i), 0);
-    if (!mask) throw Error("请至少保留一个通道");
-    await call("device", { ...peerCommand(d), state: "sync", mask, alias: $("#alias").value.trim(), address: $("#addr").value.trim(), flag: $("#keep").checked });
-    toast("本机已生效，当前批次沿用原通道");
+    if (stale()) throw Error('设备或通道状态已变化，请关闭后重新打开。');
+    const sync = changed(), mask = sync ? selected() : 0;
+    if (sync && !mask) throw Error('请至少保留一个通道');
+    if (sync && !canSelect(mask)) throw Error(routeReason(s) || '无效通道');
+    await call('device', { ...peerCommand(d), state: sync ? 'sync' : 'local', mask, value: d.routeRevision,
+      alias: $('#alias').value.trim(), address: $('#addr').value.trim(), flag: !!d.keep });
+    toast(sync ? '已保存通道设置，当前批次沿用原通道' : '本机资料已保存，通道设置未变');
   };
   const blocked = pullBlocked(d);
   const isSource = id === snapshot.pullSource;
@@ -587,20 +683,45 @@ function editDevice(d) {
     <small>${esc(blocked || '仅使用已保存的通道设置，可能替换本机剪贴板')}</small>${canPullWAN(d,snapshot) ? pullWAN() : ''}` : '';
   modal(esc(nameOf(d)), info + pull + '<p>保存后本机立即生效，已开始的批次继续使用原通道。</p>' +
     `<div class="bar"><h3>双向传输通道</h3><small id="sync" class="${d.conflict ? "warn" : "accent"}">${esc(syncText(d))}</small></div>` +
-    (d.conflict ? `<p>本机使用${maskName(d.mask)}，另一端使用${maskName(d.conflict)}。确认后将按下方选择同步。</p>
+    (d.conflict ? `<p>本机偏好为${maskName(d.mask)}，对方偏好为${maskName(d.conflict)}。请选择一方或修改通道后同步。仅保存资料会保留冲突。</p>
       <div class="actions">${btn("useLocal", "采用本机设置")}${btn("useRemote", "采用对方设置")}</div>` : "") +
-    channels.map((v, i) => check("opt" + i, v, d.mask & (1 << i), ["两台设备在同一局域网时直接传输，无需中转服务器", "由服务器协助建立直连", "支持离线暂存。默认不使用 HTTP 代理，VPN 或 TUN 仍可能接管连接。"][i])).join("") +
-    (!s.server || s.disconnect ? '<p class="warn">未连接服务器时仅能使用局域网直连。</p>' : "") +
+    channels.map((v, i) => check("opt" + i, v, initial & (1 << i), ["两台设备在同一局域网时直接传输，无需中转服务器", "由服务器协助建立直连", "支持离线暂存。默认不使用 HTTP 代理，VPN 或 TUN 仍可能接管连接。"][i])).join("") +
+    `<p id="routeStatus" role="status" class="warn"></p>` +
+    (!publicRoutes(s) ? `<div class="actions">${btn('network', s.serverInvalid ? '修改服务器地址' : s.server ? '连接设置' : '配置服务器')}
+      ${initial !== d.mask ? btn('useLAN','改为仅局域网') : ''}</div>` : '') +
     field("addr", "对方的虚拟局域网 IP 和端口（可选）", d.address, 'placeholder="10.0.0.2:18443"') +
     field('alias', '本机备注', d.alias, 'maxlength="48" placeholder="留空跟随设备名称"') +
-    check('keep', '离线时保留在目标列表', d.keep) +
+    '<small>设备离线时仍保留在列表中。</small>' +
     `<div class="actions">${btn('hide', '隐藏此设备')}${btn('setTarget', d.id === s.target ? '取消默认目标' : '设为默认目标')}${btn('forget','移除设备','','danger')}</div>`,
-    d.conflict ? "确认并同步" : "保存", save);
-  const preset = (mask) => channels.forEach((_, i) => $("#opt" + i).checked = !!(mask & (1 << i)));
-  if (d.conflict) {
-    $('[data-action="useLocal"]').onclick = () => preset(d.mask);
-    $('[data-action="useRemote"]').onclick = () => preset(d.conflict);
+    '保存本机资料', save);
+  const status = $('#routeStatus');
+  const confirm = dlg.querySelector('[data-action="confirm"]');
+  const label = () => { confirm.textContent = changed() ? '保存并同步通道' : '保存本机资料'; };
+  channels.forEach((_, i) => {
+    const box = $('#opt' + i);
+    box.disabled = i > 0 && !publicRoutes(s);
+    box.onchange = () => { explicitPreset = false; label(); };
+  });
+  for (const [action, mask] of [['useLocal', d.mask], ['useRemote', d.conflict], ['useLAN', 1]]) {
+    const button = dlg.querySelector(`[data-action="${action}"]`);
+    if (!button) continue;
+    button.disabled = !canSelect(mask);
+    button.onclick = () => {
+      if (stale() || !canSelect(mask)) return;
+      channels.forEach((_, i) => $('#opt' + i).checked = !!(mask & (1 << i)));
+      explicitPreset = true;
+      label();
+    };
   }
+  status.refresh = () => {
+    if (stale()) {
+      status.textContent = '设备、服务器或通道已变化，请关闭后重新打开。';
+      for (const el of dlg.querySelectorAll('input, button:not([data-action="close"])')) el.disabled = true;
+      return;
+    }
+    status.textContent = [routeReason(s), initial !== d.mask ? `已保留偏好「${maskName(d.mask)}」，恢复连接后生效` : ''].filter(Boolean).join('。');
+  };
+  status.refresh();
   bindDeviceActions(d);
   if (pull && !blocked) dlg.querySelector('[data-action="pullDevice"]').onclick = async () => {
     if (!dlg.open || submit !== save) return;
@@ -616,31 +737,34 @@ function editDevice(d) {
   };
   $('[data-action="setTarget"]').onclick = async () => {
     const current = s.devices.find(v => v.id === id);
-    if (!current || current.group !== d.group || current.peerVersion !== d.peerVersion)
+    if (!current || current.group !== d.group || current.peerVersion !== d.peerVersion || snapshot.target !== s.target)
       throw Error('设备已变化，请关闭后重新选择');
-    await call("default", id === s.target ? { id:'', version:d.group } : peerCommand(d));
+    await call("default", {...(id === s.target ? { id:'', version:d.group } : peerCommand(d)), state:'check', value:snapshot.target || ''});
     dlg.close(); await poll();
   };
 }
 
 // Settings pages share the same command handlers and native dialogs as the tray.
-function config(network) {
-  const html = network ? field("server", "服务器地址", s.server, 'placeholder="https://clip.example.com/airclip"') +
-    '<p>留空时仅通过局域网连接。</p>' + field("token", "共享密钥", "", 'type="password" placeholder="留空保持原值"') +
-    `<div class="actions">${btn("reveal", "显示密钥", "eye")}${btn("generate", "随机生成")}</div><p>重新生成并保存密钥后，其他设备也需要更新密钥。</p>` +
-    check("disconnect", "完全断开服务器", s.disconnect, "停用服务器同步和公网传输，仅可使用局域网直连。") :
-    field("name", "本机名称", s.name) + field("dir", "接收文件保存位置", s.dir) +
-    `<div class="actions">${btn("folder", "选择目录", "folder")}${btn("open", "打开当前接收位置")}</div><p>更改仅影响后续收件，同名文件自动编号。</p>`;
-  modal(network ? "服务器与共享密钥" : "本机与接收", html, "保存", async () => {
-    await call("settings", {
-      state: network ? "network" : "local",
-      address: network ? s.dir : $("#dir").value.trim(), alias: network ? s.name : $("#name").value.trim(),
-      value: network ? $("#server").value.trim() : s.server, flag: network ? $("#disconnect").checked : s.disconnect,
-      token: network && $("#token").dataset.edited ? $("#token").value.trim() : "",
-    });
-    toast("设置已保存");
+function chooseDefaultSource() {
+  const peers = pullPeers(), original = s.pullSource || '';
+  const choices = peers.map(d => {
+    const reason = pullBlocked(d);
+    return `<option value="${esc(d.id)}" ${d.id === original ? 'selected' : ''} ${reason ? 'disabled' : ''}>${esc(homePeerName(d, peers))}${reason ? ' · ' + esc(reason) : ''}</option>`;
   });
-  if (network) $("#token").oninput = (e) => e.target.dataset.edited = "1";
+  modal('默认拉取来源', `<select id="source" aria-label="来源设备"><option value="">多台设备时询问</option>${choices.join('')}</select>
+    <p>只有一台设备时自动选择。此设置不会更改默认发送目标或立即读取剪贴板。</p>`, '确定', () => {
+    const id = $('#source').value;
+    if (id === original) return;
+    const d = peers.find(p => p.id === (id || original));
+    if (!d || (s.pullSource || '') !== original || (id && pullBlocked(d))) throw Error('来源设备已变化，请重新选择');
+    return call('defaultPull', {...peerCommand(d), flag:!!id, value:original});
+  });
+}
+function openNetwork() {
+  if (dlg.open) dlg.close();
+  if (page !== 3) show(3);
+  if (subpage !== 'network') openSettings('network');
+  $('#endpoint').focus();
 }
 // Keep native shortcuts suspended throughout the editor, including focus changes.
 let captureQueue = Promise.resolve(), captureActive = false, captureOpening = false, captureGeneration = 0, captureTimer = null, captureDeadline = 0, captureSaved = false, captureSaving = false;
@@ -796,23 +920,37 @@ async function dragSettings() {
 }
 
 const numeric = (id, label, value, min, max) => `<div>${field(id, label, value, `required type="number" min="${min}" ${max ? `max="${max}"` : ""}`)}</div>`;
+const retentionHint = '到期自动清理临时缓存、收发记录、文字记录及正文和已失败任务，保留已接收文件和发送原件。容量上限仅限制缓存，公网暂存时间单独设置。';
 function limits() {
-  modal("缓存、端口与中转并发", `<div class="fields">
-    ${numeric("cacheDays", "缓存保留天数", s.cacheDays, 1, 365)}${numeric("cacheMB", "缓存上限（MiB）", s.cacheMB, 64, 102400)}
-    ${numeric("lanPort", "局域网直连端口", s.lanPort, 1, 65535)}${numeric("relayThreads", "大文件并发线程数", s.relayThreads, 1, 12)}</div>
-    <p>缓存限制只适用于已结束的会话。保留最近一小时的缓存和所有已接收文件。更改端口后需要重启 AirClip。公网大文件建议最多使用 6 个线程。</p>`, "保存", () => {
-    const values = Object.fromEntries(all("dialog input").map((input) => [input.id, input.valueAsNumber]));
-    return call("limits", { value: JSON.stringify(values) });
+  modal('缓存与历史', `<div class="fields">
+    ${numeric('cacheDays','缓存与传输记录保留天数',s.cacheDays,1,365)}${numeric('cacheMB','缓存上限（MiB）',s.cacheMB,64,102400)}</div>
+    <p>${retentionHint}</p><p>可设置 1–365 天。缩短期限会自动清理已过期的内容。</p>`, '保存', () => {
+    const cacheDays = $('#cacheDays').valueAsNumber, cacheMB = $('#cacheMB').valueAsNumber;
+    return call('limits', {state:'storage', value:JSON.stringify({cacheDays, cacheMB})});
   });
 }
 async function pair() {
-  const png = await call("pair"), uri = await call("pairURI");
+  const snapshot = s;
+  const {png, uri} = await call('pairInfo', {version:snapshot.sendGroup});
+  if (snapshot.sendGroup !== s.sendGroup) throw Error('设备组已变化，请重新打开配对码');
+  const removed = snapshot.removedDevices || [];
   const params = new URL(uri).searchParams, lan = params.get("lan"), url = params.get("url");
   modal("用手机 AirClip 扫码配对", `<p>二维码和配对链接包含共享密钥，请勿分享。</p>
     ${!lan && !url ? '<p class="warn">未检测到局域网 IP，请连接局域网或配置服务器。</p>' : ""}
     <img src="data:image/png;base64,${esc(png)}" alt="配对二维码">
     <div class="actions">${btn("copy", "复制配对链接", "clip", "secondary")}${btn("network", "服务器与密钥")}</div>
+    ${removed.length ? `<details><summary>扫码后恢复已移除的手机</summary>
+      <p>请核对手机上的完整设备 ID，选择刚扫码的手机。</p>
+      <select id="pairedPhone" aria-label="刚扫码的手机"><option value="" disabled selected>选择手机</option>
+      ${removed.map((d, i) => `<option value="${i}">${esc(nameOf(d))} · ${esc(d.id)}</option>`).join('')}</select>
+      ${btn('restoreScanned', '恢复显示')}</details>` : ''}
     <details><summary>查看配对信息</summary><p class="copy">${esc(s.name)} · ${esc(s.id)}<br>服务器　${esc(url || "纯局域网")}<br>局域网　${esc(lan || "未检测到地址")}<br>TLS 指纹　${esc(params.get("fp"))}</p></details>`);
+  if (removed.length) $('[data-action="restoreScanned"]').onclick = e => {
+    e.stopPropagation();
+    const d = removed[$('#pairedPhone').value];
+    if (!d) return report('请选择刚扫码的手机');
+    confirmAddition('restoreDevice', d.id, d);
+  };
   $('[data-action="copy"]').onclick = async (e) => {
     const button = e.currentTarget;
     await copyPair(uri);
@@ -837,7 +975,7 @@ async function copyPair(uri) {
   if (!dlg.open) toast('已复制配对链接，内含共享密钥，请勿分享');
 }
 
-let lastContent = "", polling = false, repoll = false;
+let lastContent = "", polling = false, repoll = false, deferHomeHistory = false;
 function render() {
   if (page < 0) return;
   const content = [home, transfers, devices, settings][page]();
@@ -845,13 +983,14 @@ function render() {
   lastContent = content;
   const focused = document.activeElement;
   const root = $('#body'), main = $('main'), top = main.scrollTop;
-  const {action, i, toggle, job} = focused?.dataset || {};
+  const {action, i, toggle, job, received, revision} = focused?.dataset || {};
   const restore = root.contains(focused);
   root.innerHTML = content;
   if (page === 0) $('#homeLogo').replaceWith($('#brandIcon').content.cloneNode(true));
   if (restore) {
     const match = [...root.querySelectorAll('[data-action],[data-i],[data-toggle]')].find(el =>
-      el.dataset.action === action && (i != null && job ? el.dataset.i != null : el.dataset.i === i) && el.dataset.toggle === toggle && el.dataset.job === job);
+      el.dataset.action === action && el.dataset.received === received && el.dataset.revision === revision &&
+      (i != null && job ? el.dataset.i != null : el.dataset.i === i) && el.dataset.toggle === toggle && el.dataset.job === job);
     match?.focus({preventScroll:true});
   }
   main.scrollTop = top;
@@ -859,9 +998,39 @@ function render() {
   const rootElement = document.documentElement;
   if (rootElement.dataset?.startup === 'native') {
     delete rootElement.dataset.startup;
-    // Post after this paint, without waiting for a second animation frame.
-    requestAnimationFrame(() => setTimeout(() => call('firstFrame'), 0));
+    afterStartupPaint(async () => {
+      await call('firstFrame');
+      if (deferHomeHistory) {
+        deferHomeHistory = false;
+        await poll();
+      }
+    });
   }
+}
+function afterStartupPaint(reveal) {
+  // A task after rAF can run before Chromium has presented any content.
+  // Use the paint signal when available. Never block on missing telemetry.
+  requestAnimationFrame(() => setTimeout(() => {
+    const paints = window.performance?.getEntriesByName?.('first-contentful-paint', 'paint');
+    const Observer = window.PerformanceObserver;
+    if (paints?.length !== 0 || !Observer?.supportedEntryTypes?.includes('paint')) return reveal();
+    let observer, pending = true;
+    function ready() {
+      if (!pending) return;
+      pending = false;
+      observer?.disconnect();
+      return reveal();
+    }
+    try {
+      observer = new Observer(list => {
+        if (list.getEntriesByName('first-contentful-paint').length) ready();
+      });
+      observer.observe({type:'paint', buffered:true});
+    } catch {
+      return ready();
+    }
+    requestAnimationFrame(ready);
+  }, 0));
 }
 function animatePage() {
   // Only animate navigation. Regular snapshot updates keep the same container.
@@ -878,7 +1047,7 @@ function selectTab(i) {
   render();
 }
 function show(i, requestedTab, target = null) {
-  if (subpage === 'dropPosition') leaveDropPosition();
+  if (subpage === 'dropPosition') leaveDropPosition()?.catch(report);
   subpage = '';
   settingsTop = 0;
   page = i;
@@ -914,7 +1083,13 @@ async function poll() {
   polling = true;
   try {
     const snapshot = await call("snapshot");
-    const historyChanged = version !== snapshot.version;
+    if (snapshot.historyWarning && snapshot.historyWarning !== s.historyWarning) toast(snapshot.historyWarning);
+    // Live transfers need only this snapshot. Don't wait for history preview
+    // decryption on a taskbar click. Notice filters still need their records.
+    if (page === -1 && document.documentElement?.dataset?.startup === 'native' &&
+        (!snapshot.page || snapshot.page === 'home' || snapshot.page === 'live')) deferHomeHistory = true;
+    if (snapshot.page && typeof snapshot.page === 'object') deferHomeHistory = false;
+    const historyChanged = snapshot.page !== 'live' && !deferHomeHistory && version !== snapshot.version;
     if (historyChanged) {
       const h = await call("history");
       records = h.list || [];
@@ -929,6 +1104,7 @@ async function poll() {
     const receiptsChanged = tab === 2 && JSON.stringify(snapshot.lanReceived) !== JSON.stringify(s.lanReceived);
     const selectionChanged = snapshot.target !== s.target || snapshot.listVersion !== s.listVersion || changed;
     s = snapshot;
+    if (dlg.open) $('#routeStatus')?.refresh?.();
     if (selectionChanged) moveDrop();
     if (phoneRequest && s.phonePull?.ID === phoneRequest && (s.phonePull.Message || s.phonePull.Choice)) {
       phoneRequest = 0;
@@ -953,7 +1129,7 @@ async function poll() {
       await call("focus");
       if (request === 'quit') await action('quit');
       if (request === "pair") await pair();
-      if (request === "network") config(true);
+      if (request === 'network') openNetwork();
       if (request === "picker") await call("picker", sendTarget());
       if (request === 'pull') await choosePhone();
     } else if (page !== 1 || !tab || historyChanged || changed || receiptsChanged) render();
@@ -984,11 +1160,18 @@ section.onchange = async (e) => {
     report(error);
   } finally { box.removeAttribute('aria-busy'); }
 };
-async function action(a, job) {
+async function action(a, job, identity) {
   // Ignore stale controls from the previous page or a dismissed modal.
   if (noticeTarget && a !== 'live' && a !== 'menu' && !/^nav[0-3]$/.test(a)) return;
   if (a === 'sendNoticeSettings') return openSendNoticeSettings();
   if (a === 'taskbarSettings') return openTaskbarSettings();
+  if (a === 'dismissReceived') {
+    const row = receivedRows().slice(0, showAllReceived ? 20 : 3).find(r => r.Key === job && r.Revision === identity);
+    if (!row || (tab !== 0 && tab !== 2) || detail) throw Error('接收记录已变化，请刷新后再试');
+    await call('dismissReceived', {id: row.Key, value: row.Revision});
+    toast('已移除接收记录');
+    return poll();
+  }
   if (a === 'toggleReceived') { showAllReceived = !showAllReceived; return render(); }
   if (['useWAN','storeWait','cancelWait','sendChoice'].includes(a)) return;
   if (job && a === 'removeLAN') return modal('移除局域网记录？', '<p>移除后无法在本机继续或核对这批任务。不删除原件和已收文件。</p>', '移除', () => call(a, {id: job}), true);
@@ -1004,9 +1187,8 @@ async function action(a, job) {
     return poll();
   }
   if (job && ["retry", "dismiss"].includes(a)) {
-    const apply = () => call("resolve", { id: job, state: a });
-    if (a === "dismiss") return modal("移除失败任务？", "<p>将放弃此次重试并清理未完成的缓存，原文件和已完成的收件保留。</p>", "移除", apply, true);
-    await apply();
+    if (!identity || !s.tasks?.some(t => t.ID === job && t.FailureID === identity && needsAction(t))) throw Error('任务状态已变化，请刷新后再试');
+    await call("resolve", { id: job, state: a, value: identity });
     return poll();
   }
   if (a === "menu") return collapse(!document.body.classList.contains("compact"));
@@ -1038,12 +1220,35 @@ async function action(a, job) {
       render();
     }, true);
   }
+  if (job && (a === 'copyHistoryText' || a === 'removeHistoryText')) {
+    if (!records.some(r => r.TextID === job)) return;
+    await call(a, {id:job});
+    if (a === 'copyHistoryText') toast('已复制全文');
+    else await poll();
+    return;
+  }
   if (a === "clear") {
     const r = await call("review");
-    return modal("清除全部历史记录？", `<p>将 ${r.count} 个可核实的接收文件（${bytes(r.size)}）移入回收站。保留发送原件、已修改文件和局域网核对记录。</p>
-      <p>${Object.keys(r.dirs || {}).map(esc).join("<br>")}</p>`, "确认清除", async () => {
-        await call("clear", { version: r.version });
-        toast("已清除历史记录");
+    if (!r.count && !r.failed && !r.received && !r.pending) return toast('暂无可清除的记录或失败任务');
+    const items = [];
+    if (r.count) items.push(`${r.count} 条收发记录及关联的文字正文`);
+    else if (r.pending) items.push('待清理的文字正文');
+    if (r.received) items.push(`${r.received} 条局域网接收记录`);
+    if (r.failed) items.push(`${r.failed} 个失败任务，并放弃这些任务的重试机会`);
+    return modal("清除全部历史记录？", `<p>将清除 ${items.join('、')}。</p>
+      <p>保留已接收文件、发送原件、进行中和暂停的任务、草稿、待核对的发送记录和待接收项。${r.received ? '移除局域网接收记录不影响该批次的回执和续传数据。' : ''}</p>`, "确认清除", async function confirmClear() {
+        try {
+          await call("clear", { token: r.token });
+          const results = [];
+          if (r.count) results.push(`${r.count} 条收发记录`);
+          if (r.received) results.push(`${r.received} 条局域网接收记录`);
+          if (r.failed) results.push(`${r.failed} 个失败任务`);
+          toast(`已清除 ${results.join('、') || '待清理的文字正文'}`);
+        } catch (error) {
+          if (dlg.open && submit === confirmClear) dlg.close();
+          await poll();
+          throw error;
+        }
       }, true);
   }
   if (a === "close") return dlg.close();
@@ -1063,6 +1268,7 @@ async function action(a, job) {
   if (a.startsWith('peer')) {
     return editDevice(s.devices[+a.slice(4)]);
   }
+  if (a === 'addDevice' || a === 'restoreDevice') return confirmAddition(a, job);
   if (a === 'repair') return repairDevice();
   if (a.startsWith('options')) return deviceOptions(s.devices[+a.slice(7)]);
   if (a.startsWith("device")) return editDevice(s.devices[+a.slice(6)]);
@@ -1074,32 +1280,40 @@ async function action(a, job) {
   if (a === 'saveVps') return saveVps();
   if (a === 'saveNetwork') return saveNetwork();
   if (a === 'saveThreads') return saveThreads();
-  if (a === 'network' && subpage === 'connection') {
-    dlg.close();
-    $('#endpoint').focus();
-    return;
-  }
-  if (a === "network" || a === "local") return config(a === "network");
+  if (a === 'network') return openNetwork();
+  if (a === 'source') return chooseDefaultSource();
+  if (a === 'rename') return modal('本机名称',field('name','本机名称',s.name,'required'),'保存',
+    () => call('settings',{state:'rename',alias:$('#name').value.trim()}));
+  if (a === 'directory') return modal('接收位置',field('dir','接收文件保存位置',s.dir,'required') +
+    `<div class="actions">${btn('folder','选择目录','folder')}</div><p>更改仅影响后续收件，同名文件自动编号。</p>`, '保存',
+    () => call('settings',{state:'directory',address:$('#dir').value.trim()}));
+  if (a === 'port') return modal('局域网直连端口', `<div class="fields">${numeric('lanPort','端口',s.lanPort,1,65535)}</div><p>修改后请重启 AirClip。</p>`, '保存',
+    () => call('port',{mask:$('#lanPort').valueAsNumber}));
   if (a.startsWith('pref-')) return openSettings(a.slice(5));
   if (a.startsWith('theme-') || a.startsWith('accent-')) return changeAppearance(a);
   if (a === 'copyPair') return copyPair(await call('pairURI'));
   if (a === "reveal" || a === "generate") {
-    const input = dlg.open ? $('dialog #token') : $('#secret');
+    const input = $('#secret'), editor = $('#editor');
     if (a === "generate") {
       const bytes = crypto.getRandomValues(new Uint8Array(24));
       input.value = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
-      input.dataset.edited = "1";
+      input.dispatchEvent(new Event('input'));
       input.type = "text";
     } else {
-      if (!input.value && !input.dataset.edited) input.value = await call("token");
+      if (!input.value && !input.dataset.edited) {
+        const connection = editor.connection;
+        const value = await call('token', {state:'connection', ...connection});
+        if (!input.isConnected || input.dataset.edited || editor.connection !== connection) return;
+        input.value = value;
+      }
       input.type = input.type === "password" ? "text" : "password";
     }
-    if (input.isConnected) input.closest('dialog,#editor').querySelector('[data-action="reveal"]').innerHTML = svg('eye') + (input.type === 'password' ? '显示密钥' : '隐藏密钥');
+    if (input.isConnected) editor.querySelector('[data-action="reveal"]').innerHTML = svg('eye') + (input.type === 'password' ? '显示密钥' : '隐藏密钥');
     return;
   }
   if (a === "folder") {
-    const p = await call("folder");
-    if (p && $("#dir")) $("#dir").value = p;
+    const dir = $('#dir'), p = await call('folder');
+    if (p && dir.isConnected && dlg.open) dir.value = p;
     return;
   }
   if (a === "clean") {
@@ -1113,9 +1327,28 @@ async function action(a, job) {
       '暂停并退出', () => call('quit', {flag:true}), true, '继续传输');
     return modal('退出 AirClip？', '<p>退出后将停止后台收发和快捷键服务。</p>', '退出', () => call('quit'), true);
   }
-  if (a === "refresh") toast("正在刷新设备");
+  if (a === 'refresh') {
+    if (probingDevices) return;
+    probingDevices = true;
+    toast('正在刷新设备');
+    try {
+      const result = await call(a, {id: s.target || ''});
+      toast(`可见 ${result.visible} 台 · 在线 ${result.online} 台`);
+    } finally {
+      probingDevices = false;
+      await poll();
+    }
+    return;
+  }
   if (a === "picker" || a === "push") return call(a, sendTarget());
-  if (["refresh", "open", "openConfig", "dropzone"].includes(a)) return call(a, { id: s.target || "" });
+  if (a === 'dropzone') {
+    const ended = leaveDropPosition();
+    if (subpage === 'dropPosition') openSettings('');
+    await ended;
+    if (!dropEditor) return call(a, {id:s.target || ''});
+    return;
+  }
+  if (["open", "openConfig"].includes(a)) return call(a, { id: s.target || "" });
 }
 document.onkeydown = e => {
   if (dlg.open || e.isComposing || e.defaultPrevented) return;
@@ -1125,6 +1358,7 @@ document.onkeydown = e => {
     else if (page === 1 && detail) action('back');
     else return;
     e.preventDefault();
+    return;
   }
   if (e.target.closest('.tabs') && ['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) {
     e.preventDefault();
@@ -1147,7 +1381,8 @@ document.onclick = async (e) => {
   if (button.onclick || button.disabled || button.hasAttribute('aria-busy')) return;
   // Keep keyboard focus while the native bridge is busy.
   button.setAttribute('aria-busy', 'true');
-  try { await action(button.dataset.action, button.dataset.job); }
+  const data = button.dataset;
+  try { await action(data.action, data.job ?? data.received, data.failure ?? data.revision); }
   catch (error) { report(error); }
   finally { button.removeAttribute('aria-busy'); }
 };

@@ -29,6 +29,7 @@ type sendFixture struct {
 	target               protocol.DeviceInfo
 	auth, pushes, offers atomic.Int32
 	online               atomic.Bool
+	missingOffline       atomic.Bool
 	intent               string
 	reject, lost         bool
 }
@@ -45,6 +46,10 @@ func newSendFixture(t *testing.T, online bool) *sendFixture {
 		case "/api/v1/routes":
 			io.WriteString(w, `{"version":2,"routes":{},"policies":{}}`)
 		case "/api/v1/devices":
+			if f.missingOffline.Load() && !f.online.Load() {
+				io.WriteString(w, `{"ok":true,"devices":[]}`)
+				return
+			}
 			fmt.Fprintf(w, `{"ok":true,"devices":[{"device_id":"phone","online":%t}]}`, f.online.Load())
 		case "/api/v1/server/config":
 			io.WriteString(w, `{"ok":true,"max_offline_file_bytes":1048576,"max_offline_total_bytes":2097152,"offline_ttl_seconds":86400}`)
@@ -61,6 +66,9 @@ func newSendFixture(t *testing.T, online bool) *sendFixture {
 			}
 			if f.reject {
 				w.WriteHeader(409)
+				if f.intent == "online" {
+					io.WriteString(w, `{"code":"TARGET_OFFLINE"}`)
+				}
 				return
 			}
 			if r.Header.Get("X-AirClip-Storage") == "online" {
@@ -74,6 +82,9 @@ func newSendFixture(t *testing.T, online bool) *sendFixture {
 			}
 			io.WriteString(w, `{"ok":true,"mode":"legacy"}`)
 		case "/api/v1/relay/push":
+			if r.Header.Get(protocol.HeaderKind) == protocol.KindText && r.Header.Get(protocol.HeaderSyncSource) != protocol.SyncSourceShare {
+				t.Error("manual text sent as coalescible clipboard sync")
+			}
 			f.pushes.Add(1)
 			b, _ := io.ReadAll(r.Body)
 			if len(r.Header.Get("X-AirClip-Permit")) != 64 || r.Header.Get(protocol.HeaderToID) != "phone" || string(b) != "sample" {
@@ -367,7 +378,11 @@ func TestWindowsSendDirectDeadline(t *testing.T) {
 							stall("punch")
 							return nil
 						},
-						Logf: func(string, ...any) { stall("established") },
+						Logf: func(format string, args ...any) {
+							if strings.Contains(fmt.Sprintf(format, args...), "stage=punch_ok ") {
+								stall("established")
+							}
+						},
 					})
 				}()
 				select {

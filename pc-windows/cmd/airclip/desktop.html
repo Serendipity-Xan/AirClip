@@ -132,7 +132,7 @@
     .panel .actions > p { flex: 1 1 170px; }
     .panel .row:not(.tabs) { flex-wrap: wrap; }
     .panel output { color: var(--accent); font-weight: 600; }
-    .drop-position { margin: 0; }
+    .drop-position { margin: 0; min-inline-size: 0; }
     .drop-edges,.drop-range { display: grid; align-items: center; gap: 8px; }
     .drop-edges { grid-template-columns: repeat(4,minmax(0,1fr)); background: var(--field); border-radius: 15px; padding: 4px; }
     .drop-edges button { padding-inline: 0; color: var(--sub); }
@@ -163,6 +163,9 @@
     .sample { background: var(--seed); width: 17px; height: 17px; border-radius: 50%; }
     dialog { width: min(495px,94vw); border: 1px solid var(--line); padding: 22px; border-radius: 24px; background: var(--panel); color: var(--text); max-height: 93vh; box-shadow: 0 14px 60px #0004; }
     dialog::backdrop { background: #0009; }
+    dialog .pull-source { margin: 12px 0; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+    dialog .pull-source .caption { min-width: 0; }
+    dialog .pull-source p { margin-top: 2px; }
     dialog > .bar:first-child { margin-top: -6px; }
     dialog > label:not(.check),.fields label { display: block; margin: 13px 0 5px; color: var(--sub); font-size: 13px; }
     dialog .end { justify-content: flex-end; margin-top: 17px; }
@@ -174,8 +177,13 @@
     .channel-editor .check p { margin-top: 2px; }
     .channel-editor .actions { justify-content: space-between; }
     .row .pill { flex-shrink: 0; max-width: 46%; }
+    .connection .badges .pill { min-width: 88px; max-width: none; height: 26px; justify-content: center; font-size: 12px; white-space: nowrap; }
+    .connection .badges .latency { min-width: 72px; font-variant-numeric: tabular-nums; cursor: help; }
+    .connection .badges .dot { width: 6px; height: 6px; }
     .list .row .cut small { display: inline; }
-    .settings .row small { display: block; }
+    .settings .row small { display: block; overflow-wrap: anywhere; }
+    .settings .row .grow { min-width: 0; }
+    .settings .sample { flex-shrink: 0; }
     .fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 12px; }
     dialog .check + .check { border-top: 1px solid var(--line); }
     dialog p { margin-top: 6px; }
@@ -206,7 +214,7 @@
       .connection { padding: 12px 14px; }
       .quick strong { font-size: 14px; }
       .swatches { gap: 5px; }
-      .panel .fields { grid-template-columns: 100%; row-gap: 9px; }
+      .fields { grid-template-columns: 100%; row-gap: 9px; }
       .panel .grid.wide { grid-template-columns: 100%; }
       .panel .tabs svg { display: none; }
       .panel .tabs button { padding-inline: 2px; }

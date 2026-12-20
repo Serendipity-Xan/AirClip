@@ -1,7 +1,7 @@
 name: airclip
 description: "AirClip - Low-power LAN-first cross-device clipboard & file relay."
 publish_to: 'none'
-version: 1.7.0+14
+version: 1.8.0+20
 
 environment:
   sdk: ^3.8.1

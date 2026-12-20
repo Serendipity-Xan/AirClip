@@ -78,6 +78,10 @@ internal class RelayV2Sender(
                     task?.note("")
                     return null
                 }
+                // Only a status query for an existing resume ID may acknowledge a prefix.
+                // A fresh init cannot possibly have received this batch's body yet.
+                if ((response.opt("next") as? Number)?.toLong() != 0L || response.opt("done") != false)
+                    throw Failure("新中转会话回执异常，未上传")
                 id = validId(response.optString("transfer_id"))
                 accept(response, initial = true)
             } else {

@@ -8,12 +8,44 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import okio.Buffer
 import java.io.IOException
 import java.io.OutputStream
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** No clipboard queries at receipt. API 24–25 have no per-copy timestamps. */
+internal class PullClipboardVersion(context: Context) : AutoCloseable {
+    private val receivedAt = System.currentTimeMillis()
+    private val changed = AtomicBoolean()
+    private val listener = ClipboardManager.OnPrimaryClipChangedListener { changed.set(true) }
+    private val legacy = if (Build.VERSION.SDK_INT < 26) context.getSystemService(ClipboardManager::class.java) else null
+
+    init {
+        if (Build.VERSION.SDK_INT < 26) {
+            val manager = legacy
+            if (manager == null) changed.set(true)
+            else runCatching { manager.addPrimaryClipChangedListener(listener) }.onFailure { changed.set(true) }
+        }
+    }
+
+    fun valid() = !changed.get()
+    fun matches(description: ClipDescription): Boolean {
+        return valid() && (Build.VERSION.SDK_INT < 26 || originalCopy(description.timestamp, receivedAt))
+    }
+
+    companion object {
+        // A missing timestamp or a copy in the same millisecond cannot establish ordering.
+        fun originalCopy(timestamp: Long, receivedAt: Long) = timestamp > 0 && timestamp < receivedAt
+    }
+
+    override fun close() {
+        changed.set(true)
+        runCatching { legacy?.removePrimaryClipChangedListener(listener) }
+    }
+}
 
 /** A pause or focus loss permanently invalidates requests accepted by the old window. */
 internal object LiveClipboardReader {
@@ -38,26 +70,32 @@ internal object LiveClipboardReader {
         return power?.isInteractive == true && lock?.isDeviceLocked == false && !lock.isKeyguardLocked
     }
 
-    // Only MainActivity publishes a global ticket. A notification window is private to its grant.
+    // Only MainActivity publishes a global ticket. A consent dialog is private to its grant.
+    fun focusedHost(): Activity? = window?.get()?.takeIf {
+        it.hasWindowFocus() && !it.isFinishing && !it.isDestroyed
+    }
+
     fun foreground(context: Context): (() -> Boolean)? {
+        if (!PendingPulls.idle()) return null
         val ticket = window ?: return null
         val focused = { ticket.get() != null && unlocked(context) && window === ticket }
         return focused.takeIf { it() }
     }
 
-    fun responder(context: Context, pull: ClipboardPull, cfg: AirClipConfig,
+    fun responder(context: Context, pull: ClipboardPull, cfg: AirClipConfig, source: PullClipboardVersion,
                   inTime: () -> Boolean = { true }, grant: PendingPulls.Grant? = null,
-                  allowed: () -> Boolean): PullResponder {
+                  trace: PullTrace = PullTrace(pull), allowed: () -> Boolean): PullResponder {
         val focused: () -> Boolean = when {
-            pull.confirmId != null && grant != null && grant.claim(pull) -> grant::valid
-            pull.confirmId == null && grant == null -> foreground(context) ?: { false }
+            grant != null && grant.claim(pull) -> grant::valid
+            pull.confirmId == null && pull.requestId == null && grant == null -> foreground(context) ?: { false }
             else -> { { false } }
         }
-        return PullResponder(pull, cfg, allowed, focused, inTime) { guard ->
-            if (!busy.compareAndSet(false, true)) {
+        val once = AtomicBoolean()
+        return PullResponder(pull, cfg, allowed, focused, inTime, trace, source::valid) { guard ->
+            if (!once.compareAndSet(false, true) || !busy.compareAndSet(false, true)) {
                 PullReply.error("手机正在读取剪贴板，请稍后重试")
             } else try {
-                read(context, cfg.token, pull.acceptsFile && pull.requestId == null, guard)
+                read(context, cfg.token, pull.acceptsFile && pull.requestId == null, source, guard)
             } catch (_: SecurityException) {
                 PullReply.error(PullReply.FOCUS)
             } catch (_: Exception) {
@@ -73,14 +111,19 @@ internal object LiveClipboardReader {
     // The literal also works on API 24–32, before ClipDescription exposed the constant.
     private fun ClipDescription.sensitive() = extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
 
-    private fun read(context: Context, token: String, acceptsFile: Boolean, guard: () -> Boolean): PullReply {
+    private fun read(context: Context, token: String, acceptsFile: Boolean, source: PullClipboardVersion,
+                     guard: () -> Boolean): PullReply {
         val manager = context.getSystemService(ClipboardManager::class.java) ?: return PullReply.error(PullReply.FOCUS)
         if (!guard()) return PullReply.error(PullReply.FOCUS)
-        if (manager.primaryClipDescription?.sensitive() == true) return PullReply.error(PullReply.PRIVATE)
+        manager.primaryClipDescription?.let {
+            if (it.sensitive()) return PullReply.error(PullReply.PRIVATE)
+            if (!source.matches(it)) return PullReply.error(PullReply.NOT_SENT)
+        }
         if (!guard()) return PullReply.error(PullReply.FOCUS)
         val clip = manager.primaryClip ?: return PullReply.empty()
         // Recheck the actual snapshot, since the clipboard can change between Binder calls.
         if (clip.description.sensitive()) return PullReply.error(PullReply.PRIVATE)
+        if (!source.matches(clip.description)) return PullReply.error(PullReply.NOT_SENT)
         if (clip.itemCount != 1) return PullReply.error(PullReply.UNSUPPORTED)
         val item = clip.getItemAt(0)
         if (item.intent != null) return PullReply.error(PullReply.UNSUPPORTED)

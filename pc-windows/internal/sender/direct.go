@@ -30,7 +30,7 @@ func NewDirectSender(store *config.Store, snapshot config.Config, target string,
 	s.direct = &directPeer{
 		device: snapshot.DeviceID, token: snapshot.Token, server: snapshot.ServerURL,
 		generation: snapshot.GroupGeneration, target: target,
-		admitted: directAllowed(snapshot, target), get: get,
+		admitted: directAllowed(snapshot, target), relayAdmitted: storageAllowed(snapshot, target), get: get,
 		Transport: s.p2pOfferClient.Transport.(*http.Transport),
 	}
 	s.p2pOfferClient.Transport = s.direct
@@ -52,6 +52,7 @@ type directPeer struct {
 	generation                    uint64
 	setupDeadline                 time.Time
 	admitted                      bool
+	relayAdmitted                 bool // The initial selection must also permit a fallback.
 	onlineFallback                bool // Opt-in only; storage handoffs must not change intent.
 	get                           func() config.Config
 }
@@ -152,7 +153,7 @@ func (s *Sender) sendDirect(ctx context.Context, cfg config.Config, target proto
 	if errors.Is(err, transfer.ErrCancelled) {
 		return PushResult{}, transfer.ErrCancelled
 	}
-	if s.OnDirectUnavailable != nil && offer.safeFailure(res, err) && storageAllowed(s.getConfig(), target.DeviceID) {
+	if s.OnDirectUnavailable != nil && s.direct.relayAdmitted && offer.safeFailure(res, err) && storageAllowed(s.getConfig(), target.DeviceID) {
 		return s.offerStorage(ctx, target, batch, items, err)
 	}
 	return PushResult{}, directFailure{err}
@@ -217,6 +218,9 @@ func (s *Sender) offerStorage(ctx context.Context, target protocol.DeviceInfo, b
 	if !s.direct.allowed(cfg) || !next.storage.valid(cfg, target, batch) {
 		return PushResult{}, ErrStorageDenied
 	}
+	if s.P2PLogf != nil {
+		s.P2PLogf("p2p role=send batch=%s stage=fallback online_only=%t reason=%s", p2p.DiagnosticID(batch), next.storage.onlineOnly, p2p.FailureReason(cause))
+	}
 	for _, it := range items {
 		it.task.Fallback(p2p.FailureReason(cause))
 	}
@@ -230,7 +234,7 @@ func (s *Sender) sendP2P(ctx context.Context, cfg config.Config, target protocol
 	opts := p2p.SendBatchOptions{
 		Store: s.store, ServerURL: cfg.ServerURL, Token: cfg.Token,
 		FromDeviceID: cfg.DeviceID, FromDeviceName: cfg.DeviceName, ToDeviceID: target.DeviceID,
-		Items: make([]p2p.SendItem, len(items)), HTTPClient: s.p2pOfferClient,
+		Items: make([]p2p.SendItem, len(items)), HTTPClient: s.p2pOfferClient, Logf: s.P2PLogf,
 		STUNServers: s.p2pSTUNServers, IncludeLoopback: s.p2pIncludeLoopback,
 		PunchTimeout: s.p2pPunchTimeout, OfferHTTPTimeout: s.p2pOfferTimeout,
 	}

@@ -68,6 +68,7 @@ object AirClipP2P {
 
     const val SOCKET_BUFFER_BYTES: Int = 4 * 1024 * 1024
     const val STUN_TIMEOUT_MS: Int = 600
+    const val OFFER_TIMEOUT_MS: Long = 3000L
     const val PUNCH_TIMEOUT_MS: Long = 2000L
     const val PUNCH_INTERVAL_MS: Long = 80L
     const val STALL_TIMEOUT_MS: Long = 15_000L
@@ -84,8 +85,8 @@ object AirClipP2P {
         "stun.hitv.com" to 3478
     )
 
-    // Only shorten the next setup attempts. A new network may work immediately,
-    // so never skip a route or reuse an earlier socket's mapped port.
+    // Diagnostic only. A retry may already be on a new network. Never cut the
+    // STUN, HTTP answer or punch budget based on previous socket failures.
     internal class RetryHistory {
         private val failures = LinkedHashMap<Triple<String, String, String>, Long>()
 
@@ -478,7 +479,20 @@ object AirClipP2P {
             val valStart = offset + 4
             if (valStart + attrLen > end) break
 
-            if (attrType == STUN_ATTR_XOR_MAPPED_ADDRESS && attrLen >= 8 && packet[valStart + 1] == 0x01.toByte()) {
+            if ((attrType == STUN_ATTR_XOR_MAPPED_ADDRESS || attrType == STUN_ATTR_MAPPED_ADDRESS) &&
+                attrLen == 20 && packet[valStart + 1] == 0x02.toByte()) {
+                val masked = attrType == STUN_ATTR_XOR_MAPPED_ADDRESS
+                val port = readUint16BE(packet, valStart + 2) xor (if (masked) STUN_MAGIC_COOKIE ushr 16 else 0)
+                // RFC 5389: IPv6 uses the cookie followed by the 96-bit transaction ID.
+                val ip = InetAddress.getByAddress(ByteArray(16) { i ->
+                    (packet[valStart + 4 + i].toInt() xor (if (masked) packet[4 + i].toInt() else 0)).toByte()
+                })
+                if (port in 1..65535 && isGlobalV6(ip)) {
+                    val mapped = "[${ip.hostAddress}]:$port"
+                    if (masked) return mapped
+                    mappedFallback = mapped
+                }
+            } else if (attrType == STUN_ATTR_XOR_MAPPED_ADDRESS && attrLen == 8 && packet[valStart + 1] == 0x01.toByte()) {
                 val port = readUint16BE(packet, valStart + 2) xor (STUN_MAGIC_COOKIE ushr 16)
                 val b0 = (packet[valStart + 4].toInt() and 0xFF) xor 0x21
                 val b1 = (packet[valStart + 5].toInt() and 0xFF) xor 0x12
@@ -487,7 +501,7 @@ object AirClipP2P {
                 if (port in 1..65535) {
                     return "$b0.$b1.$b2.$b3:$port"
                 }
-            } else if (attrType == STUN_ATTR_MAPPED_ADDRESS && attrLen >= 8 && packet[valStart + 1] == 0x01.toByte()) {
+            } else if (attrType == STUN_ATTR_MAPPED_ADDRESS && attrLen == 8 && packet[valStart + 1] == 0x01.toByte()) {
                 val port = readUint16BE(packet, valStart + 2)
                 val b0 = packet[valStart + 4].toInt() and 0xFF
                 val b1 = packet[valStart + 5].toInt() and 0xFF
@@ -504,7 +518,7 @@ object AirClipP2P {
     }
 
     /**
-     * Concurrent RFC 5389 STUN discovery on an already-bound DatagramSocket + local LAN IPv4 candidates.
+     * Concurrent RFC 5389 STUN discovery plus LAN IPv4 and global IPv6 on the same socket.
      */
     fun discoverCandidates(
         socket: DatagramSocket,
@@ -521,9 +535,9 @@ object AirClipP2P {
                 val futures = stunServers.map { (host, port) ->
                     dnsPool.submit(Callable {
                         runCatching {
-                            val ipv4 = InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 }
-                            ipv4?.let { InetSocketAddress(it, port) }
-                        }.getOrNull()
+                            InetAddress.getAllByName(host).distinct().groupBy { it.address.size }
+                                .values.flatMap { family -> family.take(2) }.map { InetSocketAddress(it, port) }
+                        }.getOrDefault(emptyList())
                     })
                 }.toMutableList()
                 var deadline = deadlineNanos
@@ -533,18 +547,19 @@ object AirClipP2P {
                     // Query each resolved host immediately, even if another resolver hangs.
                     futures.removeAll { future ->
                         if (!future.isDone) return@removeAll false
-                        val target = future.get() ?: return@removeAll true
-                        val tx = ByteArray(12).also(secureRandom::nextBytes)
-                        val bytes = buildStunBindingRequest(tx)
-                        val request = DatagramPacket(bytes, bytes.size, target)
-                        if (runCatching { socket.send(request) }.isSuccess) {
-                            pending[AirClipNet.bytesToHex(tx)] = request
-                            if (retryAt == Long.MAX_VALUE) retryAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(180)
+                        for (target in future.get()) {
+                            val tx = ByteArray(12).also(secureRandom::nextBytes)
+                            val bytes = buildStunBindingRequest(tx)
+                            val request = DatagramPacket(bytes, bytes.size, target)
+                            if (runCatching { socket.send(request) }.isSuccess) {
+                                pending[AirClipNet.bytesToHex(tx)] = request
+                                if (retryAt == Long.MAX_VALUE) retryAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(180)
+                            }
                         }
                         true
                     }
                     if (futures.isEmpty() && pending.isEmpty()) break
-                    if (candidates.isEmpty() && System.nanoTime() >= retryAt) {
+                    if (System.nanoTime() >= retryAt) {
                         for (req in pending.values) runCatching { socket.send(req) }
                         retryAt = Long.MAX_VALUE
                     }
@@ -557,8 +572,11 @@ object AirClipP2P {
                         val tx = AirClipNet.bytesToHex(pkt.data.copyOfRange(8, 20))
                         if (pending[tx]?.socketAddress != pkt.socketAddress) continue
                         pending.remove(tx)
-                        if (candidates.isEmpty()) deadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150))
-                        candidates.add(mapped)
+                        // A private/CGNAT mapping or fast IPv6 reply must not cut off IPv4 STUN.
+                        if (4 in publicFamilies(parseCandidateAddresses(listOf(mapped)))) {
+                            deadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150))
+                        }
+                        if (parseCandidateAddresses(listOf(mapped)).isNotEmpty()) candidates.add(mapped)
                     } catch (_: SocketTimeoutException) {
                         // Check the DNS queue and retransmit deadline.
                     } catch (_: IOException) {
@@ -606,22 +624,28 @@ object AirClipP2P {
         items: List<BatchItem>,
         setupRemainingMs: () -> Long,
         prefs: AirClipPrefs? = null,
+        trace: P2PTrace? = null,
+        discover: (DatagramSocket, Int) -> List<String> = { socket, ms -> discoverCandidates(socket, ms) },
         onStatus: (String) -> Unit = {},
         onItemProgress: (fileIdx: Int, bytesAcked: Long) -> Unit = { _, _ -> }
     ): BatchSendResult {
         if (items.isEmpty()) {
             return BatchSendResult(ok = true, completedCount = 0, bytesTransferred = 0L)
         }
+        val base = serverUrl.trim().trimEnd('/')
+        val peer = Triple(base, fromDeviceId, toDeviceId)
+        val sessionId = "p2p_${AirClipNet.randomHex(8)}"
+        trace?.begin(sessionId, recentFailures.recent(peer, System.nanoTime()))
         // Only setup spends the original selection's budget. Once the peer is
         // connected a large transfer may legitimately take much longer.
         fun expired() = BatchSendResult(false, 0, 0, errorCode = "P2P_TIMEOUT", errorMessage = "等待直连已超时")
         if (setupRemainingMs() <= 0) return expired()
-        val base = serverUrl.trim().trimEnd('/')
         if (base.isEmpty() || token.isBlank()) {
             return BatchSendResult(
                 ok = false,
                 completedCount = 0,
                 bytesTransferred = 0L,
+                errorCode = "P2P_NOT_CONFIGURED",
                 errorMessage = "未配置信令服务器或密钥"
             )
         }
@@ -640,12 +664,11 @@ object AirClipP2P {
 
         val transport = DatagramSocketTransport(socket)
         try {
-            val peer = Triple(base, fromDeviceId, toDeviceId)
-            val quick = recentFailures.recent(peer, System.nanoTime())
             onStatus("正在探测 P2P 候选地址...")
-            val discoveryMs = minOf(setupRemainingMs(), if (quick) 350L else STUN_TIMEOUT_MS.toLong())
+            val discoveryMs = minOf(setupRemainingMs(), STUN_TIMEOUT_MS.toLong())
             if (discoveryMs <= 0) return expired()
-            val localCandidates = discoverCandidates(socket, discoveryMs.toInt())
+            val localCandidates = discover(socket, discoveryMs.toInt())
+            trace?.candidates(true, parseCandidateAddresses(localCandidates))
             if (localCandidates.isEmpty()) {
                 return BatchSendResult(
                     ok = false,
@@ -656,13 +679,14 @@ object AirClipP2P {
                 )
             }
 
-            val sessionId = "p2p_${AirClipNet.randomHex(8)}"
             val sessionKey = deriveSessionKey(token, sessionId)
 
             onStatus("正在通过信令协商 P2P 国内直连...")
-            if (prefs?.loadConfig()?.disconnected == true) return BatchSendResult(false, 0, 0, errorMessage = "已断开服务器")
-            val offerMs = minOf(setupRemainingMs(), if (quick) 1500L else 3000L)
+            if (prefs?.loadConfig()?.disconnected == true) return BatchSendResult(false, 0, 0,
+                errorCode = "ROUTE_DISABLED", errorMessage = "已断开服务器")
+            val offerMs = minOf(setupRemainingMs(), OFFER_TIMEOUT_MS)
             if (offerMs <= 0) return expired()
+            trace?.mark(P2PStep.OFFER, offerMs)
             val offerRes = postP2POffer(
                 serverBaseUrl = base,
                 token = token,
@@ -684,20 +708,23 @@ object AirClipP2P {
                 )
             }
 
+            trace?.mark(P2PStep.ANSWER)
             val peerAddrs = parseCandidateAddresses(offerRes.candidates)
+            trace?.candidates(false, peerAddrs)
             if (peerAddrs.isEmpty()) {
                 return BatchSendResult(
                     ok = false,
                     completedCount = 0,
                     bytesTransferred = 0L,
-                    errorCode = "P2P_NO_CANDIDATES",
+                    errorCode = "P2P_NO_PEER_CANDIDATES",
                     errorMessage = "对端未返回可用的 UDP 候选地址"
                 )
             }
 
             onStatus("正在 UDP 打洞建立国内直连...")
-            val punchMs = minOf(setupRemainingMs(), if (quick) 650L else PUNCH_TIMEOUT_MS)
+            val punchMs = minOf(setupRemainingMs(), PUNCH_TIMEOUT_MS)
             if (punchMs <= 0) return expired()
+            trace?.mark(P2PStep.PUNCH, punchMs)
             val remoteAddr = punchAsInitiator(
                 transport = transport,
                 peerCandidates = peerAddrs,
@@ -714,7 +741,9 @@ object AirClipP2P {
                     errorMessage = if (common.isEmpty()) "UDP 打洞超时，双方缺少可配对的公网地址" else "UDP 打洞超时")
             }
 
+            trace?.punched(remoteAddr)
             return sendBatchOnConnectedTransport(
+                trace = trace,
                 transport = transport,
                 remoteAddr = remoteAddr,
                 sessionKey = sessionKey,
@@ -794,12 +823,13 @@ object AirClipP2P {
         fun nowMs() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
         val deadline = nowMs() + timeoutMs
         var nextSendAt = nowMs()
+        val targets = peerCandidates.toMutableSet()
         val recvBuf = ByteArray(2048)
 
         while (nowMs() < deadline) {
             val now = nowMs()
             if (now >= nextSendAt) {
-                for (cand in peerCandidates) {
+                for (cand in targets) {
                     runCatching { transport.send(punchPkt, punchPkt.size, cand) }
                 }
                 nextSendAt = now + PUNCH_INTERVAL_MS
@@ -809,13 +839,13 @@ object AirClipP2P {
             val pkt = transport.receive(recvBuf, waitMs) ?: continue
             if (nowMs() >= deadline) return null
             val punchType = verifyPunchPacket(pkt.data, pkt.length, sessionKey, sessionId, ROLE_RESPONDER)
-            if (punchType != null) {
-                if (punchType == TYPE_PUNCH) {
-                    repeat(3) {
-                        runCatching { transport.send(punchAckPkt, punchAckPkt.size, pkt.sender) }
-                    }
-                }
-                return pkt.sender
+            if (punchType == TYPE_PUNCH_ACK) return pkt.sender
+            if (punchType == TYPE_PUNCH) {
+                // A one-way path can win the first packet race. Keep probing all
+                // paths, including the authenticated peer's observed NAT port.
+                repeat(3) { runCatching { transport.send(punchAckPkt, punchAckPkt.size, pkt.sender) } }
+                runCatching { transport.send(punchPkt, punchPkt.size, pkt.sender) }
+                if (targets.size < peerCandidates.size + 8) targets.add(pkt.sender)
             }
         }
         return null
@@ -833,6 +863,7 @@ object AirClipP2P {
         items: List<BatchItem>,
         policyProvider: () -> RoutePolicy? = { null },
         onPolicy: (JSONObject) -> Unit = {},
+        trace: P2PTrace? = null,
         onItemProgress: (fileIdx: Int, bytesAcked: Long) -> Unit = { _, _ -> }
     ): BatchSendResult {
         val encCipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -866,8 +897,11 @@ object AirClipP2P {
                 syncSource = item.req.syncSource
             )
 
+            var phase = SendPhase.START
+            trace?.mark(P2PStep.FILE_START)
             try {
                 val fileBytes = sendSingleFile(
+                    advance = { phase = it; trace?.mark(it.step) },
                     transport = transport,
                     remoteAddr = remoteAddr,
                     sessionKey = sessionKey,
@@ -893,8 +927,8 @@ object AirClipP2P {
                     ok = false,
                     completedCount = completedCount,
                     bytesTransferred = totalBytesSent,
-                    errorCode = if (e is RouteRejected) "ROUTE_DISABLED" else "P2P_TRANSFER_ERROR",
-                    errorMessage = if (e is RouteRejected) e.message else "P2P 直连后传输中断"
+                    errorCode = if (e is RouteRejected) "ROUTE_DISABLED" else phase.code,
+                    errorMessage = if (e is RouteRejected) e.message else phase.message
                 )
             }
         }
@@ -936,7 +970,18 @@ object AirClipP2P {
 
     private class RouteRejected : IOException("对方已关闭 P2P 直连")
 
+    private enum class SendPhase(val step: P2PStep, val code: String, val message: String) {
+        START(P2PStep.FILE_START, "P2P_START_ERROR", "P2P 文件开始未获确认"),
+        READY(P2PStep.START_ACK, "P2P_BODY_ERROR", "P2P 已连接，未能读取文件或发送授权已失效"),
+        SENDING(P2PStep.BODY, "P2P_DATA_ERROR", "P2P 正文传输中断，未获得首个数据确认"),
+        ACKED(P2PStep.FIRST_DATA_ACK, "P2P_DATA_ERROR", "P2P 正文传输中断，已收到部分数据确认"),
+        END(P2PStep.RECEIPT, "P2P_RECEIPT_ERROR", "P2P 最终回执不明"),
+        REJECTED(P2PStep.PEER_ERROR, "P2P_PEER_REJECTED", "P2P 对端校验或保存失败"),
+        RECEIVED(P2PStep.RECEIVED, "P2P_TRANSFER_ERROR", "P2P 已获回执，本地状态更新失败")
+    }
+
     private fun sendSingleFile(
+        advance: (SendPhase) -> Unit,
         transport: UdpTransport,
         remoteAddr: InetSocketAddress,
         sessionKey: ByteArray,
@@ -993,6 +1038,7 @@ object AirClipP2P {
             throw IOException("P2P 等待对端 FILE_START_ACK 超时")
         }
 
+        advance(SendPhase.READY)
         // 2. Streaming DATA transfer with 256-packet sliding window, SACK fast-retransmit & adaptive RTO
         val sha256 = MessageDigest.getInstance("SHA-256")
         val unacked = TreeMap<Int, SentChunk>()
@@ -1057,6 +1103,7 @@ object AirClipP2P {
                     }
                     sha256.update(chunkBytes)
                     totalBytesRead += chunkBytes.size
+                    if (nextSeqToRead == 0) advance(SendPhase.SENDING)
                     val sentNow = System.currentTimeMillis()
                     val chunk = SentChunk(seq = nextSeqToRead, data = chunkBytes, lastSentMs = sentNow)
                     unacked[nextSeqToRead] = chunk
@@ -1099,6 +1146,8 @@ object AirClipP2P {
 
                 if (frame.type == TYPE_SACK) {
                     val sack = decodeSack(frame.payload) ?: continue
+                    if (sack.ackBase !in 0..nextSeqToRead) continue
+                    val first = bytesAcked == 0L
                     val recvNow = System.currentTimeMillis()
                     peerRwnd = sack.rwnd.coerceIn(1, MAX_WINDOW)
 
@@ -1162,6 +1211,7 @@ object AirClipP2P {
                         cwnd = (cwnd + delta).coerceAtMost(MAX_WINDOW)
                     }
                     if (progressed) {
+                        if (first) advance(SendPhase.ACKED)
                         lastProgressMs = recvNow
                         onProgress(bytesAcked)
                     }
@@ -1170,6 +1220,7 @@ object AirClipP2P {
         }
 
         // 3. FILE_END handshake (40-byte payload: totalBytes uint64 BE + 32B SHA-256)
+        advance(SendPhase.END)
         val fileEndPayload = encodeFileEnd(totalBytesRead, sha256.digest())
         val endDeadline = System.currentTimeMillis() + 8000L
         var nextEndSend = 0L
@@ -1193,12 +1244,14 @@ object AirClipP2P {
             val waitMs = (minOf(endDeadline, nextEndSend) - System.currentTimeMillis()).toInt().coerceIn(5, 50)
             val pkt = transport.receive(recvBuf, waitMs) ?: continue
             val decoded = openFrame(sessionKey, pkt.data, pkt.length, ROLE_RESPONDER, decCipher, keySpec) ?: continue
-            if (decoded.type == TYPE_FILE_END_ACK && decoded.fileIdx == fileIdx && decoded.payload.isNotEmpty()) {
+            if (decoded.type == TYPE_FILE_END_ACK && decoded.fileIdx == fileIdx && decoded.payload.size == 1) {
                 return if (decoded.payload[0] == FILE_END_OK) {
+                    advance(SendPhase.RECEIVED)
                     onProgress(totalBytesRead)
                     totalBytesRead
                 } else {
-                    throw IOException("P2P 对端校验失败 (SHA-256/长度不匹配)")
+                    advance(SendPhase.REJECTED)
+                    throw IOException("P2P 对端校验或保存失败")
                 }
             }
         }
@@ -1221,25 +1274,39 @@ object AirClipP2P {
         token: String,
         sessionId: String,
         peerCandidateStrings: List<String>,
-        sendAnswer: (localCandidates: List<String>) -> Unit,
+        sendAnswer: (localCandidates: List<String>) -> Boolean,
+        trace: P2PTrace = P2PTrace(sessionId = sessionId),
+        discover: (DatagramSocket, Int) -> List<String> = { socket, ms -> discoverCandidates(socket, ms) },
         onActivity: () -> Unit = {},
         negotiate: (FileStartMeta, JSONObject?) -> Pair<Boolean, RoutePolicy?> = { _, _ -> true to null },
         onReceiveFile: (meta: FileStartMeta, stream: InputStream) -> Boolean
     ): SessionReceiveResult {
+        trace.begin(sessionId, retry = false)
+        fun failed(code: String, message: String): SessionReceiveResult {
+            trace.fail(code)
+            trace.finish(null, false)
+            return SessionReceiveResult(false, 0, 0, message)
+        }
         val socket = try {
             createTunedSocket()
-        } catch (e: Exception) {
-            return SessionReceiveResult(ok = false, filesReceived = 0, totalBytes = 0L, errorMessage = e.message)
+        } catch (_: Exception) {
+            return failed("P2P_SOCKET_ERROR", "P2P UDP 套接字不可用")
         }
         val transport = DatagramSocketTransport(socket)
         try {
-            val localCandidates = discoverCandidates(socket, STUN_TIMEOUT_MS)
-            sendAnswer(localCandidates)
-            if (localCandidates.isEmpty()) return SessionReceiveResult(false, 0, 0, "未获取到本机 UDP 候选地址")
-
-            val sessionKey = deriveSessionKey(token, sessionId)
+            val localCandidates = discover(socket, STUN_TIMEOUT_MS)
+            trace.candidates(true, parseCandidateAddresses(localCandidates))
             val peerAddrs = parseCandidateAddresses(peerCandidateStrings)
-            return runResponderSession(
+            trace.candidates(false, peerAddrs)
+            if (!runCatching { sendAnswer(localCandidates) }.getOrDefault(false)) {
+                return failed("P2P_ANSWER_REJECTED", "P2P 应答未进入 WebSocket 发送队列")
+            }
+            trace.mark(P2PStep.ANSWER_QUEUED)
+            if (localCandidates.isEmpty()) return failed("P2P_NO_CANDIDATES", "未获取到本机 UDP 候选地址")
+            if (peerAddrs.isEmpty()) return failed("P2P_NO_PEER_CANDIDATES", "未收到可用的对端 UDP 候选地址")
+            val sessionKey = deriveSessionKey(token, sessionId)
+            val result = runResponderSession(
+                trace = trace,
                 transport = transport,
                 peerCandidates = peerAddrs,
                 sessionKey = sessionKey,
@@ -1248,6 +1315,10 @@ object AirClipP2P {
                 negotiate = negotiate,
                 onReceiveFile = onReceiveFile
             )
+            trace.finish(if (result.filesReceived > 0) "p2p" else null, result.ok)
+            return result
+        } catch (_: Exception) {
+            return failed("P2P_RECEIVE_ERROR", "P2P 接收中断")
         } finally {
             transport.close()
         }
@@ -1262,6 +1333,7 @@ object AirClipP2P {
         sessionKey: ByteArray,
         sessionId: String,
         punchTimeoutMs: Long = PUNCH_TIMEOUT_MS,
+        trace: P2PTrace? = null,
         onActivity: () -> Unit = {},
         negotiate: (FileStartMeta, JSONObject?) -> Pair<Boolean, RoutePolicy?> = { _, _ -> true to null },
         onReceiveFile: (meta: FileStartMeta, stream: InputStream) -> Boolean
@@ -1272,12 +1344,13 @@ object AirClipP2P {
 
         val punchPkt = buildPunchPacket(TYPE_PUNCH, ROLE_RESPONDER, sessionKey, sessionId)
         val punchAckPkt = buildPunchPacket(TYPE_PUNCH_ACK, ROLE_RESPONDER, sessionKey, sessionId)
-        val recvBuf = ByteArray(2048)
+        val recvBuf = ByteArray(65535) // FILE_START metadata can exceed a single 2 KiB buffer.
 
         // Phase 1: Punch until verified PUNCH / PUNCH_ACK or direct encrypted FILE_START
         var remoteAddr: InetSocketAddress? = null
         var firstFrame: Frame? = null
         // Match the Windows responder's grace for answer delivery through WS + HTTP.
+        trace?.mark(P2PStep.PUNCH, punchTimeoutMs + 1500L)
         val punchDeadline = System.currentTimeMillis() + punchTimeoutMs + 1500L
         var nextPunchSend = 0L
 
@@ -1312,12 +1385,12 @@ object AirClipP2P {
             }
         }
 
-        var lockedRemote = remoteAddr ?: return SessionReceiveResult(
-            ok = false,
-            filesReceived = 0,
-            totalBytes = 0L,
-            errorMessage = "P2P 应答端打洞超时"
-        )
+        if (remoteAddr == null) {
+            trace?.fail("P2P_PUNCH_TIMEOUT")
+            return SessionReceiveResult(false, 0, 0, "P2P 应答端打洞超时")
+        }
+        var lockedRemote: InetSocketAddress = remoteAddr
+        trace?.punched(lockedRemote)
 
         // Phase 2: Multi-file streaming receive
         var nonceCounter = 0
@@ -1340,13 +1413,18 @@ object AirClipP2P {
         var lastSackSentMs = System.currentTimeMillis()
         var lastActivityMs = System.currentTimeMillis()
 
-        val completedFiles = HashSet<Int>()
+        val completedFiles = HashMap<Int, Byte>()
+        val batchIndices = HashSet<Int>()
+        var declaredBatch: String? = null
+        var expectedFiles = 0
+        var interrupted = false
         var filesReceived = 0
         var sessionTotalBytes = 0L
 
         var routeReply = ByteArray(0)
         var rejected = false
-        fun sendControl(type: Byte, fileIdx: Int, seq: Int, payload: ByteArray, repeatCount: Int = 1) {
+        fun sendControl(type: Byte, fileIdx: Int, seq: Int, payload: ByteArray, repeatCount: Int = 1): Boolean {
+            var sent = false
             repeat(repeatCount) {
                 val frame = sealFrame(
                     sessionKey = sessionKey,
@@ -1359,8 +1437,9 @@ object AirClipP2P {
                     reusableCipher = encCipher,
                     reusableKeySpec = keySpec
                 )
-                runCatching { transport.send(frame, frame.size, lockedRemote) }
+                if (runCatching { transport.send(frame, frame.size, lockedRemote) }.isSuccess) sent = true
             }
+            return sent
         }
 
         fun sendSackNow(fileIdx: Int) {
@@ -1368,12 +1447,15 @@ object AirClipP2P {
             val rwnd = (MAX_WINDOW - activeOoo.size - qSize).coerceIn(1, MAX_WINDOW)
             val bitmap = buildSackBitmap(activeExpectedSeq, activeOoo.keys)
             val sackPayload = encodeSack(activeExpectedSeq, bitmap, rwnd)
-            sendControl(TYPE_SACK, fileIdx, activeExpectedSeq, sackPayload)
+            if (sendControl(TYPE_SACK, fileIdx, activeExpectedSeq, sackPayload) && activeBytesWritten > 0) {
+                trace?.mark(P2PStep.FIRST_DATA_ACK)
+            }
             packetsSinceSack = 0
             lastSackSentMs = System.currentTimeMillis()
         }
 
         fun abortActiveFile(reason: String) {
+            interrupted = true
             activeStream?.abort(IOException(reason))
             activeSinkFuture?.let { f -> runCatching { f.get(3, TimeUnit.SECONDS) } }
             activeFileIdx = null
@@ -1395,10 +1477,13 @@ object AirClipP2P {
             }
 
             val actualDigest = activeSha256?.digest() ?: ByteArray(0)
+            val expectedSize = activeMeta?.size ?: -1L
             val valid = (activeBytesWritten == endInfo.totalBytes) &&
-                activeOoo.isEmpty() &&
+                (expectedSize < 0 || expectedSize == activeBytesWritten) && activeOoo.isEmpty() &&
                 MessageDigest.isEqual(actualDigest, endInfo.sha256)
 
+            trace?.mark(P2PStep.RECEIPT)
+            var status = FILE_END_ERR
             if (valid) {
                 activeStream?.finishEof()
                 val sinkOk = try {
@@ -1407,17 +1492,19 @@ object AirClipP2P {
                     false
                 }
                 if (sinkOk) {
-                    completedFiles.add(fIdx)
+                    status = FILE_END_OK
                     filesReceived += 1
                     sessionTotalBytes += activeBytesWritten
-                    sendControl(TYPE_FILE_END_ACK, fIdx, activeExpectedSeq, byteArrayOf(FILE_END_OK), repeatCount = 3)
-                } else {
-                    sendControl(TYPE_FILE_END_ACK, fIdx, activeExpectedSeq, byteArrayOf(FILE_END_ERR), repeatCount = 3)
                 }
             } else {
                 activeStream?.abort(IOException("P2P 文件 SHA-256 或长度校验失败"))
                 activeSinkFuture?.let { f -> runCatching { f.get(3, TimeUnit.SECONDS) } }
-                sendControl(TYPE_FILE_END_ACK, fIdx, activeExpectedSeq, byteArrayOf(FILE_END_ERR), repeatCount = 3)
+            }
+            // Cache negative receipts too. A delayed retransmission must never reopen the sink.
+            completedFiles[fIdx] = status
+            if (status != FILE_END_OK) trace?.fail("P2P_RECEIVE_ERROR")
+            if (sendControl(TYPE_FILE_END_ACK, fIdx, activeExpectedSeq, byteArrayOf(status), repeatCount = 3)) {
+                trace?.mark(P2PStep.RECEIPT_SENT)
             }
 
             activeFileIdx = null
@@ -1472,6 +1559,17 @@ object AirClipP2P {
                     }
                     val raw = String(frame.payload, Charsets.UTF_8)
                     val meta = decodeFileStartJson(raw) ?: return true
+                    trace?.bindBatch(meta.batchId)
+                    trace?.mark(P2PStep.FILE_START)
+                    if (declaredBatch == null) {
+                        declaredBatch = meta.batchId
+                        expectedFiles = meta.batchTotal
+                    }
+                    if (declaredBatch != meta.batchId || meta.batchTotal != expectedFiles ||
+                        meta.batchIndex !in 0 until expectedFiles || !batchIndices.add(meta.batchIndex)) {
+                        interrupted = true
+                        return false
+                    }
                     val incoming = runCatching { JSONObject(raw).optJSONObject("policy") }.getOrNull()
                     val (accepted, policy) = negotiate(meta, incoming)
                     val reply = JSONObject().put("policy", policy?.json())
@@ -1500,7 +1598,7 @@ object AirClipP2P {
                             false
                         }
                     })
-                    sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, routeReply)
+                    if (sendControl(TYPE_FILE_START_ACK, frame.fileIdx, 0, routeReply)) trace?.mark(P2PStep.START_ACK)
                 }
 
                 TYPE_DATA -> {
@@ -1552,8 +1650,8 @@ object AirClipP2P {
                 }
 
                 TYPE_FILE_END -> {
-                    if (frame.fileIdx in completedFiles) {
-                        sendControl(TYPE_FILE_END_ACK, frame.fileIdx, frame.seq, byteArrayOf(FILE_END_OK), repeatCount = 2)
+                    completedFiles[frame.fileIdx]?.let { status ->
+                        sendControl(TYPE_FILE_END_ACK, frame.fileIdx, frame.seq, byteArrayOf(status), repeatCount = 2)
                         return true
                     }
                     if (activeFileIdx != frame.fileIdx) return true
@@ -1603,11 +1701,15 @@ object AirClipP2P {
                 keepRunning = handleFrame(frame)
             }
 
-            return SessionReceiveResult(
-                ok = !rejected && (filesReceived > 0 || activeFileIdx == null),
-                filesReceived = filesReceived,
-                totalBytes = sessionTotalBytes
-            )
+            val error = when {
+                rejected -> "P2P 直连未获授权"
+                FILE_END_ERR in completedFiles.values -> "P2P 本机校验或保存失败"
+                interrupted || filesReceived == 0 || filesReceived != expectedFiles -> "P2P 接收未完成"
+                else -> null
+            }
+            if (rejected) trace?.fail("ROUTE_DISABLED")
+            else if (error != null && FILE_END_ERR !in completedFiles.values) trace?.fail("P2P_INCOMPLETE")
+            return SessionReceiveResult(error == null, filesReceived, sessionTotalBytes, error)
         } finally {
             if (activeFileIdx != null) {
                 abortActiveFile("会话结束")

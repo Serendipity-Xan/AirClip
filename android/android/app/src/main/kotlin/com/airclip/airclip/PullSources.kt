@@ -3,7 +3,7 @@ package com.airclip.airclip
 import android.content.SharedPreferences
 
 /** Local preference only. The group switch and device mutation share the Routes lock. */
-internal class PullSources(private val store: SharedPreferences) {
+internal class PullSources(private val store: SharedPreferences, private val local: LocalDeviceList) {
     private val id get() = store.getString("pull_source_id", "").orEmpty()
 
     fun clear(edit: SharedPreferences.Editor, only: String? = null) {
@@ -25,7 +25,7 @@ internal class PullSources(private val store: SharedPreferences) {
         val self = choices.config.deviceId
         val edit = store.edit()
         if (enabled) {
-            if (choices.config.pullRestriction(peer) != null || !store.getBoolean("keep_${choice.id}", true)) return false
+            if (choices.config.pullRestriction(peer) != null || !local.keep(choices.config.token, choice.id)) return false
             edit.putString("pull_source_id", choice.id).putString("pull_source_self", self)
                 .putString("pull_source_fp", choice.fingerprint)
         } else {
@@ -38,7 +38,7 @@ internal class PullSources(private val store: SharedPreferences) {
     fun fields(cfg: AirClipConfig, peer: DeviceInfo) = mapOf(
         "epoch" to cfg.connectionEpoch, "revision" to cfg.deviceRevision,
         "default_pull_source" to matches(cfg.deviceId, peer),
-        "can_default_pull" to store.getBoolean("keep_${peer.deviceId}", true),
+        "can_default_pull" to local.keep(cfg.token, peer.deviceId),
         "pull_restriction" to cfg.pullRestriction(peer)
     )
 }

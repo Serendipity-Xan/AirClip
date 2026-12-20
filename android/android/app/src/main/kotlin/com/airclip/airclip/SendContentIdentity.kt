@@ -24,7 +24,8 @@ internal class SendContentIdentity {
             digest.update(block, 0, n)
             copy?.write(block, 0, n)
         }
-        check(size < 0 || count == size)
+        // A provider can block in the final read while the Activity loses its grant.
+        check(valid() && (size < 0 || count == size))
         val actual = AirClipNet.bytesToHex(digest.digest())
         check(hash == null || hash == actual) { "原文件内容已变化，请重新选择" }
         hash = actual

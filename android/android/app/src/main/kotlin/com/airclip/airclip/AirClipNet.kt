@@ -571,14 +571,7 @@ object AirClipNet {
                 if (code == 200) {
                     val json = JSONObject(body)
                     val arr = json.optJSONArray("devices") ?: JSONArray()
-                    val devices = mutableListOf<DeviceInfo>()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        // A server roster cannot attest local LAN reachability.
-                        val d = DeviceInfo.fromJson(obj, fallbackPlatform = "").copy(lanReachable = false)
-                        if (d.deviceId.isNotBlank()) devices.add(d)
-                    }
-                    Result.success(Pair(devices, elapsedMs))
+                    Result.success(Pair(DeviceInfo.serverDevices(arr), elapsedMs))
                 } else if (code == 401 || code == 403) {
                     Result.failure(IllegalStateException("鉴权失败 (HTTP $code)，请检查 Token"))
                 } else {
@@ -840,7 +833,7 @@ object AirClipNet {
                 vpsReachable = true
                 vpsLatency = elapsed
                 for (d in devices) {
-                    if (d.deviceId == config.deviceId || (!d.online && prefs.isRemoved(d.deviceId))) continue
+                    if (d.deviceId == config.deviceId) continue
                     val prev = mergedById[d.deviceId] ?: cachedById[d.deviceId]
                     val mergedAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct()
                     val fp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() }
@@ -850,7 +843,12 @@ object AirClipNet {
                     )
                 }
             } else {
-                vpsError = regResult.exceptionOrNull()?.message ?: "无法连接公网服务端"
+                vpsError = when (val failure = regResult.exceptionOrNull()) {
+                    is java.io.IOException -> "服务器不可达"
+                    is IllegalStateException -> if (failure.message?.startsWith("鉴权失败 (HTTP ") == true)
+                        "服务器认证失败" else "设备名单获取失败"
+                    else -> "设备名单获取失败"
+                }
             }
         } else {
             // Pure-LAN mode or VPS toggle disabled: not an error
@@ -861,7 +859,7 @@ object AirClipNet {
         if (!vpsReachable) {
             for (d in cachedById.values) {
                 if (d.deviceId != config.deviceId) {
-                    mergedById[d.deviceId] = d.copy(online=false,lanReachable=false,bestLanAddr="")
+                    mergedById[d.deviceId] = d.copy(online = false, publicOnline = null, lanReachable = false, bestLanAddr = "")
                 }
             }
         }
@@ -874,13 +872,17 @@ object AirClipNet {
         }
         for (u in udpDevices) {
             if (u.deviceId == config.deviceId) continue
-            val existing = mergedById[u.deviceId] ?: cachedById[u.deviceId]
-            mergedById[u.deviceId] = u.mergeUdp(existing)
+            val current = mergedById[u.deviceId]
+            val existing = current ?: cachedById[u.deviceId]
+            val sameIdentity = current?.lanCertFp.isNullOrBlank() || current?.lanCertFp == u.lanCertFp
+            mergedById[u.deviceId] = u.mergeUdp(existing).copy(
+                publicOnline = if (sameIdentity) current?.publicOnline else null
+            )
         }
 
         // 4. Even peers with LAN file transfer disabled can exchange settings.
         val probedDevices = mergedById.values.map { dev ->
-            if (!useLan) {
+            if (!useLan || prefs.isRemoved(dev.deviceId)) {
                 dev.copy(
                     lanReachable = false,
                     lanLatencyMs = -1L,
@@ -907,9 +909,10 @@ object AirClipNet {
                 val result = if (lanProbe == null && manual.isNotBlank()) {
                     probeLanAddresses(listOf(manual), dev.lanCertFp, config.token, dev.deviceId, config.lanProbeTimeoutMs)
                 } else lanProbe
-                if (result != null) {
+                if (result != null && result.deviceId == dev.deviceId) {
                     dev.copy(
                         online = true,
+                        lastSeen = System.currentTimeMillis() / 1000L,
                         lanReachable = true,
                         lanLatencyMs = result.latencyMs,
                         lanAddrs = dev.lanAddrs.sortedByDescending { it == result.addr },
@@ -931,19 +934,28 @@ object AirClipNet {
             }
         }
 
-        if (prefs.saveCachedDevices(probedDevices, config.connectionEpoch, config.deviceRevision)) {
-            probedDevices.filter { it.lanReachable }.forEach {
+        // A signed discovery reply is evidence of prior contact even if the subsequent ping failed.
+        val discovered = udpDevices.mapTo(mutableSetOf()) { it.deviceId }
+        val accepted = prefs.saveCachedDevices(probedDevices, config.connectionEpoch, config.deviceRevision, discovered)
+        if (accepted) {
+            prefs.candidates(probedDevices, config).filter { it.lanReachable }.forEach {
                 Routes.syncLan(prefs, it, it.bestLanAddr, config.connectionEpoch)
             }
         }
 
-        val candidates=prefs.candidates(probedDevices,config)
+        // Include previously visible peers omitted by this roster, without treating them as online.
+        val choices = prefs.targetChoices()
+        val candidates = choices.devices
+        if (!accepted || choices.config.connectionEpoch != config.connectionEpoch ||
+            choices.config.deviceRevision != config.deviceRevision) {
+            return RefreshSummary(false, -1L, null, 0, candidates)
+        }
 
         return RefreshSummary(
             vpsReachable = vpsReachable,
             vpsLatencyMs = vpsLatency,
             vpsError = vpsError,
-            udpDiscoveredCount = udpDevices.size,
+            udpDiscoveredCount = candidates.count { it.deviceId in discovered },
             devices = candidates
         )
     }
@@ -1373,7 +1385,8 @@ object AirClipNet {
             return PushItemResult(false, -1, "failed", 0, errorMessage = "发送授权已失效")
         }
         val permit = try {
-            if (resumeId == null) RelayPermit.request(sendClient, base, token, req, consent?.option == SendOption.STORAGE, ::current) else null
+            if (resumeId != null) null else consent?.takePermit(req, ::current)
+                ?: RelayPermit.request(sendClient, base, token, req, consent?.option == SendOption.STORAGE, ::current)
         } catch (_: RelayPermit.Offline) {
             return PushItemResult(false, 409, "failed", 0, "PREFLIGHT_OFFLINE", "目标设备已离线，未上传")
         } catch (_: Exception) {

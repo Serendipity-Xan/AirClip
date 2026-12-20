@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/directhttp"
 	"airclip/pc-windows/internal/protocol"
 )
 
@@ -52,7 +53,7 @@ func (u *relayUpload) endpoint() string {
 
 // The first init alone can authorize v1. In particular, a missing status
 // endpoint after a dropped PUT is never permission to start a second upload.
-func (u *relayUpload) request(ctx context.Context, method, suffix string, payload []byte) (relayReply, error) {
+func (u *relayUpload) request(ctx context.Context, method, suffix string, payload []byte) (_ relayReply, resultErr error) {
 	var reply relayReply
 	if !u.allowed() {
 		return reply, errRelayChanged
@@ -75,7 +76,12 @@ func (u *relayUpload) request(ctx context.Context, method, suffix string, payloa
 		req.Header.Set("X-AirClip-SHA256", hex.EncodeToString(sum[:]))
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
-	resp, err := u.sender.relayClient.Do(req)
+	var resp *http.Response
+	if g := u.sender.storage; g != nil && g.trace != nil && method == http.MethodPost && suffix == "init" {
+		start := time.Now()
+		defer func() { g.trace("handshake", directhttp.Outcome(resp, err), start, resultErr) }()
+	}
+	resp, err = u.sender.relayClient.Do(req)
 	if err != nil {
 		return reply, fmt.Errorf("%w: %w", errRelayTransient, err)
 	}

@@ -1,77 +1,89 @@
 // Embedded before desktop.js. All dynamic values use the shared escape helpers.
 const settingTitles = {
-  connection: '连接与配对', performance: '传输通道与性能', shortcuts: '剪贴板与快捷方式',
-  general: '通用与权限', appearance: '外观与主题', about: '关于 AirClip', dropPosition: '投递浮窗位置',
+  devices: '本机与设备', network: '网络与传输', clipboard: '剪贴板', dropPosition: '投递浮窗',
+  shortcuts: '快捷键与系统', storage: '存储与历史', appearance: '通知与外观', about: '关于',
 };
 let subpage = '', settingsTop = 0, changingAppearance = false;
 function openSettings(next) {
   if (!subpage) settingsTop = $('main').scrollTop;
   const previous = subpage;
-  if (previous === 'dropPosition') {
-    leaveDropPosition();
-    if (!next) next = 'shortcuts';
-  }
+  if (previous === 'dropPosition') leaveDropPosition()?.catch(report);
   subpage = next;
   $('#editor')?.remove();
   section.querySelector('header').innerHTML = next ?
-    `<div class="row">${tool('pref-', next === 'dropPosition' ? '返回剪贴板与快捷方式' : '返回设置', 'back')}<h1>${settingTitles[next]}</h1></div>` : '<h1>设置</h1>';
+    `<div class="row">${tool('pref-', '返回设置', 'back')}<h1>${settingTitles[next]}</h1></div>` : '<h1>设置</h1>';
   render();
-  if (next === 'connection' || next === 'performance') mountEditor(next);
+  if (next === 'network') mountEditor();
   $('main').scrollTop = next ? 0 : settingsTop;
   if (next === 'dropPosition') mountDropPosition();
-  const focus = next && previous !== 'dropPosition' ? 'pref-' : 'pref-' + previous;
+  const focus = next ? 'pref-' : 'pref-' + previous;
   section.querySelector(`[data-action="${focus}"]`)?.focus({preventScroll:true});
   animatePage();
 }
+function deviceSummary(id) {
+  if (!id) return '多台时询问';
+  const d = s.devices.find(p => !p.hidden && p.id === id);
+  if (!d) return '未发现 · ' + id.slice(-6);
+  return homePeerName(d, s.devices);
+}
 function settingsIndex() {
   const entry = (key, icon, tone, value, extra) => settingItem('pref-' + key, icon, tone, settingTitles[key], value, extra);
-  return heading('核心连接') + list(
-    entry('connection', 'pair', 'accent', `${serverState()} · ${s.name}`) +
-    entry('performance', 'route', 'good', `${s.disconnect ? '已断开服务器' : s.lanOnly ? '默认仅局域网' : '按设备选择通道'} · 中转并发上限 ${s.relayThreads} 线程`)) +
-    heading('功能与体验') + list(
-    entry('shortcuts', 'key', 'purple', `发送剪贴板${s.clipboardKey ? ' ' + s.clipboardKey : ''} · 拖拽与投递浮窗`) +
-    entry('general', 'settings', 'blue', '开机启动、发送通知、接收位置与缓存') +
-    entry('appearance', 'palette', 'accent', `${themes[s.theme || 'dark']} · ${accents[accentKey()][0]}`, '<i class="sample"></i>')) +
-    `<div class="standalone">${list(settingItem('nav2','devices','accent','设备管理',`别名与离线发送 · ${visible().length} 台设备`))}</div>` +
-    heading('信息') + list(entry('about','bolt','warn',`v${appVersion} · Windows 客户端`));
+  const clipboard = s.autoCopy === false ? '自动写入已关闭' : `${s.atomic ? '整批' : '逐个'}自动写入`;
+  const keys = s.clipboardKey ? '发送剪贴板 ' + s.clipboardKey : '发送剪贴板快捷键未启用';
+  const startup = system.autostart == null ? '' : ` · 开机启动${system.autostart ? '已开启' : '已关闭'}`;
+  return list(
+    entry('devices','devices','accent',`${s.name} · ${s.target ? '默认发送至 ' + deviceSummary(s.target) : '多台设备时询问发送目标'}`) +
+    entry('network','route','good',`${serverState()} · ${s.lanOnly ? '默认仅局域网' : '按设备选择通道'} · 并发上限 ${s.relayThreads}`) +
+    entry('clipboard','clip','purple',`${clipboard} · 单张图片按${s.bitmap ? '位图' : '文件'}写入`) +
+    entry('dropPosition','window','blue',dropPositionSummary())) +
+    `<div class="standalone">${list(
+    entry('shortcuts','key','accent',keys + startup) +
+    entry('storage','folder','good',`缓存与记录保留 ${s.cacheDays} 天 · 缓存上限 ${s.cacheMB} MiB`) +
+    entry('appearance','palette','purple',`${themes[s.theme || 'dark']} · ${accents[accentKey()][0]} · ${sendNoticeSelection().enabled ? sendNoticeSummary() : '发送通知已关闭'}`, '<i class="sample"></i>') +
+    entry('about','bolt','warn',`v${appVersion} · Windows 客户端`))}</div>`;
 }
-function connectionSettings() {
+function deviceSettings() {
   return heading('快速配对') + `<div class="panel"><h3>连接手机</h3><p>打开手机 AirClip 扫码，或在手机上导入配对链接。二维码和链接内含共享密钥，请勿分享。</p>
     <div class="grid wide">${btn('pair','显示二维码','pair','primary')}${btn('copyPair','复制配对链接','clip','secondary')}</div></div>` +
-    heading('本机信息',pill(serverState(),s.online ? 'good' : 'sub')) + list(
-      settingItem('local','computer','accent',s.name,`设备 ID · ${s.id}`) +
-      settingItem('target','devices','good','默认发送目标',s.target ? (target() ? nameOf(target()) : s.target.slice(-6)) : '自动选择 · 优先局域网'));
+    heading('设备与默认选择') + list(
+      settingItem('rename','computer','accent','本机名称',s.name) +
+      settingItem('nav2','devices','blue','设备管理',`${visible().length} 台可见设备 · 备注、隐藏与移除`) +
+      settingItem('target','send','good','默认发送目标',deviceSummary(s.target)) +
+      settingItem('source','clip','purple','默认拉取来源',deviceSummary(s.pullSource)));
 }
-function performanceSettings() {
+function networkSettings() {
   const peers = s.devices.map((d,i) => d.hidden ? '' : settingItem('device'+i,deviceIcon(d),d.conflict ? 'warn' : 'good',
-    nameOf(d), `${maskName(d.mask)} · ${syncText(d)}`)).join('');
-  return heading('双向传输通道') + list((peers || settingItem('pair','pair','accent','扫码配对','配对后可为每台设备分别设置通道')) +
+    homePeerName(d, s.devices), routeSummary(d))).join('');
+  return heading('连接',pill(serverState(),s.online ? 'good' : 'sub')) + list(
+    toggleItem('disconnect','cloud','blue','完全断开服务器',s.disconnect,'停止服务器同步、P2P 和中转，局域网仍可交换通道设置') +
     toggleItem('lanOnly','wifi','good','默认仅通过局域网发送',s.lanOnly,'仅适用于未单独设置通道的设备') +
-    toggleItem('disconnect','cloud','blue','完全断开服务器',s.disconnect,'停止服务器同步、P2P 和中转，局域网仍可交换通道设置'));
+    settingItem('port','route','accent','局域网直连端口',String(s.lanPort))) +
+    heading('双向传输通道') + list(peers || settingItem('pair','pair','accent','扫码配对','配对后可为每台设备分别设置通道'));
 }
 // The live device list is replaced on snapshots, while these native controls
 // stay mounted for the lifetime of a subpage, including during IME composition.
-function mountEditor(next) {
+function mountEditor() {
   const editor = document.createElement('div');
   editor.id = 'editor';
   section.append(editor);
-  if (next === 'connection') {
-    editor.innerHTML = heading('服务器与共享密钥') + `<div class="panel">
+  editor.connection = {version:s.sendGroup, address:s.server};
+  editor.innerHTML = heading('服务器与共享密钥') + `<div class="panel">
       <div class="fields"><div>${field('endpoint','服务器地址',s.server,'placeholder="留空时仅使用局域网"')}</div>
       <div>${field('secret','共享密钥','','type="password" placeholder="留空保持原值"')}</div></div>
+      <p id="invalidServer" class="warn" ${s.serverInvalid ? '' : 'hidden'}>服务器地址无效。请使用包含主机的 HTTP 或 HTTPS 地址，端口范围为 1–65535，可包含反代路径。请移除用户信息、查询和片段。</p>
       <div class="actions"><p>更换密钥后，其他设备也需要更新。</p>${btn('reveal','显示密钥','eye')}${btn('generate','随机生成')}</div>
-      ${check('offlineOnly','完全断开服务器',s.disconnect,'关闭服务器连接，仅通过局域网直连。')}
-      ${btn('saveNetwork','保存连接设置','check','primary wide')}</div>`;
-    $('#secret').oninput = e => e.target.dataset.edited = '1';
-    return;
-  }
-  editor.innerHTML = heading('VPS 离线暂存', btn('readVps','读取设置','refresh','small')) + `<div class="panel">
+      ${btn('saveNetwork','保存连接设置','check','primary wide')}</div>` +
+    heading('VPS 离线暂存', btn('readVps','读取设置','refresh','small')) + `<div class="panel">
     <div class="fields">${numeric('hours','保留时间（小时）','',1)}${numeric('mb','单文件上限（MB）','',50)}</div>
     <div class="actions"><p id="vpsHint">读取服务器设置后可修改。缩短保留时间可能清理已过期的文件。</p>${btn('saveVps','应用到 VPS','','tonal')}</div></div>` +
     heading('并发与性能') + `<div class="panel"><div class="row"><label class="grow" for="threads">公网大文件并发上限</label>
     <output for="threads" id="threadValue"></output></div>
     <input type="range" id="threads" min="1" max="12" step="1" value="${esc(s.relayThreads)}">
     <div class="actions"><p>按文件大小自动调整，建议上限为 6 个线程。</p>${btn('saveThreads','保存到本机','','primary')}</div></div>`;
+  $('#secret').oninput = e => {
+    e.target.dataset.edited = '1';
+    editor.secretRevision = (editor.secretRevision || 0) + 1;
+  };
   const slider = $('#threads');
   slider.oninput = () => $('#threadValue').textContent = slider.value + ' 个线程';
   slider.oninput();
@@ -81,33 +93,46 @@ function setVpsEditable(enabled) {
   for (const el of all('#hours,#mb,[data-action="saveVps"]')) el.disabled = !enabled;
 }
 async function readVps() {
-  if (!s.server || s.disconnect) return config(true);
-  const editor = $('#editor'), server = s.server;
-  const result = await call('vps');
-  if (!editor.isConnected || s.server !== server) return;
-  editor.dataset.server = server;
-  $('#hours').value = result.hours;
-  $('#mb').value = result.mb;
+  if (!publicRoutes(s)) {
+    $('#endpoint').focus();
+    return toast('请先配置并启用服务器');
+  }
+  const editor = $('#editor'), id = s.server, version = s.sendGroup;
+  const hours = $('#hours'), mb = $('#mb');
+  const beforeHours = hours.value, beforeMB = mb.value;
+  const result = await call('vps', {state:'bound', id, version});
+  if (!editor.isConnected || s.server !== id || s.disconnect || s.sendGroup !== version) return;
+  if (hours.value !== beforeHours || mb.value !== beforeMB) return toast('已保留正在编辑的暂存设置');
+  editor.vps = {state:'bound', id, version};
+  hours.value = result.hours;
+  mb.value = result.mb;
   $('#vpsHint').textContent = '对方离线时，小于上限的文件可暂存。缩短保留时间可能清理已过期的文件。';
   setVpsEditable(true);
 }
 async function saveVps() {
-  if (!s.server || s.disconnect || $('#editor').dataset.server !== s.server) throw Error('服务器已变更或断开，请重新读取设置');
+  const binding = $('#editor').vps;
+  if (!publicRoutes(s) || binding?.id !== s.server || binding?.version !== s.sendGroup) throw Error('服务器已变更或断开，请重新读取设置');
   if (!$('#hours').reportValidity() || !$('#mb').reportValidity()) return;
-  await call('vps', { value: $('#mb').value, address: $('#hours').value });
+  await call('vps', { ...binding, value: $('#mb').value, address: $('#hours').value });
   toast('暂存设置已应用到 VPS');
 }
 async function saveThreads() {
-  const {cacheDays, cacheMB, lanPort} = s;
-  await call('limits', {value: JSON.stringify({cacheDays, cacheMB, lanPort, relayThreads: $('#threads').valueAsNumber})});
+  await call('threads', {mask:$('#threads').valueAsNumber});
   toast('并发上限已保存到本机');
   await poll();
 }
 async function saveNetwork() {
-  const input = $('#secret');
-  await call('settings', {state:'network',value:$('#endpoint').value.trim(),flag:$('#offlineOnly').checked,
-    token: input.dataset.edited ? input.value.trim() : ''});
-  if (input.isConnected) {
+  const editor = $('#editor'), input = $('#secret'), endpoint = $('#endpoint');
+  const value = endpoint.value, secret = input.value;
+  const key = editor.secretRevision || 0;
+  const saved = await call('settings', {state:'connection', ...editor.connection, value,
+    token: input.dataset.edited ? secret.trim() : ''});
+  if (editor.isConnected) {
+    editor.connection = saved;
+    $('#invalidServer').hidden = true;
+    if (endpoint.value === value) endpoint.value = saved.address;
+  }
+  if (input.isConnected && input.value === secret && (editor.secretRevision || 0) === key) {
     input.value = '';
     input.type = 'password';
     delete input.dataset.edited;
@@ -116,28 +141,24 @@ async function saveNetwork() {
   toast('连接设置已保存');
   await poll();
 }
-function shortcutSettings() {
-  return `<div class="row panel">${tile('clip','purple')}<p>用快捷键发送选中的文件或当前剪贴板，也可以将文件拖到首页或投递浮窗。发送前请确认默认接收设备。</p></div>` +
-    heading('桌面快捷方式') + list(
-      settingItem('keys','key','accent','键盘快捷键',`文件 ${s.filesKey || '未启用'} · 剪贴板 ${s.clipboardKey || '未启用'} · 拉取 ${s.pullKey || '未启用'} · ${s.hotkeysGlobal ? '全局' : '仅窗口内'}`) +
-      settingItem('dragSettings','window','purple','拖拽快捷键',s.dragEnabled ? s.dragKey : '未启用') +
-      settingItem('pref-dropPosition','window','accent',settingTitles.dropPosition,dropPositionSummary()) +
-      settingItem('dropzone','window','purple','打开投递浮窗','拖入文件即可发送') +
-      toggleItem('sendTo','send','blue','添加到右键「发送到」菜单',system.sendTo,'从资源管理器直接发送选中的文件')) +
-    heading('接收时写入剪贴板') + list(
+function clipboardSettings() {
+  return heading('接收时写入剪贴板') + list(
+      toggleItem('autoCopy','clip','purple','自动写入剪贴板',s.autoCopy !== false,'关闭后仅保存收件，仍可主动拉取和手动复制') +
       toggleItem('atomic','layers','good','整批收齐后写入剪贴板',s.atomic,'关闭后每个文件到达时立即写入') +
       toggleItem('bitmap','image','blue','单张图片优先写入位图',s.bitmap,'关闭后按文件写入'));
 }
 const dropEdges = {top:'顶部', bottom:'底部', left:'左侧', right:'右侧'};
 function dropPositionSummary() {
   const p = s.dropPosition || {edge:'top', percent:50};
-  return `${dropEdges[p.edge]} · ${p.percent === 50 ? '居中' : p.percent + '%'} · 调整并实时预览`;
+  return `${dropEdges[p.edge]} · ${p.percent === 50 ? '居中' : p.percent + '%'} · ${s.dragEnabled ? s.dragKey : '拖拽快捷键未启用'}`;
 }
 // This markup is deliberately independent of snapshots. render() keeps the
 // same slider (and pointer capture) while live status and preferences arrive.
 function dropPositionSettings() {
   const edges = Object.entries(dropEdges).map(([edge,label]) => `<button data-edge="${edge}">${label}</button>`).join('');
-  return heading('屏幕边缘') + `<fieldset class="panel drop-position" disabled>
+  return list(settingItem('dropzone','window','accent','打开投递浮窗','结束预览，拖入文件即可发送') +
+    settingItem('dragSettings','key','purple','拖拽快捷键','按住组合键拖拽文件时显示浮窗')) +
+    heading('位置与实时预览') + `<fieldset class="panel drop-position" aria-label="投递浮窗位置" disabled>
     <div role="group" aria-label="屏幕边缘" class="drop-edges">${edges}</div>
     <div class="bar"><label for="dropPercent" id="dropAxis"></label><output for="dropPercent" id="dropValue"></output></div>
     <div class="drop-range"><button id="dropMinus" class="tonal"></button>
@@ -150,9 +171,9 @@ let dropEditor;
 function leaveDropPosition() {
   if (!dropEditor) return;
   dropEditor = null;
-  call('dropPreview', {state:'end'}).then(p => {
+  return call('dropPreview', {state:'end'}).then(p => {
     if (p && !dropEditor) { s.dropPosition = p; render(); }
-  }).catch(report);
+  });
 }
 async function mountDropPosition() {
   const editor = dropEditor = $('.drop-position');
@@ -230,16 +251,20 @@ function openSendNoticeSettings() {
   inputs.enabled.onchange = updateEnabled;
   updateEnabled();
 }
-function generalSettings() {
-  return heading('系统集成') + list(
+function shortcutSettings() {
+  return list(
+    settingItem('keys','key','accent','键盘快捷键',`文件 ${s.filesKey || '未启用'} · 剪贴板 ${s.clipboardKey || '未启用'} · 拉取 ${s.pullKey || '未启用'} · ${s.hotkeysGlobal ? '全局' : '仅窗口内'}`) +
     toggleItem('autostart','startup','good','开机启动',system.autostart,'登录 Windows 后自动运行 AirClip') +
-    toggleItem('sendTo','send','blue','添加到右键「发送到」菜单',system.sendTo,'从资源管理器直接发送选中的文件')) +
-    heading('通知') + list(settingItem('sendNoticeSettings','send','accent','发送通知',sendNoticeSummary())) +
-    heading('接收与存储') + list(
-    settingItem('local','computer','accent','本机名称与接收位置',s.name) +
-    settingItem('open','folder','good','打开接收位置',s.dir) +
-    settingItem('limits','layers','purple','缓存与端口设置',`保留 ${s.cacheDays} 天 · 缓存上限 ${s.cacheMB} MiB`) +
-    settingItem('clean','trash','warn','清理临时缓存','保留已接收文件'));
+    toggleItem('sendTo','send','blue','添加到右键「发送到」菜单',system.sendTo,'从资源管理器直接发送选中的文件'));
+}
+function storageSettings() {
+  return heading('接收文件') + list(
+    settingItem('directory','folder','accent','接收位置',s.dir) +
+    settingItem('open','folder','good','打开接收位置','在文件资源管理器中查看')) +
+    heading('自动清理') + list(
+    settingItem('limits','layers','purple','缓存与传输记录保留天数',`${s.cacheDays} 天 · 缓存上限 ${s.cacheMB} MiB`) +
+    settingItem('clean','trash','warn','清理临时缓存','保留运行中及最近一小时的缓存')) +
+    `<p class="drop-tip">${retentionHint}</p>`;
 }
 const taskbarScopes = {all:'全部', send:'仅发送', receive:'仅接收'};
 const taskbarOrange = '#FF8A1F';
@@ -259,7 +284,8 @@ function appearanceSettings() {
     const on = key === accentKey();
     return `<button data-action="accent-${key}" aria-pressed="${on}"><i style="--color:${color}">${on ? svg('check') : ''}</i>${label}</button>`;
   });
-  return heading('深浅外观') + `<div class="panel"><div class="row tabs" role="group" aria-label="深浅外观">${modes.join('')}</div></div>` +
+  return list(settingItem('sendNoticeSettings','send','accent','发送通知',sendNoticeSummary())) +
+    heading('深浅外观') + `<div class="panel"><div class="row tabs" role="group" aria-label="深浅外观">${modes.join('')}</div></div>` +
     heading('主题强调色') + `<div class="panel swatches" role="group" aria-label="主题强调色">${colors.join('')}</div>` +
     heading('Windows 任务栏') + list(settingItem('taskbarSettings','transfer','warn','任务栏传输进度',
       `${taskbarScopes[scope]} · ${color}`, `<i class="sample" style="--seed:${color}"></i>`));
@@ -311,7 +337,7 @@ async function changeAppearance(action) {
   changingAppearance = true;
   try {
     const [kind, key] = action.split('-');
-    await call('appearance', { value: kind === 'theme' ? key : s.theme || 'dark', state: kind === 'accent' ? key : '' });
+    await call('appearance', { value: kind === 'theme' ? key : '', state: kind === 'accent' ? key : '' });
     await poll();
   } finally { changingAppearance = false; }
 }
@@ -321,7 +347,7 @@ function aboutSettings() {
     settingItem('quit','startup','danger','退出 AirClip','停止后台收发和快捷键服务'));
 }
 function settings() {
-  const view = { connection: connectionSettings, performance: performanceSettings, shortcuts: shortcutSettings, dropPosition: dropPositionSettings,
-    general: generalSettings, appearance: appearanceSettings, about: aboutSettings }[subpage] || settingsIndex;
+  const view = {devices:deviceSettings, network:networkSettings, clipboard:clipboardSettings, dropPosition:dropPositionSettings,
+    shortcuts:shortcutSettings, storage:storageSettings, appearance:appearanceSettings, about:aboutSettings}[subpage] || settingsIndex;
   return `<div class="settings">${view()}</div>`;
 }

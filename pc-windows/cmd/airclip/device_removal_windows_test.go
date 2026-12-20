@@ -172,8 +172,11 @@ func TestRemovalRevokesUnpinnedPending(t *testing.T) {
 		}
 		return peers
 	})
-	if !errors.Is(err, errSendChanged) || !q.store.Network().WindowsRemoved("a") {
-		t.Fatal("late re-pair after group change")
+	if !errors.Is(err, errSendChanged) || q.store.Network().WindowsRemoved("a") {
+		t.Fatal("late re-pair or removal crossed groups")
+	}
+	if _, err = q.store.Update(func(v *config.Config) { v.Token = c.Token }); err != nil || !q.store.Network().WindowsRemoved("a") {
+		t.Fatal("late re-pair restored the original group's removed peer")
 	}
 }
 

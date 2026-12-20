@@ -39,7 +39,57 @@ func dropLayout(work rect, dpi int32, slots []dropSlot) (box, picker rect) {
 	return dropLayoutAt(work, dpi, slots, config.DropPosition{})
 }
 
+func dropSide(pos config.DropPosition) bool {
+	return pos.Valid() && (pos.Edge == "left" || pos.Edge == "right")
+}
+
+// The paint and hit paths use the same rounded regions, including on a
+// monitor too short to fit four full-height side cards.
+func (dz *dropZoneOverlay) dropRadius(r rect, button bool) int32 {
+	radius := int32(8)
+	if dropSide(dz.position) {
+		radius = 11
+		if button {
+			radius = 9
+		}
+	}
+	// contains measures from the last included pixel on the far edges.
+	return max(0, min(dz.px(radius), (r.Right-r.Left-1)/2, (r.Bottom-r.Top-1)/2))
+}
+
+func (dz *dropZoneOverlay) panelDiameter() int32 {
+	if dropSide(dz.position) {
+		return dz.px(32)
+	}
+	return dz.px(26)
+}
+
+func dropSideLayout(work rect, dpi int32, slots []dropSlot, pos config.DropPosition) (box, picker rect) {
+	px := func(v int32) int32 { return scale(v, dpi) }
+	width := min(work.Right-work.Left, px(132))
+	n := int32(len(slots))
+	// Scale the full stack once so fractional DPI doesn't accumulate drift.
+	height := min(work.Bottom-work.Top, px(47+101*n))
+	if n == 0 {
+		height = min(work.Bottom-work.Top, px(76)) // non-interactive empty hint
+	}
+	pad := min(px(6), width/4, height/8)
+	bottom := height - pad
+	picker = rect{pad, max(pad, bottom-px(34)), width - pad, bottom}
+	for i := range slots {
+		span := max(0, picker.Top-pad-px(1)) // 96 DIP cards, 5 DIP gaps and a 6 DIP footer gap
+		top := pad + int32(i)*span/n
+		end := pad + int32(i+1)*span/n
+		gap := min(px(5), (end-top)/3)
+		slots[i].bounds = rect{pad, top, width - pad, end - gap}
+	}
+	return positionDrop(work, width, height, dpi, pos), picker
+}
+
 func dropLayoutAt(work rect, dpi int32, slots []dropSlot, pos config.DropPosition) (box, picker rect) {
+	if dropSide(pos) {
+		return dropSideLayout(work, dpi, slots, pos)
+	}
 	px := func(v int32) int32 { return scale(v, dpi) }
 	w, h := work.Right-work.Left, work.Bottom-work.Top
 	width := min(w, px(248))
@@ -123,13 +173,13 @@ func (dz *dropZoneOverlay) place(mon uintptr) {
 	if x <= 0 {
 		x = 96
 	}
-	if x != dz.dpi {
+	if x != dz.dpi || dz.sideFonts != dropSide(dz.position) {
 		dz.setDropFonts(x)
 	}
 	box, picker := dropLayoutAt(mi.rcWork, x, dz.slots, dz.position)
 	dz.picker = picker
 	dz.lastWidth, dz.lastHeight = box.Right-box.Left, box.Bottom-box.Top
-	radius := uintptr(dz.px(26))
+	radius := uintptr(dz.panelDiameter())
 	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(dz.lastWidth+1), uintptr(dz.lastHeight+1), radius, radius)
 	if rgn != 0 {
 		if ok, _, _ := procSetWindowRgn.Call(dz.hWnd, rgn, 0); ok == 0 {
@@ -141,13 +191,13 @@ func (dz *dropZoneOverlay) place(mon uintptr) {
 }
 
 type dropSlot struct {
-	deviceID          string
-	version           uint64
-	number            int
-	name, platform    string
-	primary           bool
-	offline, disabled bool
-	bounds            rect
+	deviceID                 string
+	version                  uint64
+	number                   int
+	name, platform, subtitle string
+	primary                  bool
+	offline, disabled        bool
+	bounds                   rect
 }
 
 func (t TargetOption) dropOnline() bool {

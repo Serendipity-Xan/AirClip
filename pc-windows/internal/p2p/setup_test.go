@@ -58,6 +58,7 @@ func TestOfferFailures(t *testing.T) {
 	}{
 		{409, "TARGET_OFFLINE", ErrTargetOffline}, {409, "BAD_REQUEST", ErrOffer}, {409, "ROUTE_DISABLED", ErrRouteDisabled},
 		{504, "P2P_TIMEOUT", ErrOfferTimeout}, {200, "", ErrOffer},
+		{403, "TARGET_OFFLINE", ErrOffer}, {500, "P2P_TIMEOUT", ErrOffer},
 	} {
 		t.Run(fmt.Sprintf("%d/%s", tc.status, tc.code), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

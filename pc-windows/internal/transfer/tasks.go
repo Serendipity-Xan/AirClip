@@ -34,6 +34,7 @@ const (
 type Receipt struct {
 	Mode, TransferID string
 	PeerConfirmed    bool
+	HistoryText      string `json:"-"` // Only delivered to OnSent, never retained on the task.
 }
 
 type View struct {
@@ -46,6 +47,7 @@ type View struct {
 	Started, Finished                   time.Time
 	Note, Fallback                      string
 	Retryable                           bool
+	FailureID                           string `json:",omitempty"` // Local attempt, never a wire key.
 }
 type Task struct {
 	lan                    *lanControlState
@@ -240,6 +242,7 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 	}
 	t.cleanup = nil
 	t.v.Receipt = receipt
+	t.v.Receipt.HistoryText = ""
 	// Publish the actual per-item route together with completion. A stream
 	// can end in authorized offline storage. Route() would reset byte counts.
 	if t.v.Sending && receipt.Mode != "" {
@@ -253,6 +256,7 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 	if t.v.Sending && registry.sent != nil {
 		v := t.v
 		v.State = Done
+		v.Receipt.HistoryText = receipt.HistoryText
 		go registry.sent(v)
 	}
 	t.signal()
@@ -380,6 +384,9 @@ func (t *Task) view() View {
 	v.RemotePaused = t.remotePaused() && t.live()
 	v.WholePaused = t.wholePaused() && t.live()
 	v.Retryable = t.retry != nil && !t.retrying
+	if t.retrying {
+		v.FailureID = ""
+	}
 	last := t.lastChange
 	if last.IsZero() {
 		last = v.Started

@@ -132,8 +132,8 @@ func TestP2PFileEndReceipt(t *testing.T) {
 			}
 			t.Logf("route=%s ACKs=%d relays=%d bytes=%d SHA256=%x", task.View().Route, acks.Load(), relays.Load(), len(payload), want)
 			if scenario == "rejected" {
-				if err != nil || res.Mode != protocol.ModeStream || relays.Load() != 1 || res.Bytes != int64(len(payload)) {
-					t.Fatalf("explicit rejection must permit fallback: %+v %v", res, err)
+				if !errors.Is(err, p2p.ErrRejected) || relays.Load() != 0 || task.View().Fallback != "" || task.View().Note != p2p.ErrRejected.Error() {
+					t.Fatalf("FILE_END rejection after body must not replay: %+v %v", res, err)
 				}
 				return
 			}

@@ -7,7 +7,7 @@ const path = require('node:path');
 const source = ['desktop_shared.js','desktop_settings.js','desktop.js']
   .map(name => fs.readFileSync(path.join(__dirname,'..',name),'utf8')).join('\n');
 
-function fixture(position = {edge:'top',percent:50}, holdBegin = false) {
+function fixture(position = {edge:'top',percent:50}, holdBegin = false, bridge) {
   const calls = [], nodes = new Map(), frames = [], timers = [], effects = [];
   const get = key => {
     if (key === '#drop' || key === '#editor') return null;
@@ -28,17 +28,17 @@ function fixture(position = {edge:'top',percent:50}, holdBegin = false) {
     requestAnimationFrame(fn){frames.push(fn);},setTimeout(fn,ms){timers.push({fn,ms});},
     window:{airclip:async (_,q)=>{
       calls.push(structuredClone(q));
-      if (q.action !== 'dropPreview') return;
+      if (q.action !== 'dropPreview') return bridge?.(q);
       if (q.state === 'begin' && holdBegin) return new Promise(resolve=>{release=resolve;});
       if (q.state === 'move' || q.state === 'step') position = {edge:q.value,percent:q.mask};
       return {...position};
     }}};
   const ui = vm.runInNewContext(source.slice(0,source.lastIndexOf('\npoll();'))+`
     s = {devices:[], name:'Fixture', theme:'dark', version:0};
-    ({show,openSettings,render,action,sub:()=>subpage, snapshot:p=>{s.dropPosition=p;render();}})`, sandbox);
+    ({show,openSettings,render,action,poll,record,sub:()=>subpage, snapshot:p=>{s.dropPosition=p;render();}})`, sandbox);
   return {...ui,get,document,calls,frames,timers,effects, release:()=>release(position),
     preview:()=>calls.filter(q=>q.action==='dropPreview'),
-    async open(){ui.show(3);ui.openSettings('shortcuts');await ui.action('pref-dropPosition');}};
+    async open(){ui.show(3);await ui.action('pref-dropPosition');}};
 }
 
 test('Dev18 first frame follows render once, with no minimum splash duration', async ()=>{
@@ -55,6 +55,34 @@ test('Dev18 first frame follows render once, with no minimum splash duration', a
   assert.deepEqual(f.effects,['enter']);
   assert.equal(f.frames.length,0);
   assert.equal(f.calls.filter(q=>q.action==='firstFrame').length,1);
+});
+
+test('Dev19 only a stored text row offers copy and removal, with escaped preview', ()=>{
+  const f=fixture();
+  const row={Name:'<img src=x>',Peer:'peer',Route:'lan',Size:6,At:new Date().toISOString()};
+  assert.doesNotMatch(f.record(row),/copyHistoryText|removeHistoryText/);
+  const rendered=f.record({...row,TextID:'LOCAL'});
+  assert.match(rendered,/copyHistoryText.*data-job="LOCAL".*removeHistoryText/);
+  assert.doesNotMatch(rendered,/<img/);
+});
+
+test('Dev19 first home frame never waits for the full history bridge', async ()=>{
+  for (const theme of ['light','dark','system']) {
+    const f=fixture(undefined,false,q=>{
+      if (q.action==='snapshot') return {name:'Fixture',theme,devices:[],version:7};
+      if (q.action==='history') return {version:7,list:[]};
+    });
+    await f.poll();
+    assert.equal(f.frames.length,1);
+    assert.equal(f.calls.find(q=>q.action==='theme').flag,theme==='dark');
+    assert.equal(f.calls.filter(q=>q.action==='history').length,0);
+    f.frames.shift()();
+    await f.timers.shift().fn();
+    await new Promise(resolve=>setImmediate(resolve));
+    const commands=f.calls.map(q=>q.action);
+    assert.ok(commands.indexOf('firstFrame') < commands.indexOf('history'));
+    assert.equal(commands.filter(a=>a==='firstFrame').length,1);
+  }
 });
 
 test('Dev18 all edges reset, retain same-side steps, center and restore', async ()=>{
@@ -97,7 +125,7 @@ test('Dev18 continuous preview survives snapshots, then ends on back or navigati
   assert.deepEqual(f.preview().map(q=>q.state),['begin','move','move','move','save']);
   assert.deepEqual(f.timers,[]);
   await f.action('pref-');
-  assert.equal(f.sub(),'shortcuts');
+  assert.equal(f.sub(),'');
   assert.equal(f.preview().at(-1).state,'end');
   slider.oninput();
   assert.equal(f.preview().at(-1).state,'end');
@@ -105,6 +133,31 @@ test('Dev18 continuous preview survives snapshots, then ends on back or navigati
   assert.equal(slider.value,100);
   f.show(3);
   assert.deepEqual(f.preview().slice(-2).map(q=>q.state),['begin','end']);
+});
+
+test('Dev22 drop window returns directly to settings and ends preview before accepting files', async () => {
+  for (const key of ['Escape','ArrowLeft']) {
+    const f = fixture();
+    f.show(3);
+    const main = f.get('main');
+    main.scrollTop = 97;
+    let focused = false, prevented = false;
+    f.get('[data-action="pref-dropPosition"]').focus = () => focused = true;
+    assert.match(f.get('#body').html, /pref-dropPosition/);
+    await f.action('pref-dropPosition');
+    assert.match(f.get('header').html, /aria-label="返回设置"/);
+    assert.match(f.get('#body').html, /打开投递浮窗[\s\S]*拖拽快捷键[\s\S]*位置与实时预览/);
+    f.document.onkeydown({key,altKey:key==='ArrowLeft',preventDefault:()=>prevented=true});
+    assert.equal(f.sub(),'');
+    assert.ok(focused && prevented);
+    assert.equal(main.scrollTop,97);
+    assert.deepEqual(f.preview().map(q=>q.state), ['begin','end']);
+  }
+  const f = fixture();
+  await f.open();
+  await f.action('dropzone');
+  assert.deepEqual(f.calls.slice(-2).map(q=>q.state || q.action), ['end','dropzone']);
+  assert.equal(f.sub(),'');
 });
 
 test('Dev18 delayed preview reply cannot reactivate the editor after exit', async ()=>{

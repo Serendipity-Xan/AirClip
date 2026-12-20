@@ -448,7 +448,14 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestID := protocol.NewID("cp_")
-	ctx, cancel := context.WithTimeout(r.Context(), s.clipboardPullTimeout)
+	// 30000 is the Dev21 capability value. Keep the 40s transport lease
+	// for mixed versions. Dev22 phones cap the decision locally at 20s.
+	// Neither HEAD probes nor changing hints restart this lease.
+	timeout, consent := s.clipboardPullTimeout, 0
+	if values := r.Header.Values("X-AirClip-Consent-Ms"); bound && len(values) == 1 && values[0] == "30000" {
+		consent, timeout = 30000, 40*time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	respCh, err := s.hub.RegisterClipboardRequest(ctx, requestID, req.FromDeviceID, req.ToDeviceID, bound)
 	if err != nil {
@@ -456,7 +463,14 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hints := r.Header.Values("X-AirClip-Pull-Hints")
+	detailed := len(hints) == 1 && hints[0] == "1"
+	var prompt <-chan string
+	if consent != 0 {
+		prompt = s.hub.ObserveClipboardPrompt(requestID)
+	}
 	pushed := s.hub.SendJSON(req.ToDeviceID, protocol.WSClipboardPullRequestMessage{
+		ConsentMS:    consent,
 		Type:         "clipboard_pull_request",
 		RequestID:    requestID,
 		FromDeviceID: req.FromDeviceID,
@@ -468,50 +482,94 @@ func (s *Server) handleClipboardPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	select {
-	case payload := <-respCh:
-		targetName := req.ToDeviceID
-		if dev, ok := s.devices.Get(req.ToDeviceID); ok && dev.Name != "" {
-			targetName = dev.Name
-		}
-		mimeType := payload.MimeType
-		if mimeType == "" {
-			if payload.Kind == protocol.KindImage {
-				mimeType = "image/png"
-			} else {
-				mimeType = "text/plain; charset=utf-8"
+	for {
+		select {
+		case hint := <-prompt:
+			if !detailed {
+				prompt = nil // Dev21 clients only expect one pending event.
 			}
-		}
-		w.Header().Set("Content-Type", mimeType)
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set(protocol.HeaderKind, payload.Kind)
-		w.Header().Set(protocol.HeaderMime, mimeType)
-		w.Header().Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(payload.Filename))
-		if payload.Message != "" {
-			w.Header().Set(protocol.HeaderMessage, protocol.EncodeHeaderValue(payload.Message))
-		}
-		w.Header().Set(protocol.HeaderFromID, req.ToDeviceID)
-		if bound {
+			if !s.hub.PendingClipboardPull(requestID, req.FromDeviceID, req.ToDeviceID) {
+				continue
+			}
+			if detailed && hint != "pending" {
+				w.Header().Set("X-AirClip-Pull-Hint", hint)
+			}
+			w.Header().Set("X-AirClip-Pull-State", "pending")
+			w.Header().Set(protocol.HeaderFromID, req.ToDeviceID)
 			w.Header().Set(protocol.HeaderToID, req.FromDeviceID)
-		}
-		w.Header().Set(protocol.HeaderFromName, protocol.EncodeHeaderValue(targetName))
-		w.Header().Set(protocol.HeaderMode, protocol.ModeStream)
-		w.Header().Set("Content-Length", strconv.Itoa(len(payload.Body)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload.Body)
-	case <-ctx.Done():
-		s.hub.CancelClipboardPull(requestID)
-		if r.Context().Err() == nil {
-			writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeClipboardTimeout, "目标设备读取剪贴板超时")
+			w.WriteHeader(http.StatusProcessing)
+			w.Header().Del("X-AirClip-Pull-State")
+			w.Header().Del("X-AirClip-Pull-Hint")
+			w.Header().Del(protocol.HeaderFromID)
+			w.Header().Del(protocol.HeaderToID)
+			continue
+		case payload := <-respCh:
+			targetName := req.ToDeviceID
+			if dev, ok := s.devices.Get(req.ToDeviceID); ok && dev.Name != "" {
+				targetName = dev.Name
+			}
+			mimeType := payload.MimeType
+			if mimeType == "" {
+				if payload.Kind == protocol.KindImage {
+					mimeType = "image/png"
+				} else {
+					mimeType = "text/plain; charset=utf-8"
+				}
+			}
+			w.Header().Set("Content-Type", mimeType)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set(protocol.HeaderKind, payload.Kind)
+			w.Header().Set(protocol.HeaderMime, mimeType)
+			w.Header().Set(protocol.HeaderFilename, protocol.EncodeHeaderValue(payload.Filename))
+			if payload.Message != "" {
+				w.Header().Set(protocol.HeaderMessage, protocol.EncodeHeaderValue(payload.Message))
+			}
+			w.Header().Set(protocol.HeaderFromID, req.ToDeviceID)
+			if bound {
+				w.Header().Set(protocol.HeaderToID, req.FromDeviceID)
+			}
+			w.Header().Set(protocol.HeaderFromName, protocol.EncodeHeaderValue(targetName))
+			w.Header().Set(protocol.HeaderMode, protocol.ModeStream)
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload.Body)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload.Body)
+			return
+		case <-ctx.Done():
+			s.hub.CancelClipboardPull(requestID)
+			if r.Context().Err() == nil {
+				writeError(w, http.StatusGatewayTimeout, protocol.ErrCodeClipboardTimeout, "目标设备读取剪贴板超时")
+			}
+			return
 		}
 	}
 }
 
 func (s *Server) handleClipboardPending(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.hub.PendingClipboardPull(r.PathValue("request_id"), r.Header.Get(protocol.HeaderFromID), r.Header.Get(protocol.HeaderToID)) {
+	from, to, state := r.Header.Values(protocol.HeaderFromID), r.Header.Values(protocol.HeaderToID), r.Header.Values("X-AirClip-Pull-State")
+	if len(from) != 1 || len(to) != 1 || len(state) > 1 || len(state) == 1 && state[0] != "pending" {
 		w.WriteHeader(http.StatusNotFound)
 		return
+	}
+	prompt := ""
+	if len(state) == 1 {
+		prompt = "pending"
+		// A proxy or old phone may omit the optional detail. Forward only
+		// known, unambiguous hints, never arbitrary remote strings.
+		if values := r.Header.Values("X-AirClip-Pull-Hint"); len(values) == 1 {
+			switch values[0] {
+			case "locked", "open", "confirm":
+				prompt = values[0]
+			}
+		}
+	}
+	left, valid := s.hub.CheckClipboardPrompt(r.PathValue("request_id"), from[0], to[0], prompt)
+	if !valid {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if left > 0 {
+		w.Header().Set("X-AirClip-Pull-Remaining-Ms", strconv.FormatInt(left.Milliseconds(), 10))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

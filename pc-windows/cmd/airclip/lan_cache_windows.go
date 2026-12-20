@@ -15,11 +15,10 @@ import (
 )
 
 const (
-	// The periodic refresh runs every 10s. A missed reply must trigger a
-	// pinned check on that tick, before the visible 15s lease expires.
-	lanCheckSeconds = 8
-	lanLiveSeconds  = 15
-	lanHintSeconds  = 60
+	lanRefreshSeconds = 10
+	lanCheckSeconds   = 8
+	lanLiveSeconds    = 15
+	lanHintSeconds    = 60
 )
 
 // Each authenticated observation replaces the entire entry. Pointer equality
@@ -40,6 +39,7 @@ type windowsLANCache struct {
 	udp        func(context.Context, string, int, time.Duration) ([]protocol.DeviceInfo, []string)
 	onLink     func([]protocol.DeviceInfo) map[string]bool
 	now        func() time.Time
+	onVisible  func()
 }
 
 func newWindowsLANCache(current func() config.Config) *windowsLANCache {
@@ -71,6 +71,17 @@ func (l *windowsLANCache) changed(c config.Config) {
 			}
 		}
 	}
+}
+
+// A collision invalidates the identity, including addresses retained outside
+// this cache (server registrations and selections made before discovery).
+func (l *windowsLANCache) conflicted(c config.Config, id string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return c.GroupGeneration == l.generation && l.conflicts[id] > l.now().Unix()
 }
 
 func (l *windowsLANCache) snapshot() []protocol.DeviceInfo {
@@ -139,17 +150,23 @@ func sameLANGroup(a, b config.Config) bool {
 
 type lanRefresh struct {
 	generation uint64
+	periodic   bool
 	done       chan struct{}
+}
+
+func (l *windowsLANCache) refresh(ctx context.Context, cfg config.Config) []protocol.DeviceInfo {
+	return l.scan(ctx, cfg, false)
 }
 
 // Share an in-flight scan across tray, desktop and send callers. A waiter
 // sees the current validated cache, never a result superseded while it slept.
-func (l *windowsLANCache) refresh(ctx context.Context, cfg config.Config) []protocol.DeviceInfo {
+func (l *windowsLANCache) scan(ctx context.Context, cfg config.Config, periodic bool) []protocol.DeviceInfo {
 	if ctx.Err() != nil || !sameLANGroup(l.current(), cfg) {
 		return nil
 	}
 	l.mu.Lock()
 	if f := l.flight; f != nil && f.generation == cfg.GroupGeneration {
+		f.periodic = f.periodic || periodic
 		l.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -162,7 +179,7 @@ func (l *windowsLANCache) refresh(ctx context.Context, cfg config.Config) []prot
 			return !current.SameRoutePeer(cfg, p.DeviceID) || !canRecoverLAN(cfg, p) || !canRecoverLAN(current, p)
 		})
 	}
-	f := &lanRefresh{cfg.GroupGeneration, make(chan struct{})}
+	f := &lanRefresh{generation: cfg.GroupGeneration, periodic: periodic, done: make(chan struct{})}
 	l.flight = f
 	l.mu.Unlock()
 	defer func() {
@@ -182,7 +199,7 @@ func (l *windowsLANCache) observe(cfg config.Config, p protocol.DeviceInfo) func
 	id := p.DeviceID
 	l.mu.Lock()
 	entry := l.peers[id]
-	skip := entry != nil && (entry.checking || !strings.EqualFold(entry.peer.LANCertFP, p.LANCertFP))
+	skip := entry != nil && !strings.EqualFold(entry.peer.LANCertFP, p.LANCertFP)
 	l.mu.Unlock()
 	if skip || !canRecoverLAN(cfg, p) {
 		return nil
@@ -197,8 +214,14 @@ func (l *windowsLANCache) observe(cfg config.Config, p protocol.DeviceInfo) func
 				return
 			}
 		}
+		var notify func()
 		l.mu.Lock()
-		defer l.mu.Unlock()
+		defer func() {
+			l.mu.Unlock()
+			if notify != nil {
+				notify()
+			}
+		}()
 		now := l.now().Unix()
 		current := l.current()
 		if l.generation != cfg.GroupGeneration || l.peers[id] != entry || l.conflicts[id] > now || !current.SameRoutePeer(cfg, id) || !canRecoverLAN(current, p) {
@@ -207,7 +230,11 @@ func (l *windowsLANCache) observe(cfg config.Config, p protocol.DeviceInfo) func
 		if entry != nil && entry.peer.LastSeen > now {
 			return
 		}
+		p.LANDiscovery = 0 // A TLS renewal is not a new UDP measurement.
 		p.LastSeen, p.LANAddrs = now, []string{addr}
+		if entry == nil || now-entry.peer.LastSeen > lanLiveSeconds {
+			notify = l.onVisible
+		}
 		p.LANChecking, p.Online, p.LANOnly, p.LANFound = false, false, false, false
 		l.peers[id] = &windowsLANEntry{peer: p}
 	}
@@ -236,6 +263,10 @@ func (l *windowsLANCache) discover(ctx context.Context, cfg config.Config) []pro
 		delete(l.peers, id)
 		l.conflicts[id] = now + lanHintSeconds
 	}
+	// A missed reply can retain the short LAN lease but not a previous measurement.
+	for _, entry := range l.peers {
+		entry.peer.LANDiscovery = 0
+	}
 	var out []protocol.DeviceInfo
 	for _, p := range found {
 		id := p.DeviceID
@@ -246,12 +277,12 @@ func (l *windowsLANCache) discover(ctx context.Context, cfg config.Config) []pro
 			continue
 		}
 		if old := l.peers[id]; old != nil {
-			if old.peer.LastSeen > p.LastSeen {
-				continue
-			}
-			if now-old.peer.LastSeen < lanHintSeconds && !strings.EqualFold(old.peer.LANCertFP, p.LANCertFP) {
+			if now-old.peer.LastSeen < lanHintSeconds && now-p.LastSeen < lanHintSeconds && !strings.EqualFold(old.peer.LANCertFP, p.LANCertFP) {
 				delete(l.peers, id)
 				l.conflicts[id] = now + lanHintSeconds
+				continue
+			}
+			if old.peer.LastSeen > p.LastSeen {
 				continue
 			}
 		}
@@ -269,6 +300,12 @@ func (l *windowsLANCache) discover(ctx context.Context, cfg config.Config) []pro
 
 	// A missed UDP response is inconclusive. Probe a bounded number of
 	// aging hints, without extending their leases on failure.
+	minAge := int64(lanCheckSeconds)
+	if f := l.flight; f != nil && f.periodic && f.generation == cfg.GroupGeneration {
+		// A direct observation may fall between ticks. Renew now if the
+		// lease won't cover the next tick plus its one-second TLS check.
+		minAge = lanLiveSeconds - lanRefreshSeconds - 1
+	}
 	var entries []*windowsLANEntry
 	var hints []protocol.DeviceInfo
 	for id, e := range l.peers {
@@ -277,7 +314,7 @@ func (l *windowsLANCache) discover(ctx context.Context, cfg config.Config) []pro
 			delete(l.peers, id)
 			continue
 		}
-		if age < lanCheckSeconds || e.checking || now < e.retryAfter || len(hints) >= 4 || !current.SameRoutePeer(cfg, id) || !canRecoverLAN(cfg, e.peer) {
+		if age < minAge || e.checking || now < e.retryAfter || len(hints) >= 4 || !current.SameRoutePeer(cfg, id) || !canRecoverLAN(cfg, e.peer) {
 			continue
 		}
 		e.checking = true
@@ -312,9 +349,10 @@ func (l *windowsLANCache) discover(ctx context.Context, cfg config.Config) []pro
 		p := entries[i].peer
 		id := p.DeviceID
 		if addr == "" || l.peers[id] != entries[i] || !current.SameRoutePeer(cfg, id) || !canRecoverLAN(current, p) ||
-			now-p.LastSeen >= lanHintSeconds || now-p.LastSeen < lanCheckSeconds || !slices.Contains(p.LANAddrs, addr) {
+			now-p.LastSeen >= lanHintSeconds || now-p.LastSeen < minAge || !slices.Contains(p.LANAddrs, addr) {
 			continue
 		}
+		p.LANDiscovery = 0 // A TLS renewal is not a new UDP measurement.
 		p.LastSeen, p.LANAddrs = now, []string{addr}
 		l.peers[id] = &windowsLANEntry{peer: p}
 		out = append(out, p)
@@ -323,6 +361,9 @@ func (l *windowsLANCache) discover(ctx context.Context, cfg config.Config) []pro
 }
 
 func (l *windowsLANCache) recheck(ctx context.Context, cfg config.Config, hints []protocol.DeviceInfo) []string {
+	// Only discover commits renewal results, after checking the original entry.
+	// Independent transfers must still be able to renew it while this runs.
+	ctx = sender.WithLANObservation(ctx, nil)
 	onLink := l.onLink(hints)
 	// Bind the probe to the original group, never a newly switched token.
 	s := sender.New(func() config.Config { return cfg })

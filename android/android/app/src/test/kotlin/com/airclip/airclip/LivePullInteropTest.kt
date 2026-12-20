@@ -23,6 +23,9 @@ class LivePullInteropTest {
                 val requester = windows.get()
                 check(LanClipboardResponse.verify(original, requester, remote))
                 check(LanClipboardResponse.checkRequest(original, requester, remote, request, LivePullTicket.PENDING))
+                check(request.extendedConsent)
+                check(request.acceptsHints)
+                request.reportPending(out, PullHint.CONFIRM)
                 check(LanClipboardResponse.checkRequest(original, requester, remote, request, LivePullTicket.CONFIRM))
                 check(!LanClipboardResponse.checkRequest(original, requester, remote, request, LivePullTicket.CONFIRM))
                 PullResponder(request, original, { running() && request.desktop == "win" && request.phone == "phone" && request.acceptsFile }, { true }) {

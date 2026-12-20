@@ -102,6 +102,8 @@ func (b *pullFiles) stage(name string, size int64, body io.Reader) error {
 	return nil
 }
 func (b *pullFiles) publish(p *desktopPhonePull, c config.Config, peer protocol.DeviceInfo) string {
+	outcome := "not_saved"
+	defer func() { p.trace.Step("file_write", outcome, time.Time{}, outcome != "ok") }()
 	if b == nil || len(b.parts) == 0 || receiveDir(b.root, c) != b.dir {
 		return "收件目录或文件已变化，未保存"
 	}
@@ -125,6 +127,7 @@ func (b *pullFiles) publish(p *desktopPhonePull, c config.Config, peer protocol.
 	if len(paths) != len(b.parts) {
 		return fmt.Sprintf("仅保存 %d/%d 个文件，未写入剪贴板", len(paths), len(b.parts))
 	}
+	outcome = "saved_only"
 	saved := fmt.Sprintf("已保存 %d 个文件，", len(paths))
 	if p.writer.Sequence() != p.revision {
 		return saved + clipboard.ErrClipboardChanged.Error()
@@ -141,5 +144,6 @@ func (b *pullFiles) publish(p *desktopPhonePull, c config.Config, peer protocol.
 	if err != nil {
 		return saved + "复制失败"
 	}
+	outcome = "ok"
 	return saved + "已复制到剪贴板"
 }

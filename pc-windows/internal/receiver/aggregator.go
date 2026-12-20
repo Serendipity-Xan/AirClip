@@ -34,6 +34,7 @@ type DeliveryEvent struct {
 	Partial        bool
 	Paths          []string
 	TextPreview    string
+	HistoryText    string `json:"-"` // Manual transfer only. Never include this in a notification.
 	Err            error
 }
 
@@ -363,15 +364,34 @@ func (a *Aggregator) deliverItems(batchID string, items []receivedItem, partial 
 		clip = a.clipboardForDelivery(event)
 	}
 
+	// Platforms with a custom clipboard provider handle their own pull and copy policy.
+	saveOnly := cfg.DisableClipboardWrite && a.clipboardForDelivery == nil
 	if len(items) == 1 && first.meta.Kind == protocol.KindText {
 		event.WrittenAs = "text"
-		event.TextPreview = previewText(first.text, 60)
-		if first.path != "" && cfg.DisableClipboardWrite {
+		if !protocol.ContainsPairingMaterial(first.text, cfg.Token) {
+			event.TextPreview = previewText(first.text, 60)
+			if event.SyncSource == protocol.SyncSourceShare {
+				event.HistoryText = first.text
+			}
+		}
+		if saveOnly {
+			event.WrittenAs = "saved"
+			if first.path != "" {
+				event.Paths = []string{first.path}
+			}
+		} else if first.path != "" && cfg.DisableClipboardWrite {
 			event.WrittenAs = "files"
 			event.Paths = []string{first.path}
 		} else {
 			a.echoGuard.Suppress(clipboard.HashText(first.text))
 			event.Err = clip.WriteText(first.text)
+		}
+	} else if saveOnly {
+		event.WrittenAs = "saved"
+		for _, item := range items {
+			if item.path != "" {
+				event.Paths = append(event.Paths, item.path)
+			}
 		}
 	} else if len(items) == 1 && first.meta.Kind == protocol.KindImage && cfg.SingleImageMode == config.SingleImageBitmap {
 		event.Paths = []string{first.path}
@@ -470,6 +490,12 @@ func FormatNotification(ev DeliveryEvent) (title, body string) {
 	}
 
 	if ev.WrittenAs == "saved" {
+		if !ev.Partial {
+			if len(ev.Paths) != ev.Count {
+				return "AirClip 已收到内容", "未写入剪贴板，请核对本机记录"
+			}
+			return "AirClip 已保存收件", fmt.Sprintf("来自 %s 的 %d 项已保存（%s），未写入剪贴板", from, ev.Count, route)
+		}
 		return "AirClip 已保存部分文件", fmt.Sprintf("来自 %s 的 %d 项已保存（%s），未写入剪贴板", from, ev.Count, route)
 	}
 	if ev.WrittenAs == "text" {

@@ -86,6 +86,7 @@ type SendBatchOptions struct {
 	ToDeviceID        string
 	Items             []SendItem
 	SetupDeadline     time.Time // Optional absolute cutoff through authenticated UDP punch only.
+	trace             *sessionTrace
 	HTTPClient        *http.Client
 	STUNServers       []string // nil uses DefaultSTUNServers; empty non-nil skips STUN
 	STUNTimeout       time.Duration
@@ -248,7 +249,7 @@ func sendTriple(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 // 3) UDP hole punch (80ms interval, up to 2.0s)
 // 4) Sequential AES-256-GCM SACK reliable transfer of all items in the batch
 // 5) Graceful SESSION_CLOSE.
-func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) {
+func SendBatch(ctx context.Context, opts SendBatchOptions) (result BatchResult, retErr error) {
 	if len(opts.Items) == 0 {
 		return BatchResult{}, errors.New("p2p: empty batch")
 	}
@@ -256,6 +257,10 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		return BatchResult{}, errors.New("p2p: missing server_url or token")
 	}
 
+	sessionID := generateSessionID()
+	trace := newSessionTrace(opts.Logf, "send", sessionID, opts.Items[0].BatchID)
+	opts.trace = trace
+	defer func() { trace.finish(retErr) }()
 	if opts.Store != nil && opts.GroupGeneration == nil {
 		generation := opts.Store.Get().GroupGeneration
 		opts.GroupGeneration = &generation
@@ -270,17 +275,16 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		return BatchResult{}, err
 	}
 	peer := peerKey{opts.ServerURL, opts.FromDeviceID, opts.ToDeviceID}
-	quick := recentFailures.recent(peer, time.Now())
+	// A retry may be on a different network. Keep the previous failure only
+	// for diagnostics, never shorten discovery, signalling or punching.
+	retry := recentFailures.recent(peer, time.Now())
 	stunTimeout := opts.STUNTimeout
-	if quick && stunTimeout <= 0 {
-		stunTimeout = 350 * time.Millisecond
+	if stunTimeout <= 0 {
+		stunTimeout = DefaultSTUNTimeout
 	}
 	punchTimeout := opts.PunchTimeout
 	if punchTimeout <= 0 {
 		punchTimeout = defaultPunchTimeout
-		if quick {
-			punchTimeout = 650 * time.Millisecond
-		}
 	}
 	inactivityTimeout := opts.InactivityTimeout
 	if inactivityTimeout <= 0 {
@@ -289,10 +293,8 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 	offerTimeout := opts.OfferHTTPTimeout
 	if offerTimeout <= 0 {
 		offerTimeout = defaultOfferHTTPTimeout
-		if quick {
-			offerTimeout = 1500 * time.Millisecond
-		}
 	}
+	trace.event("budgets", "retry=%t stun_ms=%d offer_ms=%d punch_ms=%d", retry, stunTimeout.Milliseconds(), offerTimeout.Milliseconds(), punchTimeout.Milliseconds())
 
 	conn, err := bindTunedUDP()
 	if err != nil {
@@ -315,17 +317,19 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		}
 	}
 	note("正在获取 P2P 候选地址")
+	trace.event("gather", "")
 	myCandidates := DiscoverCandidates(setup, conn, opts.STUNServers, stunTimeout, opts.IncludeLoopback)
 	if err := setupErr(setup); err != nil {
 		return BatchResult{}, err
 	}
 	myCandidates = mergeCandidates(myCandidates, opts.ExtraCandidates)
+	trace.candidates("local", myCandidates)
 	if len(myCandidates) == 0 {
 		return BatchResult{}, ErrNoCandidates
 	}
 
 	note("等待对方响应 P2P 连接")
-	sessionID := generateSessionID()
+	trace.event("offer", "")
 	peerCandidates, err := postP2POffer(setup, opts, sessionID, myCandidates, offerTimeout)
 	if err := setupErr(setup); err != nil {
 		return BatchResult{}, err
@@ -335,6 +339,7 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		recentFailures.record(peer, time.Now(), err)
 		return BatchResult{}, err
 	}
+	trace.candidates("peer", peerCandidates)
 	peerAddrs := resolveCandidateAddrs(peerCandidates)
 	if len(peerAddrs) == 0 {
 		return BatchResult{}, ErrNoPeerCandidates
@@ -355,17 +360,16 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 	punchAckPkt := BuildPunchPacket(key[:], sessionID, TypePunchAck, RoleInitiator)
 
 	note("正在建立 P2P 直连")
+	trace.event("punch", "")
 	remoteAddr, err := initiatorPunch(setup, conn, recvCh, key[:], sessionID, peerAddrs, punchPkt, punchAckPkt, punchTimeout)
 	recentFailures.record(peer, time.Now(), err)
 	if err != nil {
-		if errors.Is(err, ErrPunchTimeout) && publicFamilies(myCandidates)&publicFamilies(peerCandidates) == 0 {
+		if errors.Is(err, ErrPunchTimeout) && !errors.Is(err, ErrNoPunchAck) && publicFamilies(myCandidates)&publicFamilies(peerCandidates) == 0 {
 			err = errors.Join(ErrNoPublicPath, err)
 		}
 		return BatchResult{}, err
 	}
-	if opts.Logf != nil {
-		opts.Logf("p2p initiator connected session=%s peer=%s", sessionID, remoteAddr.String())
-	}
+	trace.connected(remoteAddr)
 
 	// Phase 2: Sequential file transmission on the established tunnel.
 	var nonceCounter uint32
@@ -388,6 +392,7 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 			item.Task.Route(protocol.ModeP2P)
 			stop = item.Task.Sync(ctx, opts.HTTPClient, strings.TrimRight(opts.ServerURL, "/")+"/api/v1/relay/control", opts.Token)
 		}
+		trace.event("file_start", "item=%d", idx)
 		n, err := sendSingleFile(ctx, conn, recvCh, aead, key[:], sessionID, remoteAddr, opts, fileIdx, item, nextNonce, inactivityTimeout)
 		if stop != nil {
 			stop()
@@ -395,6 +400,8 @@ func SendBatch(ctx context.Context, opts SendBatchOptions) (BatchResult, error) 
 		if err != nil {
 			return BatchResult{Bytes: totalSent, Count: idx}, fmt.Errorf("%w (file %d): %w", ErrTransfer, idx, err)
 		}
+		trace.confirmed++
+		trace.event("receipt", "item=%d", idx)
 		item.Task.FinishUpload(transfer.Receipt{Mode: protocol.ModeP2P, TransferID: sessionID, PeerConfirmed: true})
 		totalSent += n
 	}
@@ -439,7 +446,11 @@ func postP2POffer(ctx context.Context, opts SendBatchOptions, sessionID string, 
 	if client == nil {
 		client = &http.Client{Transport: directhttp.Client.Transport, Timeout: timeout}
 	}
-	resp, err := client.Do(req)
+	// Signalling must stay on the configured endpoint. Never forward an
+	// offer body to a redirect destination, even for a legacy sender.
+	signalling := *client
+	signalling.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := signalling.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("p2p offer request: %w", err)
 	}
@@ -449,12 +460,12 @@ func postP2POffer(ctx context.Context, opts SendBatchOptions, sessionID string, 
 	if resp.StatusCode != http.StatusOK {
 		var rejected protocol.ErrorResponse
 		if json.Unmarshal(raw, &rejected) == nil {
-			switch rejected.Code {
-			case "ROUTE_DISABLED":
+			switch {
+			case resp.StatusCode == http.StatusConflict && rejected.Code == "ROUTE_DISABLED":
 				return nil, ErrRouteDisabled
-			case "TARGET_OFFLINE":
+			case resp.StatusCode == http.StatusConflict && rejected.Code == "TARGET_OFFLINE":
 				return nil, ErrTargetOffline
-			case "P2P_TIMEOUT":
+			case resp.StatusCode == http.StatusGatewayTimeout && rejected.Code == "P2P_TIMEOUT":
 				return nil, ErrOfferTimeout
 			}
 		}
@@ -498,6 +509,22 @@ func initiatorPunch(
 	}
 	sendPunchBurst(conn, targets, punchPkt)
 
+	// A valid unsolicited PUNCH proves only inbound connectivity. Probe its
+	// observed address too (it may differ from the STUN mapping), and wait
+	// for a responder ACK before selecting a path for encrypted data.
+	learned := make(map[netip.AddrPort]bool)
+	for _, target := range targets {
+		learned[target.AddrPort()] = true
+	}
+	maxTargets := len(targets) + 8
+	var sawPunch bool
+	timedOut := func() error {
+		if sawPunch {
+			return errors.Join(ErrNoPunchAck, ErrPunchTimeout)
+		}
+		return ErrPunchTimeout
+	}
+	deadline := time.Now().Add(timeout)
 	punchTicker := time.NewTicker(defaultPunchInterval)
 	defer punchTicker.Stop()
 	deadlineTimer := time.NewTimer(timeout)
@@ -508,7 +535,7 @@ func initiatorPunch(
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-deadlineTimer.C:
-			return nil, ErrPunchTimeout
+			return nil, timedOut()
 		case <-punchTicker.C:
 			sendPunchBurst(conn, targets, punchPkt)
 		case pkt, ok := <-recvCh:
@@ -522,12 +549,22 @@ func initiatorPunch(
 			if err := setupErr(ctx); err != nil {
 				return nil, err
 			}
+			if !time.Now().Before(deadline) {
+				return nil, timedOut()
+			}
 			if pktType == TypePunchAck {
 				return pkt.addr, nil
 			}
 			if pktType == TypePunch {
+				sawPunch = true
 				sendTriple(conn, pkt.addr, punchAckPkt)
-				return pkt.addr, nil
+				ap := pkt.addr.AddrPort()
+				ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+				if !learned[ap] && len(targets) < maxTargets {
+					learned[ap] = true
+					targets = append(targets, pkt.addr)
+					_, _ = conn.WriteToUDP(punchPkt, pkt.addr)
+				}
 			}
 		}
 	}
@@ -596,7 +633,7 @@ func sendSingleFile(
 		case <-startDeadline.C:
 			startRetry.Stop()
 			startDeadline.Stop()
-			return 0, errors.New("FILE_START_ACK timeout")
+			return 0, ErrStartAck
 		case <-startRetry.C:
 			if err := opts.check(ctx); err != nil {
 				startRetry.Stop()
@@ -632,6 +669,7 @@ func sendSingleFile(
 	startDeadline.Stop()
 
 	// Step 2: Stream 1200-byte chunks through 256-packet sliding window with SACK + adaptive RTO.
+	opts.trace.event("start_ack", "item=%d", fileIdx)
 	body, err := item.OpenBody()
 	if err != nil {
 		return 0, fmt.Errorf("open body: %w", err)
@@ -735,7 +773,7 @@ func sendSingleFile(
 			return
 		}
 		if ackBase > nextSeq {
-			ackBase = nextSeq
+			return
 		}
 		if peerRwnd > 0 {
 			rwnd = int(peerRwnd)
@@ -745,6 +783,9 @@ func sendSingleFile(
 
 		now := time.Now()
 		if ackBase > baseSeq {
+			if baseSeq == 0 {
+				opts.trace.event("first_data_ack", "item=%d", fileIdx)
+			}
 			advanced := int(ackBase - baseSeq)
 			for s := baseSeq; s < ackBase; s++ {
 				if c, ok := inFlight[s]; ok {
@@ -858,6 +899,9 @@ func sendSingleFile(
 				continue
 			}
 			if now.Sub(lastProgress) > inactivityTimeout {
+				if baseSeq == 0 {
+					return 0, ErrFirstAck
+				}
 				return 0, errors.New("p2p transfer stalled (inactivity timeout)")
 			}
 			rto := currentRTO()
@@ -914,6 +958,7 @@ func sendSingleFile(
 		}
 		return err
 	}
+	opts.trace.event("wait_receipt", "item=%d empty=%t", fileIdx, totalBytes == 0)
 	sendFileEnd()
 
 	endRetry := time.NewTicker(fileEndRetryInterval)
@@ -950,7 +995,7 @@ func sendSingleFile(
 						return int64(totalBytes), nil
 					}
 				case FileEndErr:
-					return 0, errors.New("receiver rejected FILE_END")
+					return 0, ErrRejected
 				}
 			}
 		}
@@ -1029,9 +1074,12 @@ func (a *activeRecvFile) abort() {
 // HandleOffer runs the responder P2P-UDP v1 lifecycle triggered by a WS p2p_offer message:
 // 1) Bind tuned UDP socket + STUN/local candidate discovery
 // 2) Send p2p_answer over WS via opts.SendAnswer
-// 3) Punch initiator candidates every 80ms up to 2.0s while listening on the same socket
+// 3) Punch every 80ms including the answer grace period on the same socket
 // 4) Receive 1+ files sequentially into CacheManager (constant tiny RAM) and deliver to Aggregator with mode="p2p".
-func HandleOffer(ctx context.Context, opts OfferOptions) error {
+func HandleOffer(ctx context.Context, opts OfferOptions) (retErr error) {
+	trace := newSessionTrace(opts.Logf, "receive", opts.SessionID, "")
+	defer func() { trace.finish(retErr) }()
+	trace.candidates("peer", opts.RemoteCandidates)
 	if strings.TrimSpace(opts.SessionID) == "" || strings.TrimSpace(opts.Token) == "" {
 		return errors.New("p2p responder: missing session_id or token")
 	}
@@ -1076,13 +1124,19 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		}
 	}()
 
+	trace.event("gather", "")
 	myCandidates := DiscoverCandidates(ctx, conn, opts.STUNServers, opts.STUNTimeout, opts.IncludeLoopback)
 	myCandidates = mergeCandidates(myCandidates, opts.ExtraCandidates)
 	// Send an empty answer immediately so the initiator can distinguish missing
 	// candidates from an unanswered offer.
-	if err := opts.SendAnswer(opts.SessionID, myCandidates); err != nil {
-		return fmt.Errorf("p2p responder send answer: %w", err)
+	trace.candidates("local", myCandidates)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if err := opts.SendAnswer(opts.SessionID, myCandidates); err != nil {
+		return fmt.Errorf("%w: %w", ErrAnswer, err)
+	}
+	trace.event("answer_sent", "")
 	if len(myCandidates) == 0 {
 		return ErrNoCandidates
 	}
@@ -1097,6 +1151,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 	defer stopReader()
 	closed = true
 
+	trace.event("punch", "")
 	peerAddrs := resolveCandidateAddrs(opts.RemoteCandidates)
 	punchPkt := BuildPunchPacket(key[:], opts.SessionID, TypePunch, RoleResponder)
 	punchAckPkt := BuildPunchPacket(key[:], opts.SessionID, TypePunchAck, RoleResponder)
@@ -1107,7 +1162,6 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		sendPunchBurst(conn, peerAddrs, punchPkt)
 	}
 
-	punchEnd := time.Now().Add(punchTimeout)
 	handshakeDeadline := time.NewTimer(punchTimeout + 1500*time.Millisecond)
 	defer handshakeDeadline.Stop()
 	punchTicker := time.NewTicker(defaultPunchInterval)
@@ -1121,14 +1175,16 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-handshakeDeadline.C:
-			return errors.New("p2p responder punch timeout")
-		case now := <-punchTicker.C:
-			if len(peerAddrs) > 0 && now.Before(punchEnd) {
-				sendPunchBurst(conn, peerAddrs, punchPkt)
+			if publicFamilies(myCandidates)&publicFamilies(opts.RemoteCandidates) == 0 {
+				return errors.Join(ErrNoPublicPath, ErrPunchTimeout)
 			}
+			return ErrPunchTimeout
+		case <-punchTicker.C:
+			// Keep mappings alive through the WS/HTTP answer grace period.
+			sendPunchBurst(conn, peerAddrs, punchPkt)
 		case pkt, ok := <-recvCh:
 			if !ok {
-				return errors.New("p2p responder socket closed during punch")
+				return ErrSocket
 			}
 			if pktType, role, valid := VerifyPunchPacket(key[:], opts.SessionID, pkt.data); valid && role == RoleInitiator {
 				remoteAddr = pkt.addr
@@ -1148,9 +1204,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 	punchTicker.Stop()
 	handshakeDeadline.Stop()
 
-	if opts.Logf != nil {
-		opts.Logf("p2p responder connected session=%s peer=%s", opts.SessionID, remoteAddr.String())
-	}
+	trace.connected(remoteAddr)
 
 	var nonceCounter uint32
 	nextNonce := func() uint32 {
@@ -1163,6 +1217,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 	var active *activeRecvFile
 	defer func() {
 		if active != nil {
+			trace.failed = true
 			active.abort()
 		}
 	}()
@@ -1194,6 +1249,9 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 	}
 
 	sendFileEndAck := func(fileIdx uint16, status byte) {
+		if status == FileEndErr {
+			trace.failed = true
+		}
 		for i := 0; i < 3; i++ {
 			wire := SealFrame(aead, FrameFileEndAck, RoleResponder, fileIdx, 0, nextNonce(), []byte{status})
 			_, _ = conn.WriteToUDP(wire, remoteAddr)
@@ -1214,10 +1272,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		var gotSum [32]byte
 		copy(gotSum[:], active.hasher.Sum(nil))
 		if active.writtenBytes != active.endTotal || gotSum != active.endSHA256 {
-			if opts.Logf != nil {
-				opts.Logf("p2p responder checksum/size mismatch session=%s file_idx=%d got_bytes=%d want_bytes=%d",
-					opts.SessionID, fileIdx, active.writtenBytes, active.endTotal)
-			}
+			trace.event("verify_failed", "item=%d", fileIdx)
 			active.abort()
 			active = nil
 			completedFiles[fileIdx] = FileEndErr
@@ -1267,9 +1322,7 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		}
 
 		if deliverErr != nil {
-			if opts.Logf != nil {
-				opts.Logf("p2p responder deliver failed session=%s file_idx=%d: %v", opts.SessionID, fileIdx, deliverErr)
-			}
+			trace.event("delivery_failed", "item=%d", fileIdx)
 			active.abort()
 			active = nil
 			completedFiles[fileIdx] = FileEndErr
@@ -1290,6 +1343,8 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 		active = nil
 		completedFiles[fileIdx] = FileEndOK
 		sendFileEndAck(fileIdx, FileEndOK)
+		trace.confirmed++
+		trace.event("receipt_sent", "item=%d", fileIdx)
 	}
 
 	handleFrame := func(frame Frame) (done bool, err error) {
@@ -1320,6 +1375,8 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 			if err := json.Unmarshal(frame.Payload, &start); err != nil {
 				return false, nil
 			}
+			trace.batch = DiagnosticID(start.BatchID)
+			trace.event("file_start", "item=%d", frame.FileIdx)
 			meta := opts.incomingMeta(start, frame.FileIdx)
 			if ctx.Err() != nil || meta.BatchIndex < 0 || meta.BatchIndex >= meta.BatchTotal {
 				return true, ErrRouteDisabled
@@ -1412,6 +1469,9 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 					completedFiles[frame.FileIdx] = FileEndErr
 					sendFileEndAck(frame.FileIdx, FileEndErr)
 					return false, nil
+				}
+				if active.expectedSeq == 0 {
+					trace.event("first_data", "item=%d", frame.FileIdx)
 				}
 				active.expectedSeq++
 				for {
@@ -1507,14 +1567,14 @@ func HandleOffer(ctx context.Context, opts OfferOptions) error {
 				if len(completedFiles) > 0 && active == nil {
 					return nil
 				}
-				return errors.New("p2p responder inactivity timeout")
+				return fmt.Errorf("%w: inactivity timeout", ErrTransfer)
 			}
 			if active != nil && (active.dataSinceAck > 0 || len(active.outOfOrder) > 0) && now.Sub(active.lastAckTime) >= sackMaxInterval {
 				sendSACK(active)
 			}
 		case pkt, ok := <-recvCh:
 			if !ok {
-				return nil
+				return ErrSocket
 			}
 			if pktType, role, valid := VerifyPunchPacket(key[:], opts.SessionID, pkt.data); valid && role == RoleInitiator {
 				// A late punch from another candidate must not redirect data ACKs.

@@ -58,10 +58,7 @@ class NativeBridge {
       config: cfgMap != null
           ? AirClipConfig.fromMap(cfgMap)
           : AirClipConfig.empty(),
-      devices: rawDevices
-          .whereType<Map<Object?, Object?>>()
-          .map(DeviceInfo.fromMap)
-          .toList(),
+      devices: DeviceInfo.visibleList(rawDevices),
       history: rawHistory
           .whereType<Map<Object?, Object?>>()
           .map(TransferRecord.fromMap)
@@ -191,10 +188,7 @@ class NativeBridge {
     return PairingApplyResult(
       ok: true,
       config: cfgMap != null ? AirClipConfig.fromMap(cfgMap) : null,
-      devices: rawDevices
-          .whereType<Map<Object?, Object?>>()
-          .map(DeviceInfo.fromMap)
-          .toList(),
+      devices: DeviceInfo.visibleList(rawDevices),
       pairedTargetName: (res['paired_target_name'] as String?) ?? '',
     );
   }
@@ -228,10 +222,7 @@ class NativeBridge {
   static Future<List<DeviceInfo>> getCachedDevices() async {
     final res = await _method.invokeMethod<List<Object?>>('getCachedDevices');
     if (res == null) return const [];
-    return res
-        .whereType<Map<Object?, Object?>>()
-        .map(DeviceInfo.fromMap)
-        .toList();
+    return DeviceInfo.visibleList(res);
   }
 
   static Future<ProbeSummary> probeAndRefreshDevices() async {
@@ -259,6 +250,9 @@ class NativeBridge {
         .toList();
   }
 
+  static Future<String?> getHistoryText(String historyId) => _method
+      .invokeMethod<String>('getHistoryText', {'history_id': historyId});
+
   static Future<void> removeHistory({
     required bool received,
     required List<String> records,
@@ -272,13 +266,6 @@ class NativeBridge {
     if (removed != true) throw StateError('移除记录失败');
   }
 
-  static Future<String?> checkSendTargets() async {
-    try {
-      return await _method.invokeMethod<String>('checkSendTargets');
-    } on PlatformException {
-      return '无法确认设备状态，请重新选择';
-    }
-  }
 
   static Future<Map<Object?, Object?>> sendText(
     String text, {
@@ -388,18 +375,25 @@ class NativeBridge {
     return ClipboardActionResult.fromMap(res);
   }
 
-  static Future<bool> isPinShortcutSupported() async {
-    final res = await _method.invokeMethod<bool>('isPinShortcutSupported');
-    return res ?? false;
+  static Future<bool?> isPinShortcutSupported() =>
+      _method.invokeMethod<bool>('isPinShortcutSupported');
+
+  static Future<Map<Object?, Object?>> pinClipboardShortcut(
+    String mode, {
+    bool retry = false,
+  }) async {
+    final res = await _method.invokeMapMethod<Object?, Object?>(
+      'pinClipboardShortcut',
+      {'mode': mode, if (retry) 'retry': true},
+    );
+    return res ?? const {'state': 'failed'};
   }
 
-  static Future<Map<Object?, Object?>> pinClipboardShortcut(String mode) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>(
-      'pinClipboardShortcut',
-      {'mode': mode},
-    );
-    return res ?? const {'ok': false, 'error': '无法添加桌面快捷方式'};
-  }
+  static Future<Map<Object?, Object?>?> checkClipboardShortcut() =>
+      _method.invokeMapMethod<Object?, Object?>('checkClipboardShortcut');
+
+  static Future<bool> openShortcutSettings() async =>
+      await _method.invokeMethod<bool>('openShortcutSettings') ?? false;
 
   static Future<ServerBufferConfig> getServerConfig() async {
     final res = await _method.invokeMethod<Map<Object?, Object?>>(
@@ -478,30 +472,15 @@ class NativeBridge {
     );
   }
 
-  static Future<Map<Object?, Object?>> pickMediaAndSend({
-    DeviceInfo? target,
-    String? targetDeviceId,
-  }) async {
-    final res = await _method
-        .invokeMethod<Map<Object?, Object?>>('pickMediaAndSend', {
-          if (target != null) ..._sendBinding(target),
-          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-            'target_device_id': targetDeviceId,
-        });
-    return res ?? const {'ok': false};
-  }
-
-  static Future<Map<Object?, Object?>> pickFilesAndSend({
-    DeviceInfo? target,
-    String? targetDeviceId,
-  }) async {
-    final res = await _method
-        .invokeMethod<Map<Object?, Object?>>('pickFilesAndSend', {
-          if (target != null) ..._sendBinding(target),
-          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-            'target_device_id': targetDeviceId,
-        });
-    return res ?? const {'ok': false};
+  static Future<List<String>> pickDocuments({required bool media}) async {
+    final result = await _method.invokeMapMethod<Object?, Object?>(
+      'pickDocuments', {'media': media},
+    );
+    if (result?['cancelled'] == true) return const [];
+    if (result?['ok'] != true) {
+      throw PlatformException(code: 'pick', message: result?['error'] as String?);
+    }
+    return List<String>.unmodifiable(result!['uris'] as List);
   }
 
   static Future<TransferProgress?> getActiveTransferProgress() async {
@@ -570,20 +549,22 @@ class NativeBridge {
     });
   }
 
-  static Future<Map<Object?, Object?>> sendMediaUris(
-    List<String> uris, {
-    DeviceInfo? target,
-    String? targetDeviceId,
-  }) async {
-    final res = await _method
-        .invokeMethod<Map<Object?, Object?>>('sendMediaUris', {
-          if (target != null) ..._sendBinding(target),
-          'uris': uris,
-          if (targetDeviceId != null && targetDeviceId.isNotEmpty)
-            'target_device_id': targetDeviceId,
-        });
+  static Future<Map<Object?, Object?>> sendUris(
+    List<String> uris, DeviceInfo target,
+  ) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>('sendUris', {
+      ..._sendBinding(target),
+      'uris': uris,
+      'target_device_id': target.deviceId,
+    });
     return res ?? const {'ok': false};
   }
+
+  static Future<bool?> canDrawOverlays() =>
+      _method.invokeMethod<bool>('canDrawOverlays');
+
+  static Future<bool> openOverlaySettings() async =>
+      await _method.invokeMethod<bool>('openOverlaySettings') ?? false;
 
   static Future<bool> hasNotificationPermission() async {
     final res = await _method.invokeMethod<bool>('hasNotificationPermission');

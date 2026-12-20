@@ -9,7 +9,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -19,6 +18,46 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.IntentCompat
+
+/** The sensitive marker applies to both representations, including an explicit EXTRA_TEXT. */
+internal fun shareText(sensitive: Boolean, token: String, extra: () -> CharSequence?,
+                       clip: () -> CharSequence?): String? {
+    if (sensitive) return null
+    return (extra() ?: clip())?.toString()?.takeIf { sendableClipText(it, token) }
+}
+
+/** EXTRA_STREAM owns the selection. ClipData grants access and can also be the sole source. */
+internal fun <T : Any> shareStreams(streams: List<T?>?, clip: List<T>, single: Boolean,
+                                   explicit: Boolean = streams != null): List<T> {
+    val source = if (explicit) requireNotNull(streams) else clip
+    val selected = source.mapTo(LinkedHashSet()) { requireNotNull(it) }
+    require(!explicit || (selected.isNotEmpty() && selected.containsAll(clip)))
+    require(!single || selected.size <= 1)
+    return selected.toList()
+}
+
+// Stricter than external share parsing: our own service intent must mirror
+// every selected URI in ClipData so the grant outlives the sending Activity.
+internal fun <T : Any> hasSendGrants(selected: List<T>, attached: List<T?>, granted: Boolean) =
+    selected == attached && (selected.isEmpty() || granted)
+
+internal fun Intent.shareUris(key: String, single: Boolean): List<Uri> {
+    val explicit = hasExtra(key)
+    val streams = when {
+        !explicit -> null
+        single -> listOf(IntentCompat.getParcelableExtra(this, key, Uri::class.java))
+        else -> {
+            // Older Android versions do not check individual list elements.
+            val raw: List<*>? = IntentCompat.getParcelableArrayListExtra(this, key, Uri::class.java)
+            raw?.map { it as? Uri }
+        }
+    }
+    val grants = clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }.orEmpty()
+    return shareStreams(streams, grants, single, explicit).also { uris ->
+        require(uris.all { it.scheme == "content" && !it.authority.isNullOrBlank() })
+    }
+}
 
 /**
  * Pure native Kotlin Share Receiver Activity.
@@ -35,7 +74,11 @@ class ShareReceiverActivity : NativeTargetActivity() {
         super.onCreate(savedInstanceState)
 
         if (isFinishing || restoredSend) return
-        val payload = extractPayload(intent)
+        val payload = try { extractPayload(intent) } catch (_: Exception) {
+            Toast.makeText(this, "分享内容不一致或无法读取，请重新选择", Toast.LENGTH_LONG).show()
+            finishSilently()
+            return
+        }
         if (payload == null) {
             Toast.makeText(this, "未获取到可分享的内容", Toast.LENGTH_SHORT).show()
             finishSilently()
@@ -51,47 +94,25 @@ class ShareReceiverActivity : NativeTargetActivity() {
 
     private fun extractPayload(intent: Intent?): SharePayload? {
         if (intent == null) return null
-        return when (intent.action) {
-            Intent.ACTION_SEND -> {
-                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                } ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-
-                if (uri != null) {
-                    SharePayload.Uris(listOf(uri))
-                } else {
-                    val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-                        ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-                        ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-                    if (!text.isNullOrBlank()) SharePayload.Text(text) else null
-                }
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val uris = LinkedHashSet<Uri>()
-                val extraUris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
-                }
-                if (extraUris != null) uris.addAll(extraUris)
-                intent.clipData?.let { clip ->
-                    for (i in 0 until clip.itemCount) {
-                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
-                    }
-                }
-                if (uris.isNotEmpty()) SharePayload.Uris(uris.toList()) else null
-            }
-            else -> null
-        }
+        val single = intent.action == Intent.ACTION_SEND
+        if (!single && intent.action != Intent.ACTION_SEND_MULTIPLE) return null
+        val uris = intent.shareUris(Intent.EXTRA_STREAM, single)
+        if (uris.isNotEmpty()) return SharePayload.Uris(uris)
+        if (!single) return null
+        val clip = intent.clipData
+        val sensitive = clip?.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+        val text = shareText(sensitive, AirClipPrefs(this).loadConfig().token,
+            extra = { intent.getCharSequenceExtra(Intent.EXTRA_TEXT) },
+            clip = { clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text })
+        return text?.let { SharePayload.Text(it) }
     }
 
     private fun dispatchPayload(payload: SharePayload, target: TargetChoice) {
         when (payload) {
-            is SharePayload.Text -> UploadForegroundService.startForText(this, payload.text, target)
+            is SharePayload.Text -> {
+                check(sendableClipText(payload.text, AirClipPrefs(this).loadConfig().token))
+                UploadForegroundService.startForText(this, payload.text, target)
+            }
             is SharePayload.Uris -> UploadForegroundService.startForUris(this, payload.uris, target)
         }
     }
@@ -138,28 +159,30 @@ abstract class NativeTargetActivity : Activity() {
 
     internal fun chooseTarget(choices: TargetChoices, payloadLabel: String, pull: Boolean = false,
                               dispatch: (TargetChoice) -> Unit) {
-        if (!pull && choices.devices.size > 1 && choices.devices.none { it.online || it.lanReachable }) {
-            val prefs = AirClipPrefs(applicationContext)
-            Thread({
-                val error = SendRouteCheck.checkTargets(prefs, choices)
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    val refreshed = prefs.targetChoices()
-                    if (error != null || choices.devices.any { choices.resolve(it.deviceId) != refreshed.resolve(it.deviceId) }) {
-                        Toast.makeText(this, error ?: "设备信息已变化，请重选", Toast.LENGTH_LONG).show()
-                        finishSilently()
-                    } else showTargets(refreshed, payloadLabel, false, dispatch)
-                }
-            }, "AirClip-SendTargets").start()
-            return
-        }
+        // No roster or reachability check until a specific peer owns the selection.
         showTargets(choices, payloadLabel, pull, dispatch)
     }
 
-    private fun showTargets(choices: TargetChoices, payloadLabel: String, pull: Boolean, dispatch: (TargetChoice) -> Unit) {
+    private fun showTargets(choices: TargetChoices, payloadLabel: String, pull: Boolean,
+                            dispatch: (TargetChoice) -> Unit, requireTap: Boolean = false) {
         val config = choices.config
         val devices = choices.devices
         if (!config.isConfigured || devices.isEmpty()) {
+            if (!pull) {
+                // Retain the original share and its temporary URI grants in this task.
+                // A newly paired device must be picked explicitly after returning.
+                picker = android.app.AlertDialog.Builder(this)
+                    .setTitle("请先添加接收设备")
+                    .setMessage("$payloadLabel\n已保留本次选择。请在 AirClip 添加设备后返回刷新。")
+                    .setNegativeButton("取消") { _, _ -> finishSilently() }
+                    .setPositiveButton("刷新设备") { dialog, _ ->
+                        if (picker === dialog && !isFinishing && !isDestroyed) {
+                            showTargets(AirClipPrefs(this).targetChoices(), payloadLabel, false, dispatch, requireTap = true)
+                        }
+                    }
+                    .setOnCancelListener { finishSilently() }.show()
+                return
+            }
             val hint = if (!config.isConfigured) "请先打开 AirClip 完成配对配置" else "没有可选设备，请打开 AirClip 刷新设备"
             Toast.makeText(this, hint, Toast.LENGTH_LONG).show()
             finishSilently()
@@ -168,7 +191,13 @@ abstract class NativeTargetActivity : Activity() {
         fun submit(choice: TargetChoice) {
             if (isFinishing || isDestroyed) return
             var dispatched = false
-            val message = if (if (pull) !AirClipPrefs(this).targetChoices().accepts(choice) else !AirClipPrefs(this).confirmTarget(choice)) {
+            val prefs = AirClipPrefs(this)
+            val message = if (if (pull) !prefs.targetChoices().accepts(choice) else !prefs.confirmTarget(choice)) {
+                if (!pull) {
+                    Toast.makeText(this, "设备已变更，请重新选择", Toast.LENGTH_SHORT).show()
+                    showTargets(prefs.targetChoices(), payloadLabel, false, dispatch, requireTap = true)
+                    return
+                }
                 "设备已变更，请重新选择"
             } else try {
                 dispatch(choice)
@@ -181,7 +210,7 @@ abstract class NativeTargetActivity : Activity() {
             if (!dispatched) finishSilently()
         }
         val single = choices.resolve()
-        if (single != null && (!pull || devices.single().clipboardPullSupported != false)) return submit(single)
+        if (!requireTap && single != null && (!pull || devices.single().clipboardPullSupported != false)) return submit(single)
 
         val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val surfaceBg = if (isDark) Color.parseColor("#1B1D24") else Color.parseColor("#F8F9FC")

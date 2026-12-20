@@ -60,11 +60,17 @@ func DarkTheme(mode string) bool {
 }
 
 func (dz *dropZoneOverlay) syncAppearance() {
+	dz.syncDropSettings(true)
+}
+
+func (dz *dropZoneOverlay) syncDropSettings(opening bool) {
 	if get := dz.app.cb.GetKeys; get != nil {
 		cfg := get()
 		dz.dark = DarkTheme(cfg.Theme)
 		dz.accent = cfg.Accent
-		if !dz.preview {
+		// Re-read a saved edge on the next drag. A theme refresh must not
+		// switch the orientation underneath an existing set of bounds.
+		if opening && !dz.preview {
 			dz.position = cfg.DropPosition
 		}
 	}
@@ -73,7 +79,7 @@ func (dz *dropZoneOverlay) syncAppearance() {
 // Preview can track the current card count. An actual drag must instead
 // freeze identities and geometry until the drop.
 func (dz *dropZoneOverlay) refreshPreview(st MenuState) {
-	slots := dropSlots(st)
+	slots := dz.panelSlots(st)
 	if slices.EqualFunc(slots, dz.slots, func(a, b dropSlot) bool {
 		a.bounds, b.bounds = rect{}, rect{}
 		return a == b
@@ -87,7 +93,7 @@ func (dz *dropZoneOverlay) refreshPreview(st MenuState) {
 func (a *App) RefreshDropTheme() {
 	a.postUI(func() {
 		if dz := a.dropZone; dz != nil && dz.visible {
-			dz.syncAppearance()
+			dz.syncDropSettings(false)
 			procInvalidateRect.Call(dz.hWnd, 0, 0)
 		}
 	})

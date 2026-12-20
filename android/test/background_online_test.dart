@@ -52,13 +52,8 @@ void main() {
             hasNotificationPermission: false,
             serverBufferConfig: null,
             savingServerBuffer: false,
-            onSaveServerSettings:
-                ({
-                  required serverUrl,
-                  required token,
-                  required deviceName,
-                  required manualLanAddr,
-                }) async {},
+            onSaveDeviceName: (_) async {},
+            onSaveServerSettings: ({required serverUrl, required token}) async {},
             onSaveVpsBufferMb: (_, ttl) async {},
             onScanQr: () {},
             onPastePairingUri: () {},
@@ -75,7 +70,7 @@ void main() {
         ),
       );
       expect(calls, isEmpty);
-      await tester.tap(find.text('通用与权限'));
+      await tester.tap(find.text('系统与权限'));
       await tester.pumpAndSettle();
       expect(calls.single.method, 'getBackgroundOnline');
       expect(calls.single.arguments, isNull);

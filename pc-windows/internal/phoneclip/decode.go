@@ -30,6 +30,16 @@ func decode(h http.Header, reader io.Reader) (protocol.ClipboardSnapshot, error)
 	case "error":
 		if len(h.Values(protocol.HeaderMessage)) == 1 {
 			switch protocol.DecodeHeaderValue(h.Get(protocol.HeaderMessage)) {
+			case "拉取通知不可用，请解锁手机并打开 AirClip 后重试":
+				return empty, errors.New("拉取通知不可用，请解锁手机并打开 AirClip 后重试")
+			case "无法核实请求设备，请在手机刷新设备列表并检查局域网连接":
+				return empty, errors.New("无法核实请求设备，请在手机刷新设备列表并检查局域网连接")
+			case "请在来源设备刷新设备列表，确认请求方可见并开启对应传输通道后重试":
+				return empty, errors.New("请在来源设备刷新设备列表，确认请求方可见并开启对应传输通道后重试")
+			case "手机已取消本次拉取":
+				return empty, errors.New("手机已取消本次拉取")
+			case "当前中转服务的短时授权已过期，请打开手机 AirClip 后重试":
+				return empty, errors.New("当前中转服务的短时授权已过期，请打开手机 AirClip 后重试")
 			case "本次未发送":
 				return empty, errors.New("来源设备本次未发送")
 			case "拉取请求已过期，请重新拉取":

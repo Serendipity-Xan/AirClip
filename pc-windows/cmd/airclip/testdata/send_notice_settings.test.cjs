@@ -19,8 +19,8 @@ function fixture(sendNotices, fail = false) {
     Object.assign(ui, {html, confirm});
   }
   const document = {querySelector:selector => inputs[selector.slice('#notice-'.length)]};
-  const ui = vm.runInNewContext(source + '\n({open:openSendNoticeSettings, page:generalSettings})', {
-    s, system:{}, document, modal,
+  const ui = vm.runInNewContext(source + '\n({open:openSendNoticeSettings, page:appearanceSettings})', {
+    s, accents:{indigo:['靛青蓝','#4f6bed']}, accentKey:()=>'indigo', document, modal,
     call:async (action, {value}) => {
       assert.equal(action, 'sendNoticeSettings');
       calls.push(JSON.parse(value));

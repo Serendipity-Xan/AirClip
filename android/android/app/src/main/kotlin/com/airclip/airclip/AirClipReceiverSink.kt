@@ -121,7 +121,8 @@ object AirClipReceiverSink {
             )
         }
         ForegroundReceiverManager.receivedItem(meta.batchIndex, meta.batchTotal)
-        job.finish(outcome.ok)
+        if (!outcome.ok && meta.mode == "p2p") job.fail(outcome.error ?: "P2P 接收未完成")
+        else job.finish(outcome.ok)
         // Cancellation is not a receipt. Only RelayReadV1 can commit a saved claim.
         return outcome
     }
@@ -293,6 +294,7 @@ object AirClipReceiverSink {
             direction = "received",
             syncSource = syncSource,
             textPreview = storedPreview,
+            textBody = text.takeIf { !explicitPull && syncSource == "share" },
             savedUri = null
         )
         prefs.appendHistory(entry)

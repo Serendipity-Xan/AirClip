@@ -269,6 +269,8 @@ type Sender struct {
 	// OnDirectUnavailable may ask the user once after a failed P2P handshake.
 	// Return a fresh, explicitly authorized storage sender or nil to decline.
 	OnDirectUnavailable func(context.Context) *Sender
+	// P2PLogf receives only redacted session diagnostics.
+	P2PLogf func(string, ...any)
 	// OnTask runs before routing. sourcePath is empty for in-memory clipboard data.
 	OnTask             func(task *transfer.Task, kind, sourcePath string)
 	getConfig          func() config.Config
@@ -446,6 +448,9 @@ func (s *Sender) SendText(ctx context.Context, target protocol.DeviceInfo, text 
 		},
 	}
 
+	if syncSource == protocol.SyncSourceShare && !protocol.ContainsPairingMaterial(text, s.getConfig().Token) {
+		item.historyText = text
+	}
 	return s.sendBatch(ctx, target, batchID, []uploadItem{item})
 }
 
@@ -623,20 +628,23 @@ func (s *sectionFileCloser) Close() error {
 }
 
 type uploadItem struct {
-	permit     string // Single V1 push or multipart init only.
-	task       *transfer.Task
-	source     os.FileInfo
-	sourcePath string
-	batchID    string
-	batchIndex int
-	batchTotal int
-	kind       string
-	filename   string
-	mimeType   string
-	size       int64
-	syncSource string
-	openBody   func() (io.ReadCloser, error)
-	openRange  func(offset, length int64) (io.ReadCloser, error)
+	historyText string // Manual text only. Never attached to a task snapshot or request metadata.
+	permit      string // Single V1 push or multipart init only.
+	permitErr   error  // A preflight denial is final for this item.
+	onlineOnly  bool   // May narrow from storage after a fresh, item-specific permit.
+	task        *transfer.Task
+	source      os.FileInfo
+	sourcePath  string
+	batchID     string
+	batchIndex  int
+	batchTotal  int
+	kind        string
+	filename    string
+	mimeType    string
+	size        int64
+	syncSource  string
+	openBody    func() (io.ReadCloser, error)
+	openRange   func(offset, length int64) (io.ReadCloser, error)
 }
 
 var ErrNoAllowedRoute = errors.New("已断开服务器，所选通道不可用")
@@ -659,6 +667,19 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 	if target.DeviceID == localID {
 		return PushResult{}, errors.New("不能发送给本机")
 	}
+	// With storage consent and LAN enabled, the first empty permit request
+	// is the last chance to switch the whole batch before creating tasks.
+	// Preserve even a denial so a worker can never repeat that request.
+	if g := s.storage; g != nil && g.beforeBatch != nil && len(items) > 0 {
+		first := &items[0]
+		first.permit, first.permitErr = s.authorizeStorage(ctx, cfg, target, *first, g.onlineOnly)
+		if first.permitErr == nil {
+			if err := g.beforeBatch(ctx); err != nil {
+				s.relayClient.CloseIdleConnections()
+				return PushResult{}, err
+			}
+		}
+	}
 	for i := range items {
 		it := &items[i]
 		it.task = transfer.BeginForPeer(batchID, it.batchIndex, it.batchTotal, it.filename, target.DisplayName(), it.size, true, target.DeviceID, localID)
@@ -677,7 +698,9 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 		s.relayClient.CloseIdleConnections()
 	default:
 		res, err = s.routeBatch(ctx, target, batchID, items)
-		if s.store != nil && ctx.Err() == nil && routeRejected(err) {
+		// A P2P policy update may apply to the next send. It cannot grant
+		// permission to move this direct batch onto a different route.
+		if s.store != nil && ctx.Err() == nil && routeRejected(err) && !errors.Is(err, p2p.ErrRouteDisabled) {
 			res, err = s.retryRoute(ctx, target, batchID, items)
 		}
 	}
@@ -691,7 +714,7 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 			continue
 		default:
 			if err == nil {
-				it.task.Finish(true)
+				it.task.FinishUpload(transfer.Receipt{HistoryText: it.historyText})
 				continue
 			}
 			if s.storage != nil || s.direct != nil {
@@ -773,7 +796,8 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 	// replacement of the server/account still forbids a new WAN connection.
 	unchanged := func() bool {
 		now := s.getConfig()
-		return !now.Disconnect && !now.Hidden(target.DeviceID) && now.ServerURL == cfg.ServerURL && now.Token == cfg.Token && now.DeviceID == cfg.DeviceID
+		return !now.Disconnect && !now.Hidden(target.DeviceID) && now.ServerURL == cfg.ServerURL && now.Token == cfg.Token &&
+			now.DeviceID == cfg.DeviceID && now.GroupGeneration == cfg.GroupGeneration
 	}
 	if ctx.Err() != nil {
 		return PushResult{}, ctx.Err()
@@ -782,7 +806,6 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 		return PushResult{}, errors.New("通道已更改，请重发")
 	}
 	var reason string
-	var sent p2p.BatchResult
 	// Tier 2: P2P UDP domestic direct tunnel when target is online and LAN failed.
 	switch {
 	case allowed&config.Direct == 0:
@@ -792,6 +815,11 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 	case s.disableP2P:
 		reason = "本机已停用 P2P 直连"
 	default:
+		for _, it := range items {
+			if it.task.State() != transfer.Cancelled {
+				it.task.Route(protocol.ModeP2P)
+			}
+		}
 		p2pRes, err := s.sendP2P(ctx, cfg, target, items)
 		if err == nil {
 			return PushResult{
@@ -814,26 +842,27 @@ func (s *Sender) routeWAN(ctx context.Context, cfg config.Config, target protoco
 		if ctx.Err() != nil {
 			return PushResult{}, ctx.Err()
 		}
-		if routeRejected(err) || errors.Is(err, transfer.ErrCancelled) || p2pRes.Count >= len(items) {
-			return PushResult{}, err
+		if errors.Is(err, transfer.ErrCancelled) {
+			return PushResult{}, transfer.ErrCancelled
 		}
-		sent = p2pRes
-		items = items[sent.Count:]
+		// Even an empty item can have entered FILE_END. Only a known
+		// pre-transfer failure may start a new route automatically.
+		if routeRejected(err) || p2pRes != (p2p.BatchResult{}) || errors.Is(err, p2p.ErrTransfer) || errors.Is(err, context.Canceled) ||
+			!(errors.Is(err, p2p.ErrNoCandidates) || errors.Is(err, p2p.ErrNoPeerCandidates) ||
+				errors.Is(err, p2p.ErrOfferTimeout) || errors.Is(err, p2p.ErrPunchTimeout) ||
+				errors.Is(err, p2p.ErrTargetOffline) || errors.Is(err, p2p.ErrSocket)) {
+			return PushResult{}, directFailure{err}
+		}
 		reason = p2p.FailureReason(err)
 	}
-	for _, it := range items {
-		it.task.Fallback(reason)
-	}
-	if allowed&config.Relay == 0 || !unchanged() {
+	if allowed&config.Relay == 0 || !unchanged() || s.getConfig().Allowed(target.DeviceID)&config.Relay == 0 {
 		return PushResult{}, fmt.Errorf("%s，未转公网中转", reason)
 	}
 	for _, it := range items {
+		it.task.Fallback(reason)
 		it.task.Note("正在连接公网中转")
 	}
-	res, err := s.sendBatchRelay(ctx, cfg, target, batchID, items)
-	res.Count += sent.Count
-	res.Bytes += sent.Bytes
-	return res, err
+	return s.sendBatchRelay(ctx, cfg, target, batchID, items)
 }
 
 func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, batchID, lanAddr string, items []uploadItem) (PushResult, int64, []uploadItem, error) {
@@ -990,7 +1019,7 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 		return PushResult{}, transfer.ErrCancelled
 	}
 	if err == nil {
-		t.FinishUpload(transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID,
+		t.FinishUpload(transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID, HistoryText: it.historyText,
 			PeerConfirmed: res.Mode == protocol.ModeLAN || res.peerConfirmed})
 	} else if errors.Is(err, ErrDeliveryUnconfirmed) {
 		t.Fail(FriendlyError(err), nil)
@@ -1358,8 +1387,11 @@ func (s *Sender) pushMultipart(ctx context.Context, cfg config.Config, target pr
 		}
 	}
 
-	if s.storage != nil && s.storage.onlineOnly && initParsed.Mode != protocol.ModeStream {
+	if s.storage != nil && (s.storage.onlineOnly || item.onlineOnly) && initParsed.Mode != protocol.ModeStream {
 		return PushResult{}, ErrStorageUnavailable
+	}
+	if err := s.checkNegotiatedRelay(ctx, item); err != nil {
+		return PushResult{}, err
 	}
 	transferID := initParsed.TransferID
 	if initParsed.ChunkSize > 0 {

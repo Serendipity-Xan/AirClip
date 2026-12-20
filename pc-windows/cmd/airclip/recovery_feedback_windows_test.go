@@ -10,24 +10,46 @@ import (
 	"airclip/pc-windows/internal/sender"
 )
 
+type feedbackInbox struct {
+	cards []lan.ReceiveCard
+	err   error
+}
+
+func (f *feedbackInbox) ReceiveCards() []lan.ReceiveCard {
+	return append([]lan.ReceiveCard(nil), f.cards...)
+}
+func (f *feedbackInbox) DismissReceiveCards(cards []lan.ReceiveCard, single bool) error {
+	if f.err != nil {
+		return f.err
+	}
+	if !single {
+		f.cards = nil
+		return nil
+	}
+	for i, card := range f.cards {
+		if card == cards[0] {
+			f.cards = append(f.cards[:i], f.cards[i+1:]...)
+			return nil
+		}
+	}
+	return errors.New("stale")
+}
+
 func TestWindowsRecoveryFeedbackSnapshot(t *testing.T) {
 	f := newSendFixture(t, true)
 	root := t.TempDir()
-	visible := true
-	desk := &desktop{sends: f.queue(), received: func() []lan.ReceiveSummary {
-		if !visible {
-			return nil
-		}
-		return []lan.ReceiveSummary{{Key: "012345abcdef", Total: 10, Saved: 6, Pending: 1}}
-	}}
+	inbox := &feedbackInbox{cards: []lan.ReceiveCard{{ReceiveSummary: lan.ReceiveSummary{Key: "012345abcdef", Total: 10, Saved: 6, Pending: 1}}}}
+	desk := &desktop{sends: f.queue(), received: inbox}
 	h := desktopHandler(t.Context(), desk, f.store, root, root, &journal{}, func() []protocol.DeviceInfo { return nil }, nil, nil, nil, nil, nil, func() bool { return true }, nil, nil)
 	for _, show := range []bool{true, false} {
-		visible = show
+		if !show {
+			inbox.cards = nil
+		}
 		v, err := h(command{Action: "snapshot"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, ok := v.(objectMap)["lanReceived"].([]lan.ReceiveSummary)
+		rows, ok := v.(objectMap)["lanReceived"].([]lan.ReceiveCard)
 		if !ok || (len(rows) == 1) != show || show && (rows[0].Saved != 6 || rows[0].Pending != 1) {
 			t.Fatal("missing or stale receiving summary")
 		}
@@ -35,6 +57,50 @@ func TestWindowsRecoveryFeedbackSnapshot(t *testing.T) {
 	if f.auth.Load()+f.pushes.Load()+f.offers.Load() != 0 {
 		t.Fatal("read-only snapshot triggered a send")
 	}
+}
+
+func TestDev23DesktopClearReceivedOnly(t *testing.T) {
+	f := newSendFixture(t, true)
+	root := t.TempDir()
+	j := openHistory(root)
+	inbox := &feedbackInbox{cards: []lan.ReceiveCard{
+		{ReceiveSummary: lan.ReceiveSummary{Key: "08b1d62675d9", Total: 1, Pending: 1}, Revision: "11111111111111111111111111111111"},
+		{ReceiveSummary: lan.ReceiveSummary{Key: "d60fa1a79db3", Total: 1, Pending: 1}, Revision: "22222222222222222222222222222222"},
+	}}
+	handle := desktopHandler(t.Context(), &desktop{received: inbox}, f.store, root, root, j, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	review := func(n int) command {
+		t.Helper()
+		v, err := handle(command{Action: "review"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := v.(objectMap)
+		if r["received"] != n || r["count"] != 0 {
+			t.Fatal(r)
+		}
+		return command{Action: "clear", Token: r["token"].(string)}
+	}
+	stale := review(2)
+	single := command{Action: "dismissReceived", ID: inbox.cards[0].Key, Value: inbox.cards[1].Revision}
+	if _, err := handle(single); err == nil {
+		t.Fatal("mismatched card")
+	}
+	single.Value = inbox.cards[0].Revision
+	if _, err := handle(single); err != nil || len(inbox.cards) != 1 {
+		t.Fatal(err)
+	}
+	if _, err := handle(stale); err == nil {
+		t.Fatal("old confirmation accepted")
+	}
+	inbox.err = errors.New("disk")
+	if _, err := handle(review(1)); !errors.Is(err, inbox.err) {
+		t.Fatal("partial failure hidden", err)
+	}
+	inbox.err = nil
+	if _, err := handle(review(1)); err != nil || len(inbox.cards) != 0 {
+		t.Fatal(err)
+	}
+	review(0)
 }
 
 func TestWindowsRecoveryFeedback(t *testing.T) {

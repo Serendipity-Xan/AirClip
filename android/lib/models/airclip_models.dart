@@ -5,6 +5,8 @@ class AirClipConfig {
     required this.deviceId,
     required this.deviceName,
     required this.serverUrl,
+    this.serverUrlValid,
+    this.connectionEpoch,
     required this.token,
     required this.manualLanAddr,
     required this.defaultTargetId,
@@ -24,6 +26,8 @@ class AirClipConfig {
   final String deviceId;
   final String deviceName;
   final String serverUrl;
+  final bool? serverUrlValid;
+  final int? connectionEpoch;
   final String token;
   final String manualLanAddr;
   // Legacy wire key: only a sorting preference, never a dispatch fallback.
@@ -42,7 +46,18 @@ class AirClipConfig {
 
   bool get isConfigured => token.trim().isNotEmpty;
 
-  bool get hasServerUrl => serverUrl.trim().isNotEmpty;
+  bool get hasServerUrl {
+    // Android validates the saved value with the transport's own parser.
+    // Older bridges may omit the verdict.
+    if (serverUrl.trim().isEmpty) return false;
+    if (serverUrlValid != null) return serverUrlValid!;
+    final uri = Uri.tryParse(serverUrl.trim());
+    return uri != null && (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty && !uri.authority.contains('@') &&
+        !uri.hasQuery && !uri.hasFragment && uri.port > 0 && uri.port <= 65535;
+  }
+
+  bool get invalidServerUrl => serverUrl.trim().isNotEmpty && !hasServerUrl;
 
   bool get effectiveVpsEnabled => allowVps && hasServerUrl;
 
@@ -51,6 +66,7 @@ class AirClipConfig {
   bool get isForceVpsMode => !allowLan && effectiveVpsEnabled;
 
   String get routePolicyLabel {
+    if (!allowLan && !effectiveVpsEnabled) return '无可用通道';
     if (!allowLan && effectiveVpsEnabled) return '强制公网 VPS';
     if (allowLan && !effectiveVpsEnabled) return '强制局域网直连';
     if (allowLan && effectiveVpsEnabled) return '优先局域网 · 候选 VPS';
@@ -96,6 +112,8 @@ class AirClipConfig {
       deviceId: (map['device_id'] as String?) ?? '',
       deviceName: (map['device_name'] as String?) ?? 'Android',
       serverUrl: (map['server_url'] as String?) ?? '',
+      serverUrlValid: map['server_url_valid'] as bool?,
+      connectionEpoch: (map['connection_epoch'] as num?)?.toInt(),
       token: (map['token'] as String?) ?? '',
       manualLanAddr: (map['manual_lan_addr'] as String?) ?? '',
       defaultTargetId: (map['default_target_id'] as String?) ?? '',
@@ -137,6 +155,8 @@ class AirClipConfig {
       deviceId: deviceId ?? this.deviceId,
       deviceName: deviceName ?? this.deviceName,
       serverUrl: serverUrl ?? this.serverUrl,
+      serverUrlValid: serverUrl == null || serverUrl == this.serverUrl ? serverUrlValid : null,
+      connectionEpoch: connectionEpoch,
       token: token ?? this.token,
       manualLanAddr: manualLanAddr ?? this.manualLanAddr,
       defaultTargetId: defaultTargetId ?? this.defaultTargetId,
@@ -169,6 +189,8 @@ class AirClipConfig {
           deviceId == other.deviceId &&
           deviceName == other.deviceName &&
           serverUrl == other.serverUrl &&
+          serverUrlValid == other.serverUrlValid &&
+          connectionEpoch == other.connectionEpoch &&
           token == other.token &&
           manualLanAddr == other.manualLanAddr &&
           defaultTargetId == other.defaultTargetId &&
@@ -189,6 +211,8 @@ class AirClipConfig {
     deviceId,
     deviceName,
     serverUrl,
+    serverUrlValid,
+    connectionEpoch,
     token,
     manualLanAddr,
     defaultTargetId,
@@ -212,6 +236,7 @@ class DeviceInfo {
     required this.name,
     required this.platform,
     required this.online,
+    this.publicOnline,
     required this.lanAddrs,
     required this.lanCertFp,
     required this.lastSeen,
@@ -225,12 +250,16 @@ class DeviceInfo {
     this.pullEpoch,
     this.pullRevision,
     this.lanProbeFailed = false,
+    this.visible = true,
+    this.removed = false,
   });
 
   final String deviceId;
   final String name;
   final String platform;
   final bool online;
+  // Only explicit roster evidence, independent of LAN discovery or cache membership.
+  final bool? publicOnline;
   final List<String> lanAddrs;
   final String lanCertFp;
   final int lastSeen;
@@ -252,6 +281,15 @@ class DeviceInfo {
       lanCertFp == peer.lanCertFp && pullEpoch == peer.pullEpoch &&
       pullRevision == peer.pullRevision;
   final bool lanProbeFailed;
+  final bool visible;
+  final bool removed;
+
+  // Native owns membership. Never infer it from the current online bit or a display name.
+  static List<DeviceInfo> visibleList(Iterable<Object?> rows) => rows
+      .whereType<Map<Object?, Object?>>()
+      .map(DeviceInfo.fromMap)
+      .where((peer) => peer.visible && !peer.removed)
+      .toList();
 
   factory DeviceInfo.fromMap(Map<Object?, Object?> map) {
     final rawAddrs = map['lan_addrs'];
@@ -271,9 +309,13 @@ class DeviceInfo {
       },
       platform: (map['platform'] as String?) ?? 'windows',
       online: (map['online'] as bool?) ?? false,
+      publicOnline: map['public_online'] is bool ? map['public_online'] as bool : null,
       lanAddrs: addrs,
       lanCertFp: (map['lan_cert_fp'] as String?) ?? '',
-      lastSeen: ((map['last_seen'] as num?) ?? 0).toInt(),
+      lastSeen: switch (map['last_seen']) {
+        int seconds => seconds,
+        _ => 0,
+      },
       lanReachable: map['lan_reachable'] == true,
       lanLatencyMs: ((map['lan_latency_ms'] as num?) ?? -1).toInt(),
       bestLanAddr: (map['best_lan_addr'] as String?)?.trim() ?? '',
@@ -287,6 +329,8 @@ class DeviceInfo {
         _ => null,
       },
       lanProbeFailed: map['lan_probe_failed'] == true,
+      visible: map['visible'] != false && map['pull_visible'] != false && map['removed'] != true,
+      removed: map['removed'] == true,
     );
   }
 
@@ -317,6 +361,7 @@ class TransferRecord {
     this.direction = 'sent',
     this.syncSource = 'share',
     this.textPreview,
+    this.hasFullText = false,
     this.savedUri,
     this.fallback,
   });
@@ -336,6 +381,7 @@ class TransferRecord {
   final String direction; // "sent" | "received"
   final String syncSource; // "share" | "clipboard"
   final String? textPreview;
+  final bool hasFullText;
   final String? savedUri;
   final String? fallback;
 
@@ -375,6 +421,7 @@ class TransferRecord {
       syncSource: (map['sync_source'] as String?) ?? 'share',
       textPreview: (preview != null && preview.isNotEmpty) ? preview : null,
       savedUri: (uri != null && uri.isNotEmpty) ? uri : null,
+      hasFullText: map['has_full_text'] == true,
       fallback: map['fallback'] as String?,
     );
   }
@@ -568,17 +615,16 @@ class ProbeSummary {
   final int udpDiscoveredCount;
   final List<DeviceInfo> devices;
 
-  String? get directProbeMessage {
-    final count = devices.where((d) => d.lanReachable).length;
-    return count > 0 ? '直连探测成功 · 局域网 $count 台' : null;
+  String get probeMessage {
+    final online = devices.where((d) =>
+        d.lanReachable || (vpsReachable && d.publicOnline == true)).length;
+    final server = vpsReachable ? '服务器可达' : vpsError;
+    return [if (server != null) server, '可见 ${devices.length} 台', '在线 $online 台'].join(' · ');
   }
 
   factory ProbeSummary.fromMap(Map<Object?, Object?> map) {
     final rawDevices = map['devices'] as List? ?? const [];
-    final devices = rawDevices
-        .whereType<Map<Object?, Object?>>()
-        .map(DeviceInfo.fromMap)
-        .toList();
+    final devices = DeviceInfo.visibleList(rawDevices);
     final err = map['vps_error'] as String?;
     return ProbeSummary(
       vpsReachable: (map['vps_reachable'] as bool?) ?? false,

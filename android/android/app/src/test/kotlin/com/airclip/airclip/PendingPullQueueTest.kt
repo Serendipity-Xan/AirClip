@@ -24,12 +24,14 @@ class PendingPullQueueTest {
         assertEquals(listOf(waiting, next), queue.pending())
     }
 
-    @Test fun detailsAreReadOnlyAndOpeningAppSelectsSingleWithoutNotifications() {
+    @Test fun openingAppStillRequiresExplicitConsentEvenForSingleRequest() {
         val entry = offer("A")
         repeat(2) { assertSame(entry, queue.pending().single()) }
         assertEquals(1L, entry.decision.count)
         assertNull(entry.focus)
-        assertTrue(queue.opened(focused).isEmpty())
+        assertEquals(listOf(entry), queue.pending())
+        assertFalse(queue.sending(entry.key))
+        assertTrue(queue.choose(entry.key, focused))
         assertTrue(queue.await(entry) { true })
         assertTrue(queue.sending(entry.key))
         queue.release(entry)
@@ -41,7 +43,7 @@ class PendingPullQueueTest {
         val first = offer("A")
         val second = offer("B")
         val third = offer("C")
-        assertEquals(listOf(first, second, third), queue.opened(focused))
+        assertEquals(listOf(first, second, third), queue.pending())
         assertTrue(queue.choose(second.key, focused))
         assertTrue(queue.await(second) { true })
         for (other in listOf(first, third)) {
@@ -50,7 +52,7 @@ class PendingPullQueueTest {
         }
     }
 
-    @Test fun staleNotificationAndLateCleanupCannotAffectAnotherRequestFromSamePeer() {
+    @Test fun staleDialogAndLateCleanupCannotAffectAnotherRequestFromSamePeer() {
         val old = offer("A")
         assertNull(queue.offer("A", "重试", 30, null))
         queue.reject(old.key)
@@ -67,7 +69,7 @@ class PendingPullQueueTest {
     @Test fun expiryDoesNotSelectRemainingChoiceOrExtendDeadline() {
         val first = offer("A", 42)
         val second = offer("B", 43)
-        assertEquals(2, queue.opened(focused).size)
+        assertEquals(2, queue.pending().size)
         now = 42
         assertFalse(queue.choose(first.key, focused))
         assertFalse(queue.await(first) { true })
@@ -75,7 +77,9 @@ class PendingPullQueueTest {
         assertEquals(1L, second.decision.count)
         assertTrue(queue.choose(second.key, focused))
         now = 43
-        assertFalse(queue.await(second) { true })
+        // The decision at 42 was in time. Worker scheduling does not undo it.
+        assertTrue(queue.await(second) { true })
+        queue.release(second)
         assertNull(queue.offer("C", "C", now, null))
     }
 
@@ -120,7 +124,7 @@ class PendingPullQueueTest {
         assertFalse(closed.claim(owner))
     }
 
-    @Test fun simultaneousNotificationActionsChooseAtMostOne() {
+    @Test fun simultaneousDialogActionsChooseAtMostOne() {
         val workers = Executors.newFixedThreadPool(2)
         try {
             repeat(20) {

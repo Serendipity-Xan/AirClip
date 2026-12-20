@@ -156,6 +156,55 @@ func TestDesktopIndependentPanels(t *testing.T) {
 	}
 }
 
+func TestDesktopDev22SeparateSettings(t *testing.T) {
+	store, handle := newDesktopTestHost(t)
+	before := store.Get()
+	dir := t.TempDir()
+	for _, q := range []command{
+		{Action: "settings", State: "directory", Address: dir, Token: "ignore", Alias: "ignore"},
+		{Action: "settings", State: "rename", Alias: "Work PC", Address: "ignore", Token: "ignore"},
+		{Action: "port", Mask: 22122},
+		{Action: "threads", Mask: 11},
+		{Action: "limits", State: "storage", Value: `{"cacheDays":30,"cacheMB":199,"lanPort":2,"relayThreads":1}`},
+		{Action: "appearance", Value: "light"},
+		{Action: "appearance", State: "rose"},
+		{Action: "toggle", ID: "disconnect", Flag: true},
+		{Action: "settings", State: "connection", Value: "https://example.invalid/", Address: before.ServerURL},
+	} {
+		if _, err := handle(q); err != nil {
+			t.Fatalf("%s %s: %v", q.Action, q.State, err)
+		}
+	}
+	cfg, err := config.LoadFromPath(store.Path(), "")
+	if err != nil || cfg.DeviceName != "Work PC" || cfg.ReceiveDir != dir || cfg.ServerURL != "https://example.invalid" || cfg.Token != before.Token || !cfg.Disconnect || cfg.Theme != "light" || cfg.Accent != "rose" {
+		t.Fatal("saved a stale or unrelated panel", err)
+	}
+	if cfg.LANPort != 22122 || cfg.RelayMaxThreads != 11 || cfg.CacheRetentionDays != 30 || cfg.CacheMaxMB != 199 {
+		t.Fatal("storage changed network limits")
+	}
+	current := store.Get()
+	for _, q := range []command{
+		{Action: "port", Mask: 0}, {Action: "port", Mask: 65536},
+		{Action: "threads", Mask: 0}, {Action: "threads", Mask: 13},
+		{Action: "limits", State: "storage", Value: `{"cacheDays":366,"cacheMB":64}`},
+		{Action: "settings", State: "rename", Alias: " "},
+		{Action: "settings", State: "directory", Address: "relative"},
+		{Action: "settings", State: "connection", Address: before.ServerURL, Token: "stale"},
+		{Action: "settings", State: "connection", Address: cfg.ServerURL, Version: 42, Token: "stale"},
+		{Action: "token", State: "connection", Address: cfg.ServerURL, Version: 42},
+	} {
+		if value, err := handle(q); err == nil || value != nil || !reflect.DeepEqual(current, store.Get()) {
+			t.Fatalf("accepted invalid %s %s or changed unrelated preference", q.Action, q.State)
+		}
+	}
+	if err := os.Mkdir(store.Path()+".tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle(command{Action: "limits", State: "storage", Value: `{"cacheDays":1,"cacheMB":64}`}); err == nil || !reflect.DeepEqual(current, store.Get()) {
+		t.Fatal("failed storage save altered the active policy")
+	}
+}
+
 func TestDesktopRejectsInvalidPreferences(t *testing.T) {
 	store, handle := newDesktopTestHost(t)
 	before := store.Get()
@@ -205,15 +254,20 @@ func TestDesktopHiddenOfflineAndRouteConflict(t *testing.T) {
 			t.Fatal("offline route preference lost", rows)
 		}
 	}
-	if _, err = handle(command{Action: "device", ID: id, PeerVersion: store.Get().WindowsPeerVersion(id), Mask: 2}); err == nil {
-		t.Fatal("new public-only route allowed without server")
+	edit := command{Action: "device", State: "sync", ID: id, PeerVersion: store.Get().WindowsPeerVersion(id), Value: desktopRouteRevision(store.Get(), id)}
+	for _, mask := range []int{0, 2, 3, 4, 5, 6, 7, 8} {
+		edit.Mask = mask
+		if _, err = handle(edit); err == nil || store.Get().Routes[id].Conflict != 3 {
+			t.Fatalf("accepted mask %d without server", mask)
+		}
 	}
-	if _, err = handle(command{Action: "device", ID: id, PeerVersion: store.Get().WindowsPeerVersion(id), Mask: 3, Alias: " phone ", Flag: true, Address: "10.0.0.1:1234"}); err != nil {
+	edit.Mask, edit.Alias, edit.Flag, edit.Address = config.Local, " phone ", true, "10.0.0.1:1234"
+	if _, err = handle(edit); err != nil {
 		t.Fatal(err)
 	}
 	c := store.Get()
 	r := c.Routes[id]
-	if r.Source != c.DeviceID || r.Conflict != 0 || r.Effective() != 3 || r.Address != "10.0.0.1:1234" || c.Aliases[id] != "phone" || !c.Pinned[id] {
+	if r.Source != c.DeviceID || r.Conflict != 0 || r.Effective() != config.Local || r.Address != "10.0.0.1:1234" || c.Aliases[id] != "phone" || !c.Pinned[id] {
 		t.Fatal("resolution was not persisted", r)
 	}
 }
@@ -249,7 +303,7 @@ func TestDesktopRelaySettingsAndRevoke(t *testing.T) {
 	if _, err := store.Update(func(c *config.Config) { c.ServerURL = srv.URL }); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []command{{Action: "vps", Value: "49", Address: "1"}, {Action: "vps", Value: "50", Address: "9999999999"}, {Action: "revoke"}} {
+	for _, q := range []command{{Action: "vps", State: "bound", ID: srv.URL, Version: 12, Value: "50", Address: "2"}, {Action: "vps", State: "bound", ID: "https://example.invalid"}, {Action: "vps", Value: "49", Address: "1"}, {Action: "vps", Value: "50", Address: "9999999999"}, {Action: "revoke"}} {
 		if _, err := handle(q); err == nil || requests.Load() != 0 {
 			t.Fatal("invalid server request sent")
 		}
@@ -259,7 +313,7 @@ func TestDesktopRelaySettingsAndRevoke(t *testing.T) {
 		want any
 	}{
 		{command{Action: "vps"}, objectMap{"mb": int64(100), "hours": float64(24)}},
-		{command{Action: "vps", Value: "50", Address: "2"}, objectMap{"mb": int64(50), "hours": float64(2)}},
+		{command{Action: "vps", State: "bound", ID: srv.URL, Value: "50", Address: "2"}, objectMap{"mb": int64(50), "hours": float64(2)}},
 		{command{Action: "pending", Value: "a1"}, []objectMap{{"id": "a1", "name": "a.txt", "expires": int64(4102444800), "inFlight": false}, {"id": "busy", "name": "b.txt", "expires": int64(0), "inFlight": true}}},
 	} {
 		if got, err := handle(tc.q); err != nil || !reflect.DeepEqual(got, tc.want) {

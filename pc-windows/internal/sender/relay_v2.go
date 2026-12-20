@@ -232,14 +232,17 @@ func (u *relayUpload) run(ctx context.Context) (PushResult, error) {
 				// An ambiguous init might already have consumed its permit.
 				return PushResult{}, err
 			}
+			if err == nil && u.sender.storage != nil {
+				if state.Mode != "legacy" {
+					u.id = state.TransferID
+				}
+				if err := u.sender.checkNegotiatedRelay(ctx, u.item); err != nil {
+					return PushResult{}, err
+				}
+			}
 			if err == nil && state.Mode == "legacy" {
 				if !u.allowed() {
 					return PushResult{}, errRelayChanged
-				}
-				if u.sender.storage != nil {
-					if err := u.item.task.Wait(ctx); err != nil {
-						return PushResult{}, err
-					}
 				}
 				u.legacy = true
 				return u.sender.pushRelayLegacy(ctx, u.cfg, u.target, u.item, u.workers)

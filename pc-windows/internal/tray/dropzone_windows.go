@@ -149,6 +149,7 @@ type dropZoneOverlay struct {
 	accent        string
 	picker        rect
 	slots         []dropSlot
+	sideFonts     bool
 	hoverIndex    int
 	lastWidth     int32
 	lastHeight    int32
@@ -209,6 +210,11 @@ func (dz *dropZoneOverlay) setFonts(dpi int32) {
 }
 
 func (dz *dropZoneOverlay) setDropFonts(dpi int32) {
+	dz.sideFonts = dropSide(dz.position)
+	if dz.sideFonts {
+		dz.createFonts(dpi, 14, 12, 10)
+		return
+	}
 	dz.createFonts(dpi, 15, 12, 11)
 }
 
@@ -276,7 +282,7 @@ func (dz *dropZoneOverlay) showPanel(dragDriven bool) {
 	dz.session++
 	dz.stale, dz.refreshing = false, false
 	dz.group = state.GroupGeneration
-	dz.slots = dropSlots(state)
+	dz.slots = dz.panelSlots(state)
 	var cur point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
 
@@ -376,11 +382,11 @@ func (dz *dropZoneOverlay) hitTestSlot(x, y int32) int {
 	if dz.preview || dz.stale {
 		return -1
 	}
-	if dz.picker.contains(x, y, dz.px(8)) {
+	if dz.picker.contains(x, y, dz.dropRadius(dz.picker, true)) {
 		return pickerHit
 	}
 	for i, s := range dz.slots {
-		if !s.disabled && s.bounds.contains(x, y, dz.px(8)) {
+		if !s.disabled && s.bounds.contains(x, y, dz.dropRadius(s.bounds, false)) {
 			return i
 		}
 	}
@@ -478,7 +484,7 @@ func dropZoneWndProc(hWnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		switch msg {
 		case 0x1a, 0x31a, 0x7e, 0x2e0: // settings/theme/display/DPI change
 			if dz.visible {
-				dz.syncAppearance()
+				dz.syncDropSettings(false)
 				// Defer layout to the hover timer. DPI can change during SetWindowPos.
 				dz.geometryDirty = true
 				procInvalidateRect.Call(hWnd, 0, 0)

@@ -126,9 +126,15 @@ func (p *progressPanel) init(a *App) {
 	title, _ := windows.UTF16PtrFromString("AirClip · 正在传输")
 	wc := wndClassExW{cbSize: uint32(unsafe.Sizeof(wndClassExW{})), lpfnWndProc: progressCallback, hInstance: a.hInst, lpszClassName: name}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-	p.handle, _, _ = procCreateWindowExW.Call(0x40000, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(title)), wsPopup|0xa0000, 0, 0, 480, 340, 0, 0, a.hInst, 0)
+	// The transfer button needs a HWND, not a full-sized restore rectangle
+	// on the user's monitor. Only the legacy panel needs position().
+	p.handle, _, _ = procCreateWindowExW.Call(0x40000, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(title)), wsPopup|0xa0000, 0, 0, 1, 1, 0, 0, a.hInst, 0)
 	if p.handle != 0 {
-		p.position()
+		if p.isProxy() {
+			p.configurePreview()
+		} else {
+			p.position()
+		}
 		procSetTimer.Call(a.hWnd, progressTimer, 250, 0)
 	}
 }
@@ -164,6 +170,7 @@ func (p *progressPanel) setFrame(frame TaskbarFrame) {
 	p.icon = icon
 	p.button.frame = frame
 	p.percent = frame.Percent
+	p.invalidatePreview()
 }
 func (p *progressPanel) tick() {
 	if p.handle == 0 {
@@ -184,9 +191,15 @@ func (p *progressPanel) tick() {
 }
 func (p *progressPanel) reset(detail string) { p.detail = detail; p.scroll = 0; clear(p.selected) }
 func (p *progressPanel) collapse() {
+	wasOpen := p.opened
 	p.opened = false
 	p.pending = false
 	p.reset("")
+	if wasOpen && p.isProxy() {
+		procShowWindow.Call(p.handle, swHide)
+		p.positionProxy()
+		p.configurePreview()
+	}
 	if p.active {
 		procShowWindow.Call(p.handle, 7)
 	} else {
@@ -200,6 +213,7 @@ func (p *progressPanel) open(pending bool) {
 	p.pending = pending
 	p.reset("")
 	p.opened = true
+	p.configurePreview()
 	p.message = "暂无传输任务"
 	if pending {
 		p.loadPending("")
@@ -264,13 +278,19 @@ func progressProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	if a != nil && a.panel.handle == h {
 		p := &a.panel
 		switch msg {
+		case wmDwmSendIconicThumbnail:
+			if p.sendThumbnail(l) {
+				return 0
+			}
 		case wmPaint:
-			p.paint()
-			return 0
+			if p.opened {
+				p.paint()
+				return 0
+			}
 		case wmEraseBkgnd:
 			return 1
-		case 0x112: // WM_SYSCOMMAND: intercept restore before the old panel is shown
-			if w&0xfff0 == 0xf120 && p.activateTransfer() {
+		case 0x112: // WM_SYSCOMMAND: intercept SC_RESTORE and SC_MAXIMIZE
+			if command := w & 0xfff0; (command == 0xf120 || command == 0xf030) && p.activateTransfer() {
 				return 0
 			}
 		case 16:

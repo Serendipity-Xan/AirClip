@@ -17,7 +17,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('探测'));
     await tester.pump();
-    final notice = find.textContaining('请先在「设置」中扫码');
+    final notice = find.textContaining('请先在「设置 → 本机与设备」扫码');
     expect(notice, findsOneWidget);
     expect(
       tester.getBottomLeft(notice).dy,
@@ -266,6 +266,13 @@ void main() {
   testWidgets(
     'SettingsPage uses FlClash-style grouped list and opens subpages',
     (WidgetTester tester) async {
+      const channel = MethodChannel('com.airclip/native');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'managedDevices') return <Object>[];
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cfg = AirClipConfig.empty().copyWith(
         token: 'test-token',
         serverUrl: 'https://clip.example.com/airclip',
@@ -282,13 +289,9 @@ void main() {
               maxOfflineMb: 120,
             ),
             savingServerBuffer: false,
+            onSaveDeviceName: (_) async {},
             onSaveServerSettings:
-                ({
-                  required serverUrl,
-                  required token,
-                  required deviceName,
-                  required manualLanAddr,
-                }) async {},
+                ({required serverUrl, required token}) async {},
             onSaveVpsBufferMb: (_, ttl) async {},
             onScanQr: () {},
             onPastePairingUri: () {},
@@ -305,13 +308,24 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('连接与配对'), findsOneWidget);
-      expect(find.text('传输通道与性能'), findsOneWidget);
-      expect(find.text('外观与主题'), findsOneWidget);
+      for (final category in [
+        '本机与设备',
+        '网络与传输',
+        '剪贴板',
+        '系统与权限',
+        '通知与外观',
+        '关于',
+      ]) {
+        expect(find.text(category), findsOneWidget);
+      }
+      expect(find.textContaining('已配对 · Xiaomi 15'), findsOneWidget);
+      expect(find.textContaining('test-token'), findsNothing);
+      expect(find.textContaining('后台保持在线'), findsNothing);
+      expect(find.text('置顶设备'), findsNothing);
       // Top-level settings should not sprawl inline TextFields
       expect(find.byType(TextField), findsNothing);
 
-      await tester.tap(find.text('连接与配对'));
+      await tester.tap(find.text('本机与设备'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
       final subpage = find.ancestor(
@@ -336,7 +350,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.getTopLeft(subpage).dx, 0);
       expect(find.text('扫码配对'), findsOneWidget);
-      expect(find.byType(TextField), findsAtLeastNWidgets(2));
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.text('设备管理'), findsOneWidget);
+      expect(find.text('暂无设备'), findsOneWidget);
+      expect(find.text('置顶设备'), findsOneWidget);
+      expect(find.text('共享密钥 (Token)'), findsNothing);
 
       // After crossing touch slop, the page should track the finger linearly.
       final drag = await tester.startGesture(const Offset(1, 200));
@@ -405,6 +423,69 @@ void main() {
     },
   );
 
+  testWidgets(
+    'narrow dark settings mask local identifiers and keep the theme controls usable',
+    (tester) async {
+      tester.view.physicalSize = const Size(340, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      ThemeMode? mode;
+      final cfg = AirClipConfig.empty().copyWith(
+        token: 'synthetic-token',
+        deviceId: 'and-11223344',
+        deviceName: '很长的手机名称' * 16,
+        serverUrl: 'https://user:secret@example.invalid/?token=private',
+        excludeFromRecents: true,
+        themeMode: ThemeMode.dark,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AirClipTheme.build(cfg.seedColor, Brightness.dark),
+          home: SettingsPage(
+            config: cfg,
+            hasNotificationPermission: false,
+            overlayAllowed: true,
+            serverBufferConfig: null,
+            savingServerBuffer: false,
+            onSaveDeviceName: (_) async {},
+            onSaveServerSettings:
+                ({required serverUrl, required token}) async {},
+            onSaveVpsBufferMb: (_, ttl) async {},
+            onScanQr: () {},
+            onPastePairingUri: () {},
+            onPinShortcut: (_) {},
+            onChangeThemeMode: (value) => mode = value,
+            onChangeSeedColor: (_) {},
+            onChoosePinnedDevice: () {},
+            onToggleExcludeFromRecents: (_) {},
+            onChangeLanTimeout: (_) {},
+            onChangeRelayMaxThreads: (_) {},
+            onRequestNotificationPermission: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('最近任务隐藏'), findsOneWidget);
+      expect(find.textContaining('深色模式'), findsOneWidget);
+      for (final value in [cfg.token, cfg.deviceId, 'secret', 'private']) {
+        expect(find.textContaining(value), findsNothing);
+      }
+      await tester.tap(find.text('关于'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining(cfg.deviceId), findsNothing);
+      expect(find.text('…3344'), findsOneWidget);
+      await tester.tap(find.text('好的'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('通知与外观'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('浅色'));
+      await tester.pumpAndSettle();
+      expect(mode, ThemeMode.light);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('Per-device routes coexist with the VPS buffer settings', (
     WidgetTester tester,
   ) async {
@@ -429,13 +510,9 @@ void main() {
                 maxOfflineMb: 120,
               ),
               savingServerBuffer: false,
+              onSaveDeviceName: (_) async {},
               onSaveServerSettings:
-                  ({
-                    required serverUrl,
-                    required token,
-                    required deviceName,
-                    required manualLanAddr,
-                  }) async {},
+                  ({required serverUrl, required token}) async {},
               onSaveVpsBufferMb: (_, ttl) async {},
               onScanQr: () {},
               onPastePairingUri: () {},
@@ -454,16 +531,21 @@ void main() {
     );
     await tester.pump();
 
-    await tester.tap(find.text('传输通道与性能'));
+    await tester.tap(find.text('网络与传输'));
     await tester.pumpAndSettle();
 
+    expect(find.text('服务器与共享密钥'), findsOneWidget);
+    expect(find.text('本机名称'), findsNothing);
     expect(find.text('VPS 离线缓冲'), findsOneWidget);
     expect(find.text('120'), findsOneWidget);
 
     expect(find.text('完全断开服务器'), findsOneWidget);
     expect(find.textContaining('P2P 直连'), findsOneWidget);
-    expect(find.text('120'), findsOneWidget);
-    expect(find.text('120'), findsOneWidget);
+    expect(find.text('共享密钥 (Token)'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField).at(1)).obscureText,
+      isTrue,
+    );
 
     // A button pop should glide back even after the old 220 ms cutoff.
     final page = find.ancestor(

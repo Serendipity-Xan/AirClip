@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,7 @@ func desktopPeers(c config.Config, peers []protocol.DeviceInfo) []protocol.Devic
 	filtered := make([]protocol.DeviceInfo, 0, len(peers))
 	seen := make(map[string]bool, len(peers))
 	for _, p := range peers {
-		if c.WindowsRemoved(p.DeviceID) {
+		if !validDesktopID(c, p.DeviceID) || c.WindowsRemoved(p.DeviceID) || seen[p.DeviceID] {
 			continue
 		}
 		filtered = append(filtered, p)
@@ -34,7 +35,7 @@ func desktopPeers(c config.Config, peers []protocol.DeviceInfo) []protocol.Devic
 	peers = filtered
 	var missing []string
 	remember := func(id string) {
-		if id != "" && id != c.DeviceID && !seen[id] && !c.WindowsRemoved(id) {
+		if validDesktopID(c, id) && !seen[id] && !c.WindowsRemoved(id) && (c.Hidden(id) || c.WindowsListed(id)) {
 			missing = append(missing, id)
 			seen[id] = true
 		}
@@ -50,12 +51,58 @@ func desktopPeers(c config.Config, peers []protocol.DeviceInfo) []protocol.Devic
 			remember(id)
 		}
 	}
+	for id := range c.WindowsPeers {
+		remember(id)
+	}
+	for id := range c.Aliases {
+		remember(id)
+	}
 	remember(c.DefaultTargetID)
+	remember(c.DefaultPullID)
 	slices.Sort(missing)
 	for _, id := range missing {
-		peers = append(peers, protocol.DeviceInfo{DeviceID: id, Name: c.Routes[id].Name})
+		p := c.WindowsPeers[id]
+		name := c.Routes[id].Name
+		if name == "" {
+			name = p.Name
+		}
+		peers = append(peers, protocol.DeviceInfo{DeviceID: id, Name: name, Platform: p.Platform})
 	}
 	return peers
+}
+
+// Bind the editor to the preference the user saw, including concurrent
+// proposals with the same mask. A sync acknowledgement or a transient loss
+// of connectivity doesn't change this revision.
+func desktopRouteRevision(c config.Config, id string) string {
+	r := c.Routes[id]
+	data, _ := json.Marshal([]any{c.ServerURL, c.Disconnect, c.SendLANOnly, c.Aliases[id], c.Pinned[id],
+		r.Address, r.Fingerprint, r.Effective(), r.A, r.B, r.Conflict, r.OtherA, r.OtherB})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func validateDeviceEdit(c config.Config, q command) error {
+	if q.Value != desktopRouteRevision(c, q.ID) {
+		return errors.New("设备、服务器或通道设置已变化，请重新打开设备详情")
+	}
+	if q.State == "local" && q.Mask == 0 {
+		return nil
+	}
+	if q.State != "sync" || q.Mask < 1 || q.Mask > 7 {
+		return errors.New("请至少保留一个有效通道")
+	}
+	if q.Mask&(config.Direct|config.Relay) != 0 {
+		if c.ServerURL == "" {
+			return errors.New("请先在网络与传输中配置服务器，再开启 P2P 或公网中转")
+		}
+		if !config.ValidServerURL(c.ServerURL) {
+			return errors.New("服务器地址无效，请先在网络与传输中修改")
+		}
+		if c.Disconnect {
+			return errors.New("已完全断开服务器，请先在网络与传输中恢复连接")
+		}
+	}
+	return nil
 }
 
 func desktopDevices(c config.Config, peers []protocol.DeviceInfo) []objectMap {
@@ -67,12 +114,17 @@ func desktopDevices(c config.Config, peers []protocol.DeviceInfo) []objectMap {
 		if mask == 0 {
 			mask = c.Allowed(id)
 		}
+		var lanMS any
+		if p.LANFound && !p.LANChecking && p.LANDiscovery > 0 {
+			lanMS = p.LANDiscovery.Milliseconds()
+		}
 		rows = append(rows, objectMap{
+			"publicKnown": p.PublicKnown, "lanMs": lanMS, "lanChecking": p.LANChecking,
 			"group": c.GroupGeneration, "peerVersion": c.WindowsPeerVersion(id),
 			"id": id, "name": p.DisplayName(), "platform": p.Platform, "alias": c.Aliases[id], "keep": c.Pinned[id], "hidden": c.Hidden(id),
-			"presence": p.Presence(), "online": p.Online, "lan": p.LANFound,
-			"available": !c.Hidden(id) && (p.Online || p.LANFound || r.Address != "" || c.Pinned[id] || id == c.DefaultTargetID),
-			"mask":      mask, "address": r.Address, "pending": r.Pending(), "source": r.Source, "conflict": r.Conflict,
+			"presence": desktopPresence(p, time.Now()), "online": p.Online, "lan": p.LANFound,
+			"available": !c.Hidden(id), "routeRevision": desktopRouteRevision(c, id), "allowed": c.Allowed(id),
+			"mask": mask, "address": r.Address, "pending": r.Pending(), "source": r.Source, "conflict": r.Conflict,
 		})
 	}
 	return rows
@@ -88,6 +140,12 @@ func desktopSystemSettings() (objectMap, error) {
 		return nil, fmt.Errorf("无法读取「发送到」状态：%w", err)
 	}
 	return objectMap{"autostart": auto, "sendTo": sendTo}, nil
+}
+
+var errDesktopConnectionChanged = errors.New("服务器或设备组已变化，请重新打开网络与传输")
+
+func currentDesktopConnection(c config.Config, q command) bool {
+	return q.Version >= 0 && uint64(q.Version) == c.GroupGeneration && q.Address == c.ServerURL
 }
 
 // Persist only the fields edited in this panel. Other settings can change
@@ -139,6 +197,8 @@ func setDesktopPreference(store *config.Store, q command) error {
 			update = func(c *config.Config) { c.SendLANOnly = q.Flag }
 		case "dragEnabled":
 			update = func(c *config.Config) { c.HotkeyEnabled = q.Flag }
+		case "autoCopy":
+			update = func(c *config.Config) { c.DisableClipboardWrite = !q.Flag }
 		case "atomic":
 			update = func(c *config.Config) {
 				c.BatchMode = config.BatchModeImmediate
@@ -163,27 +223,43 @@ func setDesktopPreference(store *config.Store, q command) error {
 		update = func(c *config.Config) {
 			if q.Flag && !c.Hidden(q.ID) {
 				c.HiddenDeviceIDs = append(c.HiddenDeviceIDs, q.ID)
-			} else if !q.Flag {
+			} else if !q.Flag && c.Hidden(q.ID) {
+				c.AddWindowsPeer(q.ID, c.Routes[q.ID].Name, "")
 				c.HiddenDeviceIDs = slices.DeleteFunc(c.HiddenDeviceIDs, func(id string) bool { return id == q.ID })
 			}
 		}
+	case "port":
+		if q.Mask < 1 || q.Mask > 65535 {
+			return errors.New("局域网端口范围为 1–65535")
+		}
+		update = func(c *config.Config) { c.LANPort = q.Mask }
+	case "threads":
+		if q.Mask < config.MinRelayMaxThreads || q.Mask > config.MaxRelayMaxThreads {
+			return fmt.Errorf("中转线程数范围为 %d–%d", config.MinRelayMaxThreads, config.MaxRelayMaxThreads)
+		}
+		update = func(c *config.Config) { c.RelayMaxThreads = q.Mask }
 	case "limits":
 		var v struct{ LANPort, CacheDays, CacheMB, RelayThreads int }
 		if json.Unmarshal([]byte(q.Value), &v) != nil {
 			return errors.New("端口、缓存和线程数必须为整数")
 		}
 		switch {
-		case v.LANPort < 1 || v.LANPort > 65535:
+		case q.State != "" && q.State != "storage":
+			return errors.New("未知的存储设置")
+		case q.State == "" && (v.LANPort < 1 || v.LANPort > 65535):
 			return errors.New("局域网端口范围为 1–65535")
 		case v.CacheDays < 1 || v.CacheDays > 365:
-			return errors.New("缓存保留期限为 1–365 天")
+			return errors.New("缓存与传输记录保留期限为 1–365 天")
 		case v.CacheMB < 64 || v.CacheMB > 102400:
 			return errors.New("缓存容量范围为 64–102400 MiB")
-		case v.RelayThreads < config.MinRelayMaxThreads || v.RelayThreads > config.MaxRelayMaxThreads:
+		case q.State == "" && (v.RelayThreads < config.MinRelayMaxThreads || v.RelayThreads > config.MaxRelayMaxThreads):
 			return fmt.Errorf("中转线程数范围为 %d–%d", config.MinRelayMaxThreads, config.MaxRelayMaxThreads)
 		}
 		update = func(c *config.Config) {
-			c.LANPort, c.CacheRetentionDays, c.CacheMaxMB, c.RelayMaxThreads = v.LANPort, v.CacheDays, v.CacheMB, v.RelayThreads
+			c.CacheRetentionDays, c.CacheMaxMB = v.CacheDays, v.CacheMB
+			if q.State == "" { // Legacy combined form.
+				c.LANPort, c.RelayMaxThreads = v.LANPort, v.RelayThreads
+			}
 		}
 	case "sendNoticeSettings":
 		p, ok := config.ParseSendNoticeSettings(q.Value)
@@ -199,14 +275,16 @@ func setDesktopPreference(store *config.Store, q command) error {
 			c.TaskbarScope, c.TaskbarColor = q.Value, strings.ToUpper(q.State)
 		}
 	case "appearance":
-		if q.Value != "system" && q.Value != "dark" && q.Value != "light" {
+		if (q.Value != "" || q.State == "") && q.Value != "system" && q.Value != "dark" && q.Value != "light" {
 			return errors.New("无效的主题")
 		}
 		if q.State != "" && !config.ValidAccent(q.State) {
 			return errors.New("无效的强调色")
 		}
 		update = func(c *config.Config) {
-			c.Theme = q.Value
+			if q.Value != "" {
+				c.Theme = q.Value
+			}
 			if q.State != "" {
 				c.Accent = q.State
 			}
@@ -243,6 +321,13 @@ func desktopRelayAction(ctx context.Context, store *config.Store, outgoing *outb
 			rows = append(rows, objectMap{"id": item.ID, "name": item.Name, "expires": item.Expires, "inFlight": item.InFlight})
 		}
 		return rows, nil
+	}
+	if q.State == "bound" {
+		if q.Version < 0 || uint64(q.Version) != c.GroupGeneration || q.ID != c.ServerURL {
+			return nil, errDesktopConnectionChanged
+		}
+		// Never re-read credentials from a different group after the check.
+		client = sender.New(func() config.Config { return c })
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

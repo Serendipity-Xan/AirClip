@@ -205,7 +205,7 @@ func (h *sendNoticeHub) handle(e noticeEvent) {
 		h.mu.Unlock()
 	}
 	if enabled {
-		h.show("AirClip "+e.title, body, p.Sound, token)
+		h.show(e.title, body, p.Sound, token)
 	}
 }
 func (h *sendNoticeHub) remember(refs []noticeRef, scene noticeScene, now time.Time) string {

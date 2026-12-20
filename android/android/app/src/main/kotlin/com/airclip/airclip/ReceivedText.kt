@@ -6,6 +6,10 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 
+// Explicit user actions must survive receiver-side clipboard coalescing.
+internal fun activeSendSource(kind: String, source: String): String =
+    if (kind == "text" && source == "clipboard") "share" else source
+
 internal object ReceivedText {
     private const val LIMIT = 1024 * 1024
     private const val TOO_LARGE = "文本超过 1 MiB，请改用文件发送"

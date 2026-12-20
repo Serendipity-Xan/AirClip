@@ -568,7 +568,7 @@ object ForegroundReceiverManager {
         mainHandler.removeCallbacks(reconnectRunnable)
         webSocket?.cancel()
         webSocket = okHttpClient?.newWebSocket(request, object : WebSocketListener() {
-            @Volatile private var desktops: Set<String> = emptySet()
+            private val requesters = RelayPullRequesters()
             @Volatile private var closed = false
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -593,7 +593,11 @@ object ForegroundReceiverManager {
                     put("lan_addrs", JSONArray(if (advertiseLan) lanAddrs else emptyList<String>()))
                     put("lan_cert_fp", if (advertiseLan) certFp else "")
                 }.toString()
-                runCatching { webSocket.send(hello) }
+                if (!runCatching { webSocket.send(hello) }.getOrDefault(false)) {
+                    webSocket.cancel()
+                    onWsDisconnected(webSocket, "服务器连接登记未入队")
+                    return
+                }
                 transferExecutor.execute {
                     if (webSocket === this@ForegroundReceiverManager.webSocket) Routes.syncServer(p)
                 }
@@ -608,21 +612,36 @@ object ForegroundReceiverManager {
                 if (webSocket === this@ForegroundReceiverManager.webSocket) {
                     val json = runCatching { JSONObject(text) }.getOrNull() ?: return
                     when (json.optString("type")) {
-                        "welcome", "devices_updated" -> desktops = ClipboardPull.desktops(json.optJSONArray("devices"))
+                        "welcome", "devices_updated" -> requesters.update(json.optJSONArray("devices"))
                         "clipboard_pull_request" -> {
                             if (!ordinaryListener()) return
                             val ctx = appContext ?: return
                             val pull = ClipboardPull.ws(json, config.deviceId) ?: return
+                            // Bind focus to arrival, never to when a worker or HTTP response happens to run.
+                            val start = System.nanoTime()
+                            val source = PullClipboardVersion(ctx)
+                            val focus = LiveClipboardReader.foreground(ctx)
                             val initial = p.loadConfig()
-                            if (initial.connectionEpoch != config.connectionEpoch || initial.token != config.token || initial.normalizedServerUrl() != base ||
-                                initial.deviceId != config.deviceId || pull.desktop !in desktops) return
-                            val responder = LiveClipboardReader.responder(ctx, pull, initial) {
-                                !closed && isStarted.get() && ordinaryListener() && webSocket === this@ForegroundReceiverManager.webSocket &&
-                                    pull.desktop in desktops && pull.allowed(initial, p.loadConfig(),
-                                        p.getRemoteDevices().singleOrNull { it.deviceId == pull.desktop })
+                            if (initial.connectionEpoch != config.connectionEpoch || initial.token != config.token ||
+                                initial.normalizedServerUrl() != base || initial.deviceId != config.deviceId) return source.close()
+                            fun peer() = p.getRemoteDevices().singleOrNull { it.deviceId == pull.desktop }
+                            val original = peer() ?: return source.close()
+                            val member = requesters.admit(pull, original) ?: return source.close()
+                            fun allowed(): Boolean {
+                                val current = peer() ?: return false
+                                return !closed && isStarted.get() && ordinaryListener() && member() &&
+                                    webSocket === this@ForegroundReceiverManager.webSocket &&
+                                    current.platform == original.platform && current.name == original.name &&
+                                    current.lanCertFp == original.lanCertFp && pull.allowed(initial, p.loadConfig(), current)
                             }
-                            // Never block the WS reader or queue behind incoming file downloads.
-                            p2pExecutor.execute { runCatching { responder.relay() } }
+                            // No network access or consent wait on the WS reader or file queue.
+                            p2pExecutor.execute {
+                                runCatching {
+                                    source.use {
+                                        PendingPulls.relay(ctx, pull, initial, original, start, focus, it, ::allowed)
+                                    }
+                                }
+                            }
                             return
                         }
                     }
@@ -771,33 +790,41 @@ object ForegroundReceiverManager {
                 p2pExecutor.execute {
                     try {
                         val cfg = p.loadConfig()
-                        if (cfg.token.isBlank() || !cfg.effectiveVpsEnabled) return@execute
-                        if (admission != removalEpoch) return@execute
                         val expected = json.optString("from_device_id")
+                        val trace = P2PTrace(sessionId = sessionId)
+                        fun current(c: AirClipConfig) = admission == removalEpoch && c.connectionEpoch == epoch &&
+                            c.deviceId == cfg.deviceId && c.token.isNotBlank() && c.token == wsToken &&
+                            c.effectiveVpsEnabled && c.normalizedServerUrl() == wsBase &&
+                            expected.isNotBlank() && expected != c.deviceId && c.allowed(expected) and DIRECT != 0
+                        if (socket !== webSocket || !current(cfg)) {
+                            trace.fail("ROUTE_DISABLED")
+                            trace.finish(null, false)
+                            return@execute
+                        }
                         AirClipP2P.handleIncomingOffer(
                             token = cfg.token,
                             sessionId = sessionId,
                             peerCandidateStrings = peerCandidates,
+                            trace = trace,
                             sendAnswer = { localCandidates ->
                                 val answerJson = JSONObject().apply {
                                     put("type", "p2p_answer")
                                     put("session_id", sessionId)
                                     put("candidates", JSONArray(localCandidates))
                                 }.toString()
-                                if (admission == removalEpoch) runCatching { socket.send(answerJson) }
+                                socket === webSocket && current(p.loadConfig()) && socket.send(answerJson)
                             },
                             onActivity = {},
                             negotiate = { meta, policy ->
                                 val peer = meta.fromDeviceId
-                                if (admission != removalEpoch || peer.isBlank() || peer == cfg.deviceId || meta.toDeviceId != cfg.deviceId ||
-                                    (expected.isNotBlank() && expected != peer)) false to null
+                                if (!current(p.loadConfig()) || meta.toDeviceId != cfg.deviceId || expected != peer) false to null
                                 else {
                                     val fresh = Routes.exchange(p, peer, policy, cfg.token)
-                                    Routes.accept(fresh, peer, meta.batchId, meta.batchTotal, DIRECT) to fresh.routes[peer]?.policy
+                                    (current(fresh) && Routes.accept(fresh, peer, meta.batchId, meta.batchTotal, DIRECT)) to fresh.routes[peer]?.policy
                                 }
                             },
                             onReceiveFile = receive@{ meta, stream ->
-                                if (admission != removalEpoch) return@receive false
+                                if (!current(p.loadConfig())) return@receive false
                                 val incoming = AirClipReceiverSink.IncomingMeta(
                                     transferId = "p2p_${sessionId}_${meta.batchIndex}",
                                     batchId = meta.batchId,
@@ -837,18 +864,17 @@ object ForegroundReceiverManager {
         val cachedById = p.getCachedDevices().associateBy { it.deviceId }
         val reachableIds = p.getRemoteDevices().filter { it.lanReachable }.map { it.deviceId }.toSet()
         val updated = mutableListOf<DeviceInfo>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val d = DeviceInfo.fromJson(obj, fallbackPlatform = "")
-            if (d.deviceId.isBlank() || d.deviceId == cfg.deviceId) continue
+        for (d in DeviceInfo.serverDevices(arr)) {
+            if (d.deviceId == cfg.deviceId) continue
             val prev = cachedById[d.deviceId]
-            val reachable = cfg.effectiveLanEnabled && d.deviceId in reachableIds
+            val reachable = cfg.effectiveLanEnabled && d.deviceId in reachableIds &&
+                (d.lanCertFp.isBlank() || d.lanCertFp == prev?.lanCertFp)
             updated.add(
                 d.copy(
                     lanAddrs = (d.lanAddrs + (prev?.lanAddrs ?: emptyList())).distinct(),
                     lanCertFp = d.lanCertFp.ifBlank { prev?.lanCertFp.orEmpty() },
                     lanReachable = reachable,
-                    lanLatencyMs = if (cfg.effectiveLanEnabled) (prev?.lanLatencyMs ?: -1L) else -1L,
+                    lanLatencyMs = if (reachable) (prev?.lanLatencyMs ?: -1L) else -1L,
                     bestLanAddr = if (cfg.effectiveLanEnabled) prev?.bestLanAddr.orEmpty() else ""
                 )
             )

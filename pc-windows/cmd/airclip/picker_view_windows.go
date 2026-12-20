@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unsafe"
 
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/tray"
@@ -49,7 +48,7 @@ func livePeerPicker(s *windowsSends, show func(string, []pickerRow, bool) (strin
 		// Show recovery only after fresh evidence or an actual status transition.
 		for i := range rows {
 			r := &rows[i]
-			if d := initial[r.ID]; !r.Online && d.online && !d.relay && r.guard != nil && (r.source && r.guard.auth.DefaultPullID == r.ID || !r.source && r.guard.auth.DefaultTargetID == r.ID) {
+			if d := initial[r.ID]; !r.Online && d.online && !d.relay && r.guard != nil && r.matchesDefault(r.guard.auth) {
 				stale[r.ID] = d
 			}
 			if r.Platform == "" {
@@ -67,24 +66,25 @@ func livePeerPicker(s *windowsSends, show func(string, []pickerRow, bool) (strin
 func pickerHint(offline, source bool) string {
 	if offline {
 		if source {
-			return "默认拉取来源已离线，请选择来源设备"
+			return "默认拉取来源已离线"
 		}
-		return "默认设备已离线，请选择接收设备"
+		return "默认设备已离线"
 	}
-	if source {
-		return "点击设备或按 Ctrl + 1–9 选择来源，Esc 取消"
+	return "点击设备或按 Ctrl + 1–9"
+}
+
+func (r pickerRow) matchesDefault(c config.Config) bool {
+	id := c.DefaultTargetID
+	if r.source {
+		id = c.DefaultPullID
 	}
-	return "点击设备或按 Ctrl + 1–9 立即发送，Esc 取消"
+	return id != "" && r.ID == id
 }
 
 func (p *pickerSnapshot) defaultOffline(c config.Config) bool {
 	for _, row := range p.rows {
-		id := c.DefaultTargetID
-		if row.source {
-			id = c.DefaultPullID
-		}
-		if id != "" && row.ID == id {
-			return !row.Online && !row.disabled
+		if row.matchesDefault(c) {
+			return !row.Online && !row.checking && !row.disabled
 		}
 	}
 	return false
@@ -109,7 +109,9 @@ func (p *pickerSnapshot) syncRows() ([]int, bool) {
 		if r.disabled {
 			continue
 		}
-		was, checking := r.Online, r.checking
+		was, checking, platform := r.Online, r.checking, r.Platform
+		wasDefault := r.isDefault
+		r.isDefault = r.matchesDefault(c)
 		if r.guard != nil && !r.guard.valid(c, r.ID) {
 			r.disabled = true
 		}
@@ -133,7 +135,7 @@ func (p *pickerSnapshot) syncRows() ([]int, bool) {
 				r.pin = live.pin
 			}
 		}
-		if r.disabled || r.Online != was || r.checking != checking {
+		if r.disabled || r.Online != was || r.checking != checking || platform != r.Platform || wasDefault != r.isDefault {
 			changed = append(changed, i)
 		}
 	}
@@ -149,30 +151,35 @@ var pickerGDI = windows.NewLazySystemDLL("gdi32.dll")
 type pickerColors struct{ bg, ink, muted, key, accent, online, warn, selected uintptr }
 
 type pickerView struct {
-	panel               *pickerSnapshot
-	hwnd, header, brush uintptr
-	colors              pickerColors
-	offline             bool
+	panel              *pickerSnapshot
+	hwnd, brush        uintptr
+	colors             pickerColors
+	offline            bool
+	hover              int
+	width, height      int32
+	title, name, small uintptr
 }
 
 func newPickerView(hwnd uintptr, p *pickerSnapshot) *pickerView {
-	header, _, _ := pickerUser.NewProc("GetDlgItem").Call(hwnd, pickerHeaderID)
-	v := &pickerView{panel: p, hwnd: hwnd, header: header}
+	v := &pickerView{panel: p, hwnd: hwnd, hover: -1}
+	v.setup()
 	pickerViews.Store(hwnd, v)
 	return v
 }
 func (v *pickerView) close() {
 	pickerViews.Delete(v.hwnd)
-	if v.brush != 0 {
-		pickerGDI.NewProc("DeleteObject").Call(v.brush)
+	for _, h := range []uintptr{v.brush, v.title, v.name, v.small} {
+		if h != 0 {
+			pickerGDI.NewProc("DeleteObject").Call(h)
+		}
 	}
 }
 
-func (v *pickerView) theme(c config.Config, offline bool) {
+func pickerPalette(c config.Config) pickerColors {
 	dark := tray.DarkTheme(c.Theme)
 	colors := pickerColors{0xffffff, 0x211b1c, 0x726b66, 0xf8f3ef, 0xa95a46, 0x507814, 0x3023bd, 0xffece6}
 	if dark {
-		colors = pickerColors{0x181312, 0xebe2e3, 0xbcb4b4, 0x362f2e, 0xffc3b9, 0xaad983, 0xb4b4ff, 0x583e33}
+		colors = pickerColors{0x231c1b, 0xfaf3f2, 0xcbb9b6, 0x524544, 0xfab6b1, 0xbddb64, 0x8885ff, 0x4c3330}
 	}
 	if accent, ok := map[string][2]uintptr{
 		"violet": {0xb94866, 0xffbdce}, "teal": {0x616b00, 0xc9d580}, "green": {0x486d11, 0xaad983},
@@ -183,6 +190,11 @@ func (v *pickerView) theme(c config.Config, offline bool) {
 			colors.accent = accent[1]
 		}
 	}
+	return colors
+}
+
+func (v *pickerView) theme(c config.Config, offline bool) {
+	colors := pickerPalette(c)
 	if v.colors == colors && v.offline == offline {
 		return
 	}
@@ -192,15 +204,12 @@ func (v *pickerView) theme(c config.Config, offline bool) {
 	if old != 0 {
 		pickerGDI.NewProc("DeleteObject").Call(old)
 	}
-	themeCaption(v.hwnd, dark)
-	text, _ := windows.UTF16PtrFromString(pickerHint(offline, v.panel.rows[0].source))
-	pickerUser.NewProc("SetWindowTextW").Call(v.header, uintptr(unsafe.Pointer(text)))
 	pickerUser.NewProc("RedrawWindow").Call(v.hwnd, 0, 0, 0x85) // invalidate/erase all children
 }
 func (v *pickerView) control(dc, hwnd uintptr) uintptr {
 	color := v.colors.ink
-	if hwnd == v.header && v.offline {
-		color = v.colors.warn
+	if hwnd != v.hwnd {
+		color = v.colors.muted
 	}
 	pickerGDI.NewProc("SetTextColor").Call(dc, color)
 	pickerGDI.NewProc("SetBkColor").Call(dc, v.colors.bg)

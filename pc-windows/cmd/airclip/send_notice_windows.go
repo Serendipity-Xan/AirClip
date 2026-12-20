@@ -28,6 +28,7 @@ type sendAttempt struct {
 	waitForUpload            bool
 	tasks                    map[int]*transfer.Task
 	lost                     map[int]bool
+	unsent                   map[int]bool
 	ledger                   *noticeCounts
 }
 
@@ -134,6 +135,18 @@ func (a *sendAttempt) track(batch string, client *sender.Sender) {
 	a.ref.Tracked = true
 	a.observe(client)
 }
+func (a *sendAttempt) markUnsent(index int) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.unsent == nil {
+		a.unsent = make(map[int]bool)
+	}
+	a.unsent[index] = true
+}
+
 func (a *sendAttempt) observe(client *sender.Sender) {
 	if a == nil {
 		return
@@ -215,7 +228,14 @@ func (a *sendAttempt) counts() noticeCounts {
 	for i, t := range a.tasks {
 		v := t.View()
 		r := v.Receipt
-		if !v.Sending || v.Batch != a.ref.Batch || v.Index != i || v.Total != a.total || v.State != transfer.Done {
+		if !v.Sending || v.Batch != a.ref.Batch || v.Index != i || v.Total != a.total {
+			continue
+		}
+		if v.State != transfer.Done {
+			if v.State == transfer.Failed && a.unsent[i] {
+				n.Unsent++
+				n.Unknown--
+			}
 			continue
 		}
 		switch {
@@ -252,6 +272,9 @@ func (a *sendAttempt) finish(err error) {
 		return
 	}
 	n := a.counts()
+	if !a.invalid && !a.ref.Tracked && directOfflineBeforeUpload(err) && n.Unknown == a.total {
+		n = noticeCounts{Unsent: a.total}
+	}
 	if a.total > 0 && a.ref.Batch != "" && n.Delivered == a.total && !errors.Is(err, sender.ErrLANCancelUnconfirmed) && !errors.Is(err, errLedger) {
 		a.emit(noticeDelivered, "已送达", "")
 		return

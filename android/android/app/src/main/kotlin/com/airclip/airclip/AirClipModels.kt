@@ -3,6 +3,32 @@ package com.airclip.airclip
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
+import java.net.URI
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+// Use URI for strict syntax (OkHttp repairs e.g. a missing //), then verify
+// that the same address can be used by the HTTP and WebSocket clients.
+internal fun validServerBase(value: String): Boolean {
+    val raw = value.trim()
+    if (raw.isEmpty()) return false
+    val uri = runCatching { URI(raw) }.getOrNull() ?: return false
+    if (!uri.scheme.equals("http", true) && !uri.scheme.equals("https", true)) return false
+    val authority = uri.rawAuthority ?: return false
+    if (authority.isEmpty() || '@' in authority || '%' in authority ||
+        uri.rawQuery != null || uri.rawFragment != null) return false
+    val colon = authority.indexOf(':', authority.lastIndexOf(']') + 1)
+    if (colon >= 0) {
+        val port = authority.substring(colon + 1)
+        if (port.isEmpty() || port.any { it !in '0'..'9' } || (port.toIntOrNull() ?: 0) !in 1..65535) return false
+    }
+    return raw.toHttpUrlOrNull() != null
+}
+
+// Keep malformed values editable, including the trailing slashes in "https://".
+internal fun storedServerUrl(raw: String?): String {
+    val value = raw.orEmpty().trim()
+    return if (value.endsWith('/') && validServerBase(value)) value.trimEnd('/') else value
+}
 
 data class DeviceInfo(
     val deviceId: String,
@@ -16,13 +42,16 @@ data class DeviceInfo(
     val lanLatencyMs: Long = -1L,
     val bestLanAddr: String = "",
     val clipboardPullSupported: Boolean? = null,
-    val lanProbeFailed: Boolean = false
+    val lanProbeFailed: Boolean = false,
+    // Display only. `online` can also be set by local discovery or a successful LAN probe.
+    val publicOnline: Boolean? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("device_id", deviceId)
         put("name", name)
         put("platform", platform)
         put("online", online)
+        put("public_online", publicOnline)
         put("lan_addrs", JSONArray(lanAddrs))
         put("lan_cert_fp", lanCertFp)
         put("last_seen", lastSeen)
@@ -38,6 +67,7 @@ data class DeviceInfo(
         "name" to name,
         "platform" to platform,
         "online" to online,
+        "public_online" to publicOnline,
         "lan_addrs" to lanAddrs,
         "lan_cert_fp" to lanCertFp,
         "last_seen" to lastSeen,
@@ -69,6 +99,20 @@ data class DeviceInfo(
         fun resolvePlatform(platform: String, previous: DeviceInfo?): String =
             platform.trim().lowercase().ifBlank { previous?.platform.orEmpty().ifBlank { "windows" } }
 
+        // Only a unique row with an explicit boolean can establish presence. Ignore
+        // local-only keys in a server response and never infer offline from omission.
+        internal fun serverDevices(rows: JSONArray): List<DeviceInfo> {
+            val objects = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+            val counts = objects.groupingBy { it.optString("device_id").trim() }.eachCount()
+            return objects.mapNotNull { row ->
+                val device = fromJson(row, fallbackPlatform = "")
+                val id = device.deviceId
+                if (id.isBlank()) return@mapNotNull null
+                val presence = if (counts[id] == 1 && row.opt("device_id") == id) row.opt("online") as? Boolean else null
+                device.copy(publicOnline = presence, lanReachable = false, lanLatencyMs = -1L)
+            }
+        }
+
         fun fromJson(obj: JSONObject, fallbackPlatform: String = "windows"): DeviceInfo {
             val addrsArr = obj.optJSONArray("lan_addrs")
             val addrs = mutableListOf<String>()
@@ -83,9 +127,14 @@ data class DeviceInfo(
                 name = obj.optString("name", "未命名设备").ifBlank { "未命名设备" },
                 platform = advertisedPlatform(obj).ifBlank { fallbackPlatform },
                 online = obj.optBoolean("online", false),
+                publicOnline = obj.opt("public_online") as? Boolean,
                 lanAddrs = addrs,
                 lanCertFp = obj.optString("lan_cert_fp", "").trim().lowercase(),
-                lastSeen = obj.optLong("last_seen", 0L),
+                lastSeen = when (val value = obj.opt("last_seen")) {
+                    is Long -> value
+                    is Int -> value.toLong()
+                    else -> 0L
+                },
                 lanReachable = obj.optBoolean("lan_reachable", false),
                 lanLatencyMs = obj.optLong("lan_latency_ms", -1L),
                 bestLanAddr = obj.optString("best_lan_addr", "").trim(),
@@ -128,25 +177,29 @@ data class AirClipConfig(
     val effectiveLanEnabled: Boolean
         get() = isConfigured // LAN discovery and policy exchange are independent of data channels.
 
+    val hasServerUrl = validServerBase(serverUrl)
+
     val effectiveVpsEnabled: Boolean
-        get() = normalizedServerUrl().isNotEmpty()
+        get() = hasServerUrl && !disconnected
 
     fun configuredMask(id: String): Int {
         val row = routes[id]
         return row?.edit?.takeIf { it in 1..7 } ?: row?.mask?.takeIf { it in 1..7 }
-            ?: ((if (allowLan || serverUrl.isBlank()) LAN else 0) or
-                (if (allowVps && serverUrl.isNotBlank()) DIRECT or RELAY else 0))
+            // Legacy defaults are preferences too. Losing the server never grants LAN.
+            ?: ((if (allowLan) LAN else 0) or (if (allowVps) DIRECT or RELAY else 0))
     }
 
     fun allowed(id: String): Int = configuredMask(id) and (if (effectiveVpsEnabled) 7 else LAN)
     fun manual(id:String)=routes[id]?.address ?: if(id==defaultTargetId || defaultTargetId.isBlank()) manualLanAddr else ""
 
-    fun normalizedServerUrl(): String = if(disconnected) "" else serverUrl.trim().trimEnd('/')
+    fun normalizedServerUrl(): String = if (effectiveVpsEnabled) serverUrl.trim().trimEnd('/') else ""
 
     fun toMap(): Map<String, Any?> = mapOf(
         "device_id" to deviceId,
         "device_name" to deviceName,
         "server_url" to serverUrl,
+        "server_url_valid" to hasServerUrl,
+        "connection_epoch" to connectionEpoch,
         "token" to token,
         "manual_lan_addr" to manualLanAddr,
         "default_target_id" to defaultTargetId,
@@ -222,7 +275,10 @@ data class TransferHistoryEntry(
     val textPreview: String? = null,
     val savedUri: String? = null,
     val fallback: String? = null,
-    val historyId: String = ""
+    val historyId: String = "",
+    // Input only. Never serialize full bodies into list responses or preferences.
+    val textBody: String? = null,
+    val hasFullText: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -240,6 +296,7 @@ data class TransferHistoryEntry(
         put("direction", direction)
         put("sync_source", syncSource)
         if (textPreview != null) put("text_preview", textPreview)
+        if (hasFullText) put("has_full_text", true)
         if (savedUri != null) put("saved_uri", savedUri)
         if (!fallback.isNullOrBlank()) put("fallback", fallback)
     }
@@ -260,6 +317,7 @@ data class TransferHistoryEntry(
         "direction" to direction,
         "sync_source" to syncSource,
         "text_preview" to textPreview,
+        "has_full_text" to hasFullText,
         "saved_uri" to savedUri,
         "fallback" to fallback
     )
@@ -281,6 +339,7 @@ data class TransferHistoryEntry(
             direction = obj.optString("direction", "sent").ifBlank { "sent" },
             syncSource = obj.optString("sync_source", "share").ifBlank { "share" },
             textPreview = obj.optString("text_preview", "").ifEmpty { null },
+            hasFullText = obj.optBoolean("has_full_text", false),
             savedUri = obj.optString("saved_uri", "").ifBlank { null },
             fallback = obj.optString("fallback", "").ifBlank { null }
         )
@@ -324,7 +383,7 @@ data class PairingPayload(
                 }
             }
 
-            val url = params["url"]?.trim()?.trimEnd('/') ?: ""
+            val url = storedServerUrl(params["url"])
             val token = params["token"]?.trim() ?: ""
             if (token.isBlank()) return null
 

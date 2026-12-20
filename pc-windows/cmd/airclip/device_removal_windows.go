@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -11,6 +10,10 @@ import (
 	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/protocol"
 )
+
+func validDesktopID(c config.Config, id string) bool {
+	return id != "" && id != c.DeviceID && len(id) <= 160 && strings.TrimSpace(id) == id && !strings.ContainsRune(id, 0)
+}
 
 func currentPeerChoice(c config.Config, group, version uint64, id string) bool {
 	return c.GroupGeneration == group && c.WindowsPeerVersion(id) == version && !c.Hidden(id) && !c.WindowsRemoved(id) && id != c.DeviceID
@@ -21,7 +24,8 @@ func currentPeerChoice(c config.Config, group, version uint64, id string) bool {
 func updateDesktopPeer(store *config.Store, q command, change func(*config.Config)) error {
 	ok := false
 	_, err := store.Update(func(c *config.Config) {
-		if q.Version < 0 || uint64(q.Version) != c.GroupGeneration || q.PeerVersion != c.WindowsPeerVersion(q.ID) || c.WindowsRemoved(q.ID) || q.ID == c.DeviceID ||
+		if q.Version < 0 || uint64(q.Version) != c.GroupGeneration || q.PeerVersion != c.WindowsPeerVersion(q.ID) || c.WindowsRemoved(q.ID) != (q.Action == "restoreDevice") ||
+			(q.ID != "" && !validDesktopID(*c, q.ID)) || (q.Action == "default" && q.State == "check" && q.Value != c.DefaultTargetID) ||
 			(q.ID == "" && q.Action != "default") || (c.Hidden(q.ID) && q.Action != "hide" && q.Action != "removeDevice") {
 			return
 		}
@@ -34,21 +38,22 @@ func updateDesktopPeer(store *config.Store, q command, change func(*config.Confi
 	return err
 }
 
-func removeDesktopPeer(store *config.Store, sends *windowsSends, peers func() []protocol.DeviceInfo, q command) error {
-	c := store.Get()
-	if q.ID == "" || len(q.ID) > 160 || strings.TrimSpace(q.ID) != q.ID || strings.ContainsRune(q.ID, 0) {
-		return errSendChanged
+func removeDesktopPeer(store *config.Store, c config.Config, visible []protocol.DeviceInfo, q command) error {
+	for _, d := range desktopPeers(c, visible) {
+		if d.DeviceID != q.ID {
+			continue
+		}
+		return updateDesktopPeer(store, q, func(v *config.Config) {
+			v.RemoveWindowsPeer(q.ID)
+			state := v.WindowsPeers[q.ID]
+			state.Platform = d.Platform
+			if c.Aliases[q.ID] == "" {
+				state.Name = d.Name
+			}
+			v.WindowsPeers[q.ID] = state
+		})
 	}
-	all := desktopPeers(c, peers())
-	known := slices.ContainsFunc(all, func(d protocol.DeviceInfo) bool { return d.DeviceID == q.ID })
-	if !known && sends != nil && sends.book != nil {
-		rows, _ := sends.book.list(c, all)
-		known = slices.ContainsFunc(rows, func(d numberedPeer) bool { return d.DeviceID == q.ID })
-	}
-	if !known {
-		return errSendChanged
-	}
-	return updateDesktopPeer(store, q, func(v *config.Config) { v.RemoveWindowsPeer(q.ID) })
+	return errSendChanged
 }
 
 func hasRemovedPeers(c config.Config) bool {
@@ -73,9 +78,17 @@ func repairDesktopPeer(ctx context.Context, store *config.Store, q command, disc
 		return nil, errSendChanged
 	}
 	var rows []objectMap
-	for _, p := range discover(ctx, c) {
+	found := discover(ctx, c)
+	if ctx.Err() != nil || !sameLANGroup(c, store.Network()) {
+		return nil, errSendChanged
+	}
+	counts := make(map[string]int)
+	for _, p := range found {
+		counts[p.DeviceID]++
+	}
+	for _, p := range found {
 		id, fp := p.DeviceID, p.LANCertFP
-		if !c.WindowsRemoved(id) || id == c.DeviceID || fp == "" {
+		if !c.WindowsRemoved(id) || !validDesktopID(c, id) || fp == "" || counts[id] != 1 {
 			continue
 		}
 		if pin := c.Routes[id].Fingerprint; pin != "" && !strings.EqualFold(pin, fp) {
@@ -93,9 +106,7 @@ func repairDesktopPeer(ctx context.Context, store *config.Store, q command, disc
 			if ctx.Err() != nil || !v.SameRoutePeer(c, id) || !v.WindowsRemoved(id) || v.WindowsPeerVersion(id) != q.PeerVersion {
 				return
 			}
-			s := v.WindowsPeers[id]
-			s.Removed = false
-			v.WindowsPeers[id] = s
+			v.AddWindowsPeer(id, p.Name, p.Platform)
 			if v.Routes == nil {
 				v.Routes = make(map[string]config.Route)
 			}

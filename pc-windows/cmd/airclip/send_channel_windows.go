@@ -6,23 +6,28 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strconv"
 	"time"
 
 	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/directhttp"
 	"airclip/pc-windows/internal/protocol"
-	"airclip/pc-windows/internal/sender"
+	"airclip/pc-windows/internal/relay"
 )
 
 var (
-	errSendOffline    = errors.New("无在线设备")
-	errSendUnknown    = errors.New("无法确认设备状态，本次未发送")
-	errSendLocal      = errors.New("目标在线，局域网连接失败，本次未发送")
-	errSendTarget     = errors.New("指定设备不可达，本次未发送")
-	errSendPermission = errors.New("没有双方允许的可用通道，本次未发送")
-	errSendLimit      = errors.New("本批超过服务器暂存限制，本次未发送")
-	errSendDialog     = errors.New("无法打开通道确认窗口，本次未发送")
+	errSendOffline     = errors.New("无在线设备")
+	errSendUnknown     = errors.New("暂时查不到对方状态，本次未发送")
+	errSendServer      = errors.New("无法连接服务器，本次未发送")
+	errSendSync        = errors.New("通道权限同步失败，本次未发送")
+	errSendIdentity    = errors.New("目标设备身份冲突，本次未发送")
+	errSendWentOffline = errors.New("设备已离线，本次未发送，请重新发送")
+	errSendQuota       = errors.New("无法核实服务器暂存额度，本次未发送")
+	errSendLocal       = errors.New("目标在线，局域网连接失败，本次未发送")
+	errSendTarget      = errors.New("指定设备不可达，本次未发送")
+	errSendPermission  = errors.New("没有双方允许的可用通道，本次未发送")
+	errSendLimit       = errors.New("服务器暂存额度不足或文件过大，本次未发送")
+	errSendDialog      = errors.New("无法打开通道确认窗口，本次未发送")
 )
 
 type sendProbe struct {
@@ -34,7 +39,7 @@ func (q *windowsSends) noSendTarget(c config.Config, peers []numberedPeer) error
 	if c.ServerURL != "" && !c.Disconnect {
 		st := q.status()
 		if !st.Connected {
-			return errSendUnknown
+			return errSendServer
 		}
 		for _, p := range peers {
 			if !knownSendPeer(st, p.DeviceID) || onlinePeer(st, p.DeviceID) {
@@ -100,86 +105,82 @@ func (w *sendSelection) checkContent() error {
 	return nil
 }
 
-// A missing row is unknown. Re-read the server before displaying a grant
-// and again after the click. A storage permit is still needed per item.
-func verifySendServer(ctx context.Context, c config.Config, id string, online bool) (protocol.ServerConfigResponse, error) {
-	client := sender.New(func() config.Config { return c })
-	present, err := client.CheckPresence(ctx, id)
-	if err != nil || present != online {
-		return protocol.ServerConfigResponse{}, errSendUnknown
+// A roster is a hint only. A missing row is never proof of offline status.
+func (w *sendSelection) presence(st relay.Status) (bool, error) {
+	if !st.Connected {
+		return false, errSendServer
 	}
-	if online {
-		return protocol.ServerConfigResponse{}, nil
+	found, online := false, false
+	for _, d := range st.Devices {
+		if d.DeviceID != w.peer {
+			continue
+		}
+		if found || !w.matchesPin(d.LANCertFP) {
+			return false, errSendIdentity
+		}
+		found, online = true, d.Online
 	}
-	limits, err := client.GetServerConfig(ctx)
-	if err != nil || limits.OfflineTTLSeconds <= 0 {
-		return protocol.ServerConfigResponse{}, errSendUnknown
+	if !found {
+		return false, errSendUnknown
 	}
-	return limits, nil
+	return online, nil
 }
 
 func (q *windowsSends) checkPublic(ctx context.Context, w *sendSelection, online bool) error {
-	c := q.store.Network()
-	if !w.valid(c) {
-		return errSendChanged
+	choice := explicitStorage
+	if online {
+		choice = explicitWAN
 	}
-	mask := c.Allowed(w.peer) & (config.Direct | config.Relay)
-	if c.Disconnect || c.ServerURL == "" || mask == 0 || !online && mask&config.Relay == 0 {
-		return errSendPermission
-	}
-	matches := func() bool {
-		st := q.status()
-		return knownSendPeer(st, w.peer) && onlinePeer(st, w.peer) == online
-	}
-	if !matches() {
+	actual, err := q.publicState(ctx, w, choice)
+	if err == nil && online != actual {
 		return errSendUnknown
 	}
-	check, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	verify := q.verifyServer
-	if verify == nil {
-		// Refresh the shared route policy before showing an offer and before
-		// consuming it. Cached server presence alone grants no transport.
-		if err := q.store.SyncRoutesFor(check, c); err != nil {
-			return errSendUnknown
-		}
-		c = q.store.Network()
-		if !w.valid(c) {
-			return errSendChanged
-		}
-		verify = verifySendServer
-	}
-	if c.Routes[w.peer].Pending() {
-		return errSendPermission
-	}
-	limits, err := verify(check, c, w.peer, online)
-	if err != nil || check.Err() != nil || !matches() {
-		return errSendUnknown
-	}
-	current := q.store.Network()
-	if !w.valid(current) || current.Routes[w.peer].Pending() {
-		return errSendChanged
-	}
-	if !online {
-		count, total, largest := w.sizes()
-		if !limits.OK || limits.MaxOfflineFileBytes <= 0 || limits.MaxOfflineTotalBytes <= 0 {
-			return errSendUnknown
-		}
-		if count == 0 || largest > limits.MaxOfflineFileBytes || total > limits.MaxOfflineTotalBytes {
-			return errSendLimit
-		}
-	}
-	return nil
+	return err
 }
 
-func (q *windowsSends) channelOption(ctx context.Context, w *sendSelection, p protocol.DeviceInfo) error {
+// Synchronize policy first so a revoked selection never queries a new group.
+// Each request gets its own budget. Only offline storage needs a quota read.
+func (q *windowsSends) publicState(ctx context.Context, w *sendSelection, choice int) (bool, error) {
+	c := q.store.Network()
+	if !w.valid(c) {
+		return false, errSendChanged
+	}
+	mask := c.Allowed(w.peer) & (config.Direct | config.Relay)
+	if c.Disconnect || c.ServerURL == "" || mask == 0 || choice == explicitStorage && mask&config.Relay == 0 {
+		return false, errSendPermission
+	}
+	if _, err := q.rosterHint(w); err != nil {
+		w.trace.record("preflight", "push", time.Now(), err)
+		return false, err
+	}
+	if q.verifyServer == nil {
+		start := time.Now()
+		syncCtx, stop := context.WithTimeout(ctx, sendQueryBudget)
+		syncCtx, observed := directhttp.Capture(syncCtx)
+		err := q.store.SyncRoutesFor(syncCtx, c)
+		if syncCtx.Err() != nil {
+			err = syncCtx.Err()
+		}
+		stop()
+		if errors.Is(err, config.ErrRouteNetwork) {
+			err = errSendServer
+		}
+		w.trace.record("policy", observed.Source(), start, err)
+		if err == errSendServer {
+			return false, err
+		}
+		if err != nil {
+			return false, errSendSync
+		}
+		c = q.store.Network()
+	}
+	return q.resolvePublic(ctx, w, c, choice)
+}
+
+func (q *windowsSends) channelOption(ctx context.Context, w *sendSelection, p *protocol.DeviceInfo) error {
 	c := q.store.Network()
 	if !w.valid(c) {
 		return errSendChanged
-	}
-	st := q.status()
-	if c.ServerURL != "" && !c.Disconnect && (!knownSendPeer(st, w.peer) || onlinePeer(st, w.peer) != p.Online) {
-		return errSendUnknown
 	}
 	if c.Allowed(w.peer)&(config.Direct|config.Relay) == 0 {
 		if p.Online || p.LANFound {
@@ -191,21 +192,17 @@ func (q *windowsSends) channelOption(ctx context.Context, w *sendSelection, p pr
 		}
 		return q.noSendTarget(c, peers)
 	}
-	return q.checkPublic(ctx, w, p.Online)
-}
-
-func (q *windowsSends) disableOfferLocked(w *sendSelection, err error) {
-	if w.offer.ID == "" || w.offer.Reason == err.Error() {
-		return
+	online, err := q.publicState(ctx, w, 0)
+	if err == nil {
+		p.Online = online
 	}
-	q.seq++
-	w.offer.ID = strconv.FormatUint(q.seq, 10)
-	w.offer.CanStore, w.offer.CanWAN = false, false
-	w.offer.Reason = err.Error()
+	return err
 }
 
 func (w *sendSelection) closePrompt() {
-	w.closeOnce.Do(func() { close(w.promptDone) })
+	if w.promptDone != nil {
+		w.closeOnce.Do(func() { close(w.promptDone) })
+	}
 }
 
 // Only a visible, actionable choice starts the ongoing LAN recovery loop.
@@ -215,7 +212,7 @@ func (q *windowsSends) checkSend(ctx context.Context, w *sendSelection) (protoco
 	var route int
 	shown := false
 	var nextDiscovery, nextServer time.Time
-	var verifiedOnline bool
+	var verifiedOnline, unknown bool
 	for ctx.Err() == nil && w.valid(q.store.Network()) && !w.expired() {
 		if w.first != nil {
 			p, route = w.first.peer, w.first.route
@@ -238,54 +235,53 @@ func (q *windowsSends) checkSend(ctx context.Context, w *sendSelection) (protoco
 			return p, route, nil
 		}
 		if p.DeviceID != w.peer {
-			return p, 0, errSendChanged
+			return p, 0, errSendIdentity
 		}
 		var optionErr error
-		if shown && p.Online == verifiedOnline && time.Now().Before(nextServer) {
-			// Do not republish an old grant after a transient loss of presence.
-			st := q.status()
-			if !knownSendPeer(st, w.peer) || onlinePeer(st, w.peer) != p.Online {
-				optionErr = errSendUnknown
-			} else if o := q.waiting(); o == nil || o.Reason != "" {
-				nextServer = time.Time{}
-			}
-		}
-		if optionErr == nil && (!shown || p.Online != verifiedOnline || !time.Now().Before(nextServer)) {
-			optionErr = q.channelOption(ctx, w, p)
-			if optionErr == nil {
-				verifiedOnline, nextServer = p.Online, time.Now().Add(6*time.Second)
-			}
-		}
-		if err := optionErr; err != nil {
-			nextServer = time.Time{}
-			if !shown || errors.Is(err, errSendChanged) {
+		refresh := !shown || !time.Now().Before(nextServer)
+		if !refresh {
+			hint, err := q.rosterHint(w)
+			if err != nil {
+				w.trace.record("offer", "push_refresh", time.Now(), err)
 				return p, 0, err
 			}
-			q.mu.Lock()
-			if q.pending == w {
-				q.disableOfferLocked(w, err)
+			// Display only. A click never reuses this snapshot as authority.
+			refresh = hint != w.proof.hint
+			p.Online = verifiedOnline
+			if unknown {
+				optionErr = errSendUnknown
 			}
-			q.mu.Unlock()
-		} else {
-			if !shown {
-				if err := w.checkContent(); err != nil {
-					return p, 0, err
-				}
+		}
+		if refresh {
+			optionErr = q.channelOption(ctx, w, &p)
+			verifiedOnline, nextServer = p.Online, time.Now().Add(6*time.Second)
+		}
+		// Unknown presence can solicit intent only. Never pass this hint to
+		// a sender. A consumed click must get a new, affirmative result.
+		unknown = optionErr == errSendUnknown && w.auth.Allowed(w.peer)&config.Relay != 0
+		if unknown {
+			p.Online = false
+		} else if optionErr != nil {
+			return p, 0, optionErr
+		}
+		if !shown {
+			if err := w.checkContent(); err != nil {
+				return p, 0, err
 			}
-			if ctx.Err() != nil || !w.valid(q.store.Network()) || w.expired() {
-				return p, 0, errSendChanged
+		}
+		if ctx.Err() != nil || !w.valid(q.store.Network()) || w.expired() {
+			return p, 0, errSendChanged
+		}
+		q.publishOption(w, p, !p.Online, unknown)
+		if !shown && ctx.Err() == nil {
+			open := q.prompt
+			if open == nil {
+				open = showSendChannel
 			}
-			q.publish(w, p, !p.Online)
-			if !shown && ctx.Err() == nil {
-				open := q.prompt
-				if open == nil {
-					open = showSendChannel
-				}
-				if err := open(q, w); err != nil {
-					return p, 0, err
-				}
-				shown = true
+			if err := open(q, w); err != nil {
+				return p, 0, err
 			}
+			shown = true
 		}
 		w.discovered = nil
 		select {

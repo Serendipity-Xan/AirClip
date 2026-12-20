@@ -14,10 +14,13 @@ func TestDev18DropTravel(t *testing.T) {
 				if n > 0 {
 					slots[0].primary = true
 				}
-				box, _ := dropLayout(work, dpi, slots)
-				w, h := box.Right-box.Left, box.Bottom-box.Top
-				dx, dy := work.Right-work.Left-w, work.Bottom-work.Top-h
 				for _, edge := range []string{"top", "bottom", "left", "right"} {
+					box, _ := dropLayout(work, dpi, slots)
+					if edge == "left" || edge == "right" {
+						box, _ = dropLayoutAt(work, dpi, slots, config.DropPosition{Edge: "left", Percent: 50})
+					}
+					w, h := box.Right-box.Left, box.Bottom-box.Top
+					dx, dy := work.Right-work.Left-w, work.Bottom-work.Top-h
 					for _, percent := range []int{0, 1, 50, 89, 100} {
 						p := config.DropPosition{Edge: edge, Percent: percent}
 						r, _ := dropLayoutAt(work, dpi, slots, p)

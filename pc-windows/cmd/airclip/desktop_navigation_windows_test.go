@@ -68,6 +68,30 @@ func TestWindowsSendNoticeNavigationInvalid(t *testing.T) {
 	}
 }
 
+func TestTaskbarWakeKeepsLatestNavigation(t *testing.T) {
+	ctx := context.Background()
+	d := &desktop{active: true, wakeLive: make(chan struct{}, 1)}
+	d.open(ctx, "home")
+	if len(d.wakeLive) != 0 {
+		t.Fatal("unexpected taskbar wake")
+	}
+	for range 20 {
+		d.open(ctx, "live")
+	}
+	if len(d.wakeLive) != 1 {
+		t.Fatal("repeated clicks must coalesce without blocking")
+	}
+	d.openSendNotice(ctx, sendNoticeTarget{Batch: "newer"})
+	<-d.wakeLive
+	if got := takeNotice(t, d); got.Batch != "newer" || d.takePage() != "" {
+		t.Fatal("wake must not replay a stale live request")
+	}
+	d.open(ctx, "live")
+	if len(d.wakeLive) != 1 || d.takePage() != "live" || d.takePage() != "" {
+		t.Fatal("next click must wake again and navigate once")
+	}
+}
+
 func TestWindowsSendNoticeNavigationConcurrent(t *testing.T) {
 	d := &desktop{active: true}
 	var wg sync.WaitGroup

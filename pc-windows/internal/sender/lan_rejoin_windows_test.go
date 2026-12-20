@@ -21,7 +21,7 @@ import (
 func TestWindowsLANRejoinGuards(t *testing.T) {
 	const chunk = LANMultipartChunkSize
 	f := trackedSample(t, 2, make([]byte, 2*chunk+1))
-	for _, mode := range []string{"missing", "received", "unknown", "wrong-id", "wrong-geometry", "revoked", "legacy", "not-enabled", "second-loss", "cancelled", "delivered-stop", "removed"} {
+	for _, mode := range []string{"missing", "lost-error-body", "rejected", "empty-400", "partial-400", "received", "unknown", "wrong-id", "wrong-geometry", "revoked", "legacy", "not-enabled", "second-loss", "cancelled", "delivered-stop", "removed"} {
 		t.Run(mode, func(t *testing.T) {
 			var puts, get, commit atomic.Int32
 			var revoked atomic.Bool
@@ -77,6 +77,25 @@ func TestWindowsLANRejoinGuards(t *testing.T) {
 					n, _ := io.Copy(io.Discard, r.Body)
 					if i == 2 {
 						attempt := puts.Add(1)
+						if attempt == 1 {
+							switch mode {
+							case "lost-error-body", "partial-400":
+								w.Header().Set("Content-Length", "110")
+								w.WriteHeader(http.StatusBadRequest)
+								if mode == "partial-400" {
+									io.WriteString(w, `{`)
+								}
+								w.(http.Flusher).Flush()
+								panic(http.ErrAbortHandler)
+							case "rejected":
+								w.WriteHeader(http.StatusBadRequest)
+								io.WriteString(w, `{"code":"CHUNK_SIZE_MISMATCH"}`)
+								return
+							case "empty-400":
+								w.WriteHeader(http.StatusBadRequest)
+								return
+							}
+						}
 						if attempt == 1 || mode == "second-loss" && attempt == 2 {
 							panic(http.ErrAbortHandler)
 						}
@@ -111,8 +130,10 @@ func TestWindowsLANRejoinGuards(t *testing.T) {
 			switch mode {
 			case "received":
 				wantCommit = 1
-			case "missing":
+			case "missing", "lost-error-body":
 				wantPuts, wantCommit = 2, 1
+			case "partial-400", "rejected", "empty-400":
+				wantGet = 0
 			case "second-loss":
 				wantGet, wantPuts, wantCommit = 2, 2, 1
 			case "legacy", "not-enabled":

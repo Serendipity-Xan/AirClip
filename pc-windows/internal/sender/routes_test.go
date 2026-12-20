@@ -171,6 +171,10 @@ func TestP2PRouteExchangeAndReselect(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	// Both peers need a signaling server, even with policy exchange over UDP.
+	if _, err := phone.Update(func(c *config.Config) { c.ServerURL = server.URL }); err != nil {
+		t.Fatal(err)
+	}
 	pc := routeStore(t, "pc", server.URL)
 	setRoute(t, pc, "phone", config.Direct)
 	sender := New(pc.Network, pc)
@@ -182,7 +186,11 @@ func TestP2PRouteExchangeAndReselect(t *testing.T) {
 			setRoute(t, phone, "pc", config.Relay)
 		}
 		res, err := sender.SendText(ctx, peer, mode, protocol.SyncSourceShare)
-		if err != nil || res.Mode != mode {
+		if mode == protocol.ModeStream {
+			if !routeRejected(err) || relays.Load() != 0 {
+				t.Fatalf("peer policy change must not relay a direct-only batch: %+v err=%v", res, err)
+			}
+		} else if err != nil || res.Mode != mode {
 			t.Fatalf("expected %s: %+v err=%v", mode, res, err)
 		}
 		select {
@@ -196,6 +204,10 @@ func TestP2PRouteExchangeAndReselect(t *testing.T) {
 		if pc.PeerPolicy("phone") != phone.PeerPolicy("pc") || pc.Get().Routes["phone"].Edit != 0 {
 			t.Fatal("P2P route reply not applied")
 		}
+	}
+	// A fresh user action can now use the newly synchronized route.
+	if res, err := sender.SendText(ctx, peer, "new send", protocol.SyncSourceShare); err != nil || res.Mode != protocol.ModeStream {
+		t.Fatalf("fresh relay batch: %+v err=%v", res, err)
 	}
 	inbox.mu.Lock()
 	defer inbox.mu.Unlock()

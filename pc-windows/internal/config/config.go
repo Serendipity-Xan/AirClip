@@ -84,6 +84,8 @@ type Config struct {
 	WindowsPeers       map[string]PeerState   `json:"windows_peers,omitempty"`
 	WindowsListVersion uint64                 `json:"windows_list_version,omitempty"`
 	WindowsConfirm     uint64                 `json:"windows_confirm,omitempty"`
+	WindowsGroup       string                 `json:"windows_group,omitempty"`
+	WindowsGroups      map[string]peerGroup   `json:"windows_groups,omitempty"`
 }
 
 // AppDataDir uses LocalAppData on Windows and Application Support on macOS.
@@ -249,12 +251,15 @@ func (c *Config) Normalize() {
 	if c.DeviceName == "" {
 		c.DeviceName = defaultDeviceName()
 	}
-	c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
+	if runtime.GOOS != "windows" || ValidServerURL(c.ServerURL) {
+		c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
+	}
 	c.Token = strings.TrimSpace(c.Token)
 	if c.Token == "" {
 		c.Token = GenerateToken()
 	}
 	if runtime.GOOS == "windows" {
+		c.bindWindowsGroup()
 		c.validatePullSource()
 	}
 	c.DefaultTargetID = strings.TrimSpace(c.DefaultTargetID)
@@ -442,6 +447,10 @@ func (c Config) clone() Config {
 		c.SetSendNotices(*c.WindowsSendNotices)
 	}
 	c.MacRemovedDeviceIDs = maps.Clone(c.MacRemovedDeviceIDs)
+	c.WindowsGroups = maps.Clone(c.WindowsGroups)
+	for key, group := range c.WindowsGroups {
+		c.WindowsGroups[key] = group.clone()
+	}
 	c.WindowsPeers = maps.Clone(c.WindowsPeers)
 	c.HiddenDeviceIDs = slices.Clone(c.HiddenDeviceIDs)
 	c.Aliases = maps.Clone(c.Aliases)
@@ -480,10 +489,11 @@ func (s *Store) updateIf(fn func(*Config) bool) (Config, error) {
 	if runtime.GOOS == "windows" {
 		// Save the ledger namespace together with a group switch, not from a
 		// later listener: leaving and rejoining a group must not revive old work.
-		next.updatePeerVersions(s.cfg)
 		next.ReceiptEpoch = s.cfg.ReceiptEpoch
 		if next.Token != s.cfg.Token || next.DeviceID != s.cfg.DeviceID {
 			next.ReceiptEpoch++
+		} else {
+			next.updatePeerVersions(s.cfg)
 		}
 		next.validatePullSource()
 	}
@@ -494,7 +504,7 @@ func (s *Store) updateIf(fn func(*Config) bool) (Config, error) {
 		return previous, err
 	}
 	next.GroupGeneration = s.cfg.GroupGeneration
-	if next.Token != s.cfg.Token {
+	if next.Token != s.cfg.Token || (runtime.GOOS == "windows" && s.cfg.WindowsGroup != "" && next.DeviceID != s.cfg.DeviceID) {
 		next.GroupGeneration++
 	}
 	s.cfg = next.clone()

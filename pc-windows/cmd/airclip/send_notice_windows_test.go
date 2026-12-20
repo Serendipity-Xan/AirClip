@@ -91,7 +91,10 @@ func TestSendNoticeWaitingHandoff(t *testing.T) {
 		if detail := coldNoticeDetail(root, key); !strings.Contains(detail, want) || strings.Contains(detail, "private.bin") {
 			t.Fatal("cold activation")
 		}
-		if err = q.notices.history.clear(1, func(string) error { return nil }); err != nil {
+		q.notices.history.Lock()
+		err = q.notices.history.clearLocked(1)
+		q.notices.history.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		if coldNoticeDetail(root, key) != "" {

@@ -60,7 +60,13 @@ func TestDev18SendNoImplicitWait(t *testing.T) {
 	f := newSendFixture(t, false)
 	q, got := testNotices(t, f)
 	q.drafts = openDraftShelf(t.TempDir(), f.store.Network())
-	c, err := f.store.Update(func(c *config.Config) { c.DefaultTargetID = ""; c.Routes["phone"] = config.Route{Mask: config.Local} })
+	c, err := f.store.Update(func(c *config.Config) {
+		c.DefaultTargetID = ""
+		c.Routes["phone"] = config.Route{Mask: config.Local}
+		// Both offline peers must be locally added for the explicit picker.
+		c.AddWindowsPeer("phone", "Phone", "android")
+		c.AddWindowsPeer("other", "Other", "windows")
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +107,9 @@ func TestDev18SendPublicGates(t *testing.T) {
 			f := newSendFixture(t, name == "local only")
 			q := f.queue()
 			want := errSendUnknown
+			if name == "unknown" {
+				want = errSendServer
+			}
 			c, err := q.store.Update(func(c *config.Config) {
 				switch name {
 				case "disconnected":
@@ -114,7 +123,7 @@ func TestDev18SendPublicGates(t *testing.T) {
 					want = errSendLocal
 				case "direct offline":
 					c.Routes["phone"] = config.Route{Mask: config.Direct}
-					want = errSendPermission
+					want = errSendWentOffline
 				case "too large":
 					want = errSendLimit
 				case "changed file":
@@ -159,7 +168,7 @@ func TestDev18SendPublicGates(t *testing.T) {
 			if !errors.Is(err, want) || f.auth.Load()+f.pushes.Load()+f.offers.Load() != 0 {
 				t.Fatal(err, want)
 			}
-			if name == "changed after click" || name == "changed file" {
+			if name == "changed after click" || name == "changed file" || name == "missing" {
 				if windows != 1 || name == "changed after click" && checks != 2 {
 					t.Fatal(windows, checks)
 				}
@@ -176,7 +185,7 @@ func TestDev18SendNativeAuthority(t *testing.T) {
 	done := beginSend(t, q, nil, sendWait)
 	id := offerForTest(t, q, "")
 	o := q.waiting()
-	if o.Seconds != 0 || !strings.Contains(o.Detail, "1 件 · 6 B") || channelModel(*o, false).choice != explicitStorage {
+	if o.Seconds != 0 || !strings.Contains(o.Detail, "1 件 · 6 B") || channelModel(*o).choice != explicitStorage {
 		t.Fatal(o)
 	}
 	root := t.TempDir()
@@ -187,11 +196,11 @@ func TestDev18SendNativeAuthority(t *testing.T) {
 		}
 	}
 	f.online.Store(true)
-	if q.chooseRoute(id, explicitStorage) == nil {
-		t.Fatal("stale storage click accepted")
-	}
 	next := offerForTest(t, q, id)
-	view := channelModel(*q.waiting(), false)
+	if q.chooseRoute(id, explicitStorage) == nil {
+		t.Fatal("superseded storage click accepted")
+	}
+	view := channelModel(*q.waiting())
 	if view.choice != explicitWAN || view.id != next || view.route != "仅在线中转" {
 		t.Fatal(view)
 	}
@@ -205,7 +214,7 @@ func TestDev18SendNativeAuthority(t *testing.T) {
 		t.Fatal("unexpected upload")
 	}
 	for mask, want := range map[int]string{2: "仅 P2P 直连", 4: "仅在线中转", 6: "优先 P2P 直连，可在线中转"} {
-		if v := channelModel(sendOffer{CanWAN: true, Online: true, WANMask: mask}, false); v.route != want || v.choice != explicitWAN {
+		if v := channelModel(sendOffer{CanWAN: true, Online: true, WANMask: mask}); v.route != want || v.choice != explicitWAN {
 			t.Fatal(v)
 		}
 	}
@@ -299,7 +308,7 @@ func TestDev18SendProgressAndInFlightIsolation(t *testing.T) {
 	defer cancel(nil)
 	q.active = map[*sendSelection]context.CancelCauseFunc{w: cancel}
 	q.status = func() relay.Status { return relay.Status{} }
-	awaitOutcome(t, beginSend(t, q, nil, time.Minute), errSendUnknown)
+	awaitOutcome(t, beginSend(t, q, nil, time.Minute), errSendServer)
 	if active.Err() != nil || task.State() != transfer.Running || task.View().Bytes != 1 || q.waiting() != nil {
 		t.Fatal("unrelated first failure interrupted a live batch")
 	}

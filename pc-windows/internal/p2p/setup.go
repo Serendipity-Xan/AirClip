@@ -17,16 +17,24 @@ var (
 	ErrOfferTimeout     = errors.New("P2P 信令应答超时")
 	ErrOffer            = errors.New("P2P 信令协商失败")
 	ErrPunchTimeout     = errors.New("UDP 打洞超时")
+	ErrNoPunchAck       = errors.New("已收到 UDP 探测，等待双向确认超时")
 	ErrNoPublicPath     = errors.New("UDP 打洞超时，双方缺少可配对的公网地址")
 	ErrSocket           = errors.New("P2P UDP 套接字不可用")
 	ErrTransfer         = errors.New("P2P 直连后传输中断")
+	ErrStartAck         = errors.New("P2P 文件开始确认超时")
+	ErrFirstAck         = errors.New("P2P 首个数据确认超时")
+	ErrRejected         = errors.New("对方未能接收 P2P 文件，未转中转")
+	ErrAnswer           = errors.New("P2P 信令应答发送失败")
 )
 
 func FailureReason(err error) string {
 	if err == nil {
 		return ""
 	}
-	for _, reason := range []error{ErrRouteDisabled, ErrTargetOffline, ErrNoCandidates, ErrNoPeerCandidates, ErrNoPublicPath, ErrPunchTimeout, ErrOfferTimeout, ErrOffer, ErrSocket, ErrTransfer} {
+	if errors.Is(err, ErrDeliveryUnconfirmed) {
+		return "P2P 最终回执未确认，请先核对收件"
+	}
+	for _, reason := range []error{ErrRouteDisabled, ErrTargetOffline, ErrNoCandidates, ErrNoPeerCandidates, ErrNoPublicPath, ErrNoPunchAck, ErrPunchTimeout, ErrOfferTimeout, ErrOffer, ErrAnswer, ErrSocket, ErrStartAck, ErrFirstAck, ErrRejected, ErrTransfer} {
 		if errors.Is(err, reason) {
 			return reason.Error()
 		}

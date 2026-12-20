@@ -135,7 +135,8 @@ object TransferTasks {
         val active get() = when (state) { "running", "paused" -> true; else -> false }
         val visible get() = active || state == "failed" || state == "retrying"
         @Volatile private var message = ""
-        @Volatile private var fallbackReason = ""
+        @Volatile internal var fallbackReason = ""
+            private set
         private var failure = ""
         private var retryAction: (() -> Unit)? = null
         private var cleanup: (() -> Unit)? = null
@@ -735,6 +736,8 @@ object TransferTasks {
         return job.receiveControl(config, headers["x-airclip-from-id"].orEmpty(),
             headers["x-airclip-to-id"].orEmpty(), frame, now, authorized)
     }
+    // Job.peer is a display name. Never infer that a transfer is unrelated from that name.
+    @Synchronized internal fun blocksDeviceDeletion() = receiptGap || rows.values.any { it.active || it.state == "retrying" }
     fun hasActiveReceiver() = rows.values.any { !it.sending && !it.receiveGap && it.active }
     fun snapshot():List<Map<String,Any>> {
         val jobs = rows.values.toList()

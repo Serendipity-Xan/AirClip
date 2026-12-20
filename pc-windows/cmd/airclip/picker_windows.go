@@ -15,8 +15,10 @@ import (
 
 type pickerRow struct {
 	ID, Label, Platform string
+	name, hint          string
 	reason, pin         string
 	source, checking    bool
+	isDefault           bool
 	ctx                 context.Context
 	presence            func() map[string]pickerPresence
 	Number              int
@@ -29,7 +31,7 @@ const (
 	pickerListID      = 101
 	pickerRadioID     = 102
 	pickerCancel      = 0x8001 // WM_APP + 1, confined to this dialog
-	pickerHeaderID    = 103
+	pickerCloseID     = 2      // IDCANCEL
 	pickerDefaultText = "本次选择设置为默认设备"
 	pickerSourceText  = "本次选择设置为默认拉取来源"
 )
@@ -52,6 +54,7 @@ type pickerSnapshot struct {
 
 func newPickerSnapshot(rows []pickerRow, allowDefault bool) pickerSnapshot {
 	p := pickerSnapshot{rows: slices.Clone(rows), allowDefault: allowDefault}
+	p.prepareNames()
 	for i, row := range p.rows {
 		if n := row.Number; n >= 1 && n <= 9 {
 			if p.shortcuts[n] == 0 {
@@ -75,6 +78,9 @@ func (p *pickerSnapshot) enabled(i int) bool {
 	}
 	if !r.disabled && r.guard != nil && !r.guard.valid(r.guard.store.Network(), r.ID) {
 		r.disabled = true
+		if p.view != nil {
+			pickerUser.NewProc("RedrawWindow").Call(p.view.hwnd, 0, 0, 0x81)
+		}
 	}
 	return !r.disabled && r.ID != ""
 }
@@ -103,40 +109,25 @@ func (p *pickerSnapshot) result(index int, checked bool) (string, bool) {
 
 func (p *pickerSnapshot) line(i int) string {
 	r := p.rows[i]
-	status := "离线"
-	if r.disabled {
-		status = "已失效"
-		if r.reason != "" {
-			status = r.reason
-		}
-	} else if r.checking {
-		status = "确认中"
-	} else if r.Online {
-		status = "在线"
+	label := r.name
+	if r.hint != "" {
+		label += " · " + r.hint
 	}
-	key := fmt.Sprintf("%d", r.Number)
-	if n := r.Number; !r.disabled && n >= 1 && n <= 9 && p.shortcuts[n] == i+1 {
-		key = "Ctrl+" + key
-	}
-	label := strings.Join(strings.Fields(strings.ReplaceAll(r.Label, "\x00", " ")), " ")
-	if label == "" {
-		label = r.ID
-	}
-	return fmt.Sprintf("  %s     %s     %s", key, status, label)
+	return fmt.Sprintf("  %s     %s     %s", p.keyLabel(i, "+"), r.status(), label)
 }
 
 // Standard DLGTEMPLATE followed by DWORD-aligned DLGITEMTEMPLATEs. Dialog
 // units let Windows scale all controls together with the dialog font.
 func pickerTemplate(title string, count int, allowDefault bool) []uint16 {
-	const width = 296
-	listHeight := 26 * min(count, 9)
-	height, controls := listHeight+32, 2
+	const width = 248
+	listHeight := 24 * min(count, 9)
+	height, controls := listHeight+68, 2
 	if allowDefault {
-		height += 20
 		controls++
 	}
-	// WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_SETFONT | DS_MODALFRAME
-	data := []uint16{0x08c0, 0x80c8, 0, 0, uint16(controls), 0, 0, width, uint16(height), 0, 0}
+	// WS_POPUP | WS_CLIPCHILDREN | DS_CENTER | DS_SETFONT. The custom
+	// heading replaces the system caption. Never give this panel TOPMOST.
+	data := []uint16{0x0840, 0x8200, 0, 0, uint16(controls), 0, 0, width, uint16(height), 0, 0}
 	text := func(s string) {
 		data = append(data, utf16.Encode([]rune(strings.ReplaceAll(s, "\x00", " ")))...)
 		data = append(data, 0)
@@ -144,25 +135,26 @@ func pickerTemplate(title string, count int, allowDefault bool) []uint16 {
 	text(title)
 	data = append(data, 10)
 	text("Microsoft YaHei UI")
-	item := func(class, id uint16, style uint32, top, h int, caption string) {
+	item := func(class, id uint16, style uint32, x, top, w, h int, caption string) {
 		if len(data)%2 != 0 {
 			data = append(data, 0)
 		}
 		style |= 0x50000000 // WS_CHILD | WS_VISIBLE
-		data = append(data, uint16(style), uint16(style>>16), 0, 0, 9, uint16(top), width-18, uint16(h), id, 0xffff, class)
+		data = append(data, uint16(style), uint16(style>>16), 0, 0, uint16(x), uint16(top), uint16(w), uint16(h), id, 0xffff, class)
 		text(caption)
 		data = append(data, 0)
 	}
-	item(0x82, pickerHeaderID, 0, 6, 14, pickerHint(false, title == "选择拉取来源"))
-	// LISTBOX: vertical/horizontal scrolling, no sort or implicit row reordering.
-	item(0x83, pickerListID, 0x00310150, 22, listHeight, "")
+	// LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
+	// vertical scroll only. The list is the first keyboard tab stop.
+	item(0x83, pickerListID, 0x00210150, 7, 31, width-14, listHeight, "")
 	if allowDefault {
 		label := pickerDefaultText
 		if title == "选择拉取来源" {
 			label = pickerSourceText
 		}
-		item(0x80, pickerRadioID, 0x00010002, listHeight+27, 18, label)
+		item(0x80, pickerRadioID, 0x00010003, 13, listHeight+45, 167, 14, label) // BS_AUTOCHECKBOX
 	}
+	item(0x80, pickerCloseID, 0x0001000b, width-30, 7, 22, 16, "关闭") // BS_OWNERDRAW
 	return data
 }
 
@@ -172,8 +164,13 @@ func pickerDialogProc(hwnd, msg, w, l uintptr) uintptr {
 		if v, ok := pickerViews.Load(hwnd); ok {
 			return v.(*pickerView).control(w, l)
 		}
-	case 0x2b: // WM_DRAWITEM (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
-		if w == pickerListID && l != 0 {
+	case 0xf: // WM_PAINT
+		if v, ok := pickerViews.Load(hwnd); ok {
+			v.(*pickerView).paint()
+			return 1
+		}
+	case 0x2b: // WM_DRAWITEM
+		if (w == pickerListID || w == pickerCloseID) && l != 0 {
 			if v, ok := pickerViews.Load(hwnd); ok {
 				v.(*pickerView).draw((*pickerDrawItem)(*(*unsafe.Pointer)(unsafe.Pointer(&l))))
 			}
@@ -182,15 +179,7 @@ func pickerDialogProc(hwnd, msg, w, l uintptr) uintptr {
 	case 0x110: // WM_INITDIALOG
 		return 1
 	case 0x111: // WM_COMMAND
-		switch w {
-		case pickerRadioID: // BN_CLICKED
-			if l != 0 {
-				checked, _, _ := pickerSend.Call(l, 0xf0, 0, 0) // BM_GETCHECK
-				pickerSend.Call(l, 0xf1, checked^1, 0)          // BM_SETCHECK
-			}
-			return 1
-		case 2: // IDCANCEL
-		default:
+		if w != pickerCloseID {
 			return 0
 		}
 		fallthrough
@@ -208,90 +197,6 @@ type pickerDrawItem struct {
 	window, dc                        uintptr
 	rect                              pickerRect
 	data                              uintptr
-}
-
-func (v *pickerView) draw(d *pickerDrawItem) {
-	c := v.colors
-	box := d.rect
-	g := pickerGDI.NewProc
-	saved, _, _ := g("SaveDC").Call(d.dc)
-	defer g("RestoreDC").Call(d.dc, saved)
-	g("SetBkMode").Call(d.dc, 1)
-	brush, _, _ := g("GetStockObject").Call(18) // DC_BRUSH
-	fill := func(rect pickerRect, color uintptr) {
-		g("SetDCBrushColor").Call(d.dc, color)
-		pickerUser.NewProc("FillRect").Call(d.dc, uintptr(unsafe.Pointer(&rect)), brush)
-	}
-	fill(box, c.bg)
-	if d.index >= uint32(len(v.panel.rows)) {
-		return
-	}
-	i := int(d.index)
-	r := v.panel.rows[i]
-	ink, icon, status, tone := c.ink, c.accent, "离线", c.muted
-	if r.checking {
-		status = "确认中"
-	} else if r.Online {
-		status, tone = "在线", c.online
-	}
-	if r.disabled {
-		ink, icon, status, tone = c.muted, c.muted, "已失效", c.muted
-		if r.reason != "" {
-			status = r.reason
-		}
-	} else if d.state&1 != 0 {
-		fill(box, c.selected)
-	}
-	unit := max(int32(1), (box.bottom-box.top)/10)
-	x, y := box.left+unit, (box.bottom+box.top)/2
-	text := func(s string, left, right int32, align, color uintptr) {
-		if left >= right {
-			return
-		}
-		buf, err := windows.UTF16FromString(s)
-		if err != nil {
-			return
-		}
-		area := pickerRect{left, box.top, right, box.bottom}
-		g("SetTextColor").Call(d.dc, color)
-		pickerUser.NewProc("DrawTextW").Call(d.dc, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)-1), uintptr(unsafe.Pointer(&area)), 0x8824|align)
-	}
-	key := fmt.Sprint(r.Number)
-	if n := r.Number; !r.disabled && n >= 1 && n <= 9 && v.panel.shortcuts[n] == i+1 {
-		key = "Ctrl + " + key
-	}
-	fill(pickerRect{x, y - 3*unit, x + 16*unit, y + 3*unit}, c.key)
-	text(key, x, x+16*unit, 1, ink)
-	x += 19 * unit
-	// Outline phone / desktop at the same scale as the dialog font.
-	w, h := 5*unit, 3*unit
-	if strings.EqualFold(r.Platform, "android") {
-		w, h = 3*unit, 5*unit
-	}
-	frame := pickerRect{x, y - h/2, x + w, y + h/2}
-	g("SetDCBrushColor").Call(d.dc, icon)
-	pickerUser.NewProc("FrameRect").Call(d.dc, uintptr(unsafe.Pointer(&frame)), brush)
-	if w > h {
-		fill(pickerRect{x + unit, frame.bottom + unit/2, x + w - unit, frame.bottom + unit/2 + 1}, icon)
-	}
-	x += 7 * unit
-	// Keep status in the viewport even while scrolling a long alias.
-	var client pickerRect
-	pickerUser.NewProc("GetClientRect").Call(d.window, uintptr(unsafe.Pointer(&client)))
-	box.right = client.right
-	width := 13 * unit
-	if r.reason != "" {
-		width = client.right / 2
-	}
-	label := strings.Join(strings.Fields(strings.ReplaceAll(r.Label, "\x00", " ")), " ")
-	if label == "" {
-		label = r.ID
-	}
-	text(label, x, box.right-width-unit, 0, ink)
-	if !r.disabled && !r.Online && r.guard != nil && (r.source && r.ID == r.guard.auth.DefaultPullID || !r.source && r.ID == r.guard.auth.DefaultTargetID) {
-		tone = c.warn
-	}
-	text(status, box.right-width, box.right-unit, 2, tone)
 }
 
 // Replace the string in place, retaining scroll position and original indices.
@@ -319,19 +224,7 @@ func (p *pickerSnapshot) refresh(list uintptr) bool {
 }
 
 func (p *pickerSnapshot) fill(list uintptr) bool {
-	// Keep long aliases and their distinguishing suffixes reachable by scrolling.
-	gdi := windows.NewLazySystemDLL("gdi32.dll")
-	dc, _, _ := pickerUser.NewProc("GetDC").Call(list)
-	if dc == 0 {
-		return false
-	}
-	defer pickerUser.NewProc("ReleaseDC").Call(list, dc)
-	font, _, _ := pickerSend.Call(list, 0x31, 0, 0) // WM_GETFONT
-	selectObject := gdi.NewProc("SelectObject")
-	old, _, _ := selectObject.Call(dc, font)
-	defer selectObject.Call(dc, old)
-	measure := gdi.NewProc("GetTextExtentPoint32W")
-	var extent, fontHeight int32
+	// Only names may ellipsize. ID hints and presence stay in the viewport.
 	for i := range p.rows {
 		s, err := windows.UTF16FromString(p.line(i))
 		if err != nil {
@@ -341,12 +234,7 @@ func (p *pickerSnapshot) fill(list uintptr) bool {
 		if int32(index) != int32(i) {
 			return false
 		}
-		var size [2]int32
-		measure.Call(dc, uintptr(unsafe.Pointer(&s[0])), uintptr(len(s)-1), uintptr(unsafe.Pointer(&size)))
-		fontHeight = max(fontHeight, size[1])
-		extent = max(extent, size[0])
 	}
-	pickerSend.Call(list, 0x194, uintptr(extent+fontHeight*5), 0) // LB_SETHORIZONTALEXTENT
 	var rect pickerRect
 	pickerUser.NewProc("GetClientRect").Call(list, uintptr(unsafe.Pointer(&rect)))
 	if h := rect.bottom / int32(min(len(p.rows), 9)); h > 0 {
@@ -406,10 +294,21 @@ func (p *pickerSnapshot) choose(hwnd, list uintptr) int {
 			}
 			other := pickerDown(0x10) || pickerDown(0x12) || pickerDown(0x5b) || pickerDown(0x5c)
 			if i := p.shortcut(msg.w, msg.l, pickerDown(0x11), other); i >= 0 && !pickerDown(1) {
-				if !p.refresh(list) || !p.enabled(i) {
+				if !p.refresh(list) {
+					return -1
+				}
+				if !p.enabled(i) {
 					continue
 				}
 				return i
+			}
+		case 0x200: // WM_MOUSEMOVE
+			if msg.window == list {
+				p.view.hoverRow(list, pickerHit(list, msg.l))
+			}
+		case 0x2a3: // WM_MOUSELEAVE
+			if msg.window == list {
+				p.view.hoverRow(list, -1)
 			}
 		case 0x201: // WM_LBUTTONDOWN
 			pressed = -1
@@ -420,7 +319,10 @@ func (p *pickerSnapshot) choose(hwnd, list uintptr) int {
 			if msg.window == list && pressed >= 0 && pressed == pickerHit(list, msg.l) {
 				// Let the native list finish the click and release mouse capture.
 				dispatch.Call(uintptr(unsafe.Pointer(&msg)))
-				if p.refresh(list) && p.enabled(pressed) {
+				if !p.refresh(list) {
+					return -1
+				}
+				if p.enabled(pressed) {
 					return pressed
 				}
 				pressed = -1
@@ -429,6 +331,7 @@ func (p *pickerSnapshot) choose(hwnd, list uintptr) int {
 			pressed = -1
 		case 0x20a: // WM_MOUSEWHEEL, including when the switch has focus
 			pressed = -1
+			p.view.hoverRow(list, -1)
 			pickerSend.Call(list, 0x20a, msg.w, msg.l)
 			continue
 		}

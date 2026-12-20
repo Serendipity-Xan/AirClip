@@ -22,9 +22,7 @@ type pullChoice struct {
 }
 
 func (choice *pullChoice) valid(now config.Config) bool {
-	if now.Disconnect {
-		now.ServerURL = ""
-	}
+	now = now.NetworkConfig()
 	return now.SameRoutePeer(choice.auth, choice.ID) && now.ServerURL == choice.Server && now.Disconnect == choice.Disconnect && now.Allowed(choice.ID) == choice.Mask && now.Routes[choice.ID].Conflict == 0
 }
 
@@ -46,6 +44,9 @@ func (p *desktopPhonePull) offerPullRelay(ctx context.Context, ticket int64, sto
 
 func (p *desktopPhonePull) sourceBlocked(c config.Config, d protocol.DeviceInfo) string {
 	id := d.DeviceID
+	if p.lan.conflicted(c, id) {
+		return "来源设备证书冲突，请重新核实设备"
+	}
 	if c.Routes[id].Conflict != 0 {
 		return "请先解决通道设置冲突"
 	}
@@ -95,10 +96,16 @@ func (p *desktopPhonePull) refreshSource(ctx context.Context, c config.Config, d
 	if c.Allowed(id)&config.Local == 0 || c.Routes[id].Address != "" || p.discover == nil || d.LANFound && len(d.LANAddrs) > 0 {
 		return d, nil
 	}
-	probe, cancel := context.WithDeadline(ctx, until)
+	// The shared scan may still be rechecking unrelated peers after the
+	// selected UDP row arrived. Reserve time for its pinned HTTPS probe.
+	probe, cancel := context.WithDeadline(ctx, until.Add(-320*time.Millisecond))
 	defer cancel()
+	foundPeers := p.discover(probe, c)
+	if len(foundPeers) == 0 && p.lan != nil && ctx.Err() == nil {
+		foundPeers = p.lan.snapshot()
+	}
 	seen := false
-	for _, found := range p.discover(probe, c) {
+	for _, found := range foundPeers {
 		if found.DeviceID != id {
 			continue
 		}
@@ -109,6 +116,9 @@ func (p *desktopPhonePull) refreshSource(ctx context.Context, c config.Config, d
 		}
 		seen = true
 		d.LANCertFP, d.LANAddrs, d.LANFound = found.LANCertFP, found.LANAddrs, true
+	}
+	if p.lan.conflicted(c, id) {
+		return d, errSendChanged
 	}
 	if reason := p.sourceBlocked(c, d); reason != "" {
 		return d, errors.New(reason)
@@ -148,18 +158,25 @@ func (p *desktopPhonePull) setSource(store *config.Store, peers func() []protoco
 }
 
 func (p *desktopPhonePull) selectSource(ctx context.Context, store *config.Store, peers func() []protocol.DeviceInfo, q command) (int64, error) {
+	return p.selectOwned(ctx, store, peers, q, nil)
+}
+
+func (p *desktopPhonePull) selectOwned(ctx context.Context, store *config.Store, peers func() []protocol.DeviceInfo, q command, owner *pullShortcut) (int64, error) {
 	c := store.Network()
 	if q.Version < 0 || uint64(q.Version) != c.GroupGeneration || q.Value != c.ServerURL || q.ListVersion != c.WindowsListVersion || q.State == "multi" && c.DefaultPullID != "" {
 		return 0, errSendChanged
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if ctx.Err() != nil || p.cancel != nil || p.pick == nil || p.writer == nil {
+	if p.hot != owner || ctx.Err() != nil || p.cancel != nil || p.pick == nil || p.writer == nil {
 		return 0, errors.New("选机暂不可用，请稍后重试")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	id := p.state.ID + 1
+	p.nextTicket++
+	id := p.nextTicket
 	p.state, p.cancel = phonePullStatus{ID: id}, cancel
+	p.trace = newPullTrace("")
+	p.trace.Step("picker", "start", time.Time{}, false)
 	p.revision = p.writer.Sequence()
 	p.valid = func(now config.Config) bool {
 		return sameLANGroup(c, now) && c.Disconnect == now.Disconnect && (now.Disconnect || c.ServerURL == now.ServerURL)
@@ -221,6 +238,14 @@ func (p *desktopPhonePull) endSelection(ctx context.Context, id int64, choice *p
 	p.cancel, p.valid = nil, nil
 	notify := offline && message == "无在线设备" && p.noOnline != nil
 	p.state = phonePullStatus{ID: id, Choice: choice, Message: message, Silent: notify}
+	if choice == nil {
+		p.trace.Step("selection", "ended", time.Time{}, true)
+	} else if choice.RelayOnly {
+		p.trace.Step("relay", "consent_required", time.Time{}, false)
+	} else {
+		p.trace.Step("picker", "selected", time.Time{}, false)
+	}
+	p.signalShortcut()
 	p.mu.Unlock()
 	if notify {
 		p.noOnline()

@@ -203,8 +203,24 @@ func temporaryLANFailure(err error) bool {
 	}
 	var op *net.OpError
 	var n net.Error
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+	// Concurrent TLS writes may return net.ErrClosed directly through url.Error
+	// when an endpoint goes away, without a net.OpError. The caller still
+	// checks cancellation and the original session before resuming any PUT.
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
 		errors.As(err, &n) && n.Timeout() || errors.As(err, &op) && (op.Op == "dial" || op.Op == "read" || op.Op == "write")
+}
+
+// Inspect only the first byte. Even a partial error message remains a refusal;
+// an interrupted read before any data can only trigger a session lookup.
+func trackedChunkError(resp *http.Response) error {
+	var first [1]byte
+	n, err := io.ReadFull(resp.Body, first[:])
+	if n == 0 && temporaryLANFailure(err) {
+		return errRejoinOffline
+	}
+	copy := *resp
+	copy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(first[:n]), resp.Body))
+	return parseAPIError(&copy)
 }
 
 func (u *windowsLANSession) tryPUT(ctx context.Context, client *http.Client, endpoint string, idx int, data []byte) error {
@@ -221,6 +237,13 @@ func (u *windowsLANSession) tryPUT(ctx context.Context, client *http.Client, end
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// A peer losing its old address can send the error header for an
+		// interrupted PUT and lose the socket before sending any JSON. Only
+		// the tracked path revalidates the original session and chunk bitmap.
+		tr, _ := client.Transport.(trackedTransport)
+		if tr.rejoin != nil && resp.StatusCode == http.StatusBadRequest && resp.ContentLength > 0 {
+			return trackedChunkError(resp)
+		}
 		return parseAPIError(resp)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))

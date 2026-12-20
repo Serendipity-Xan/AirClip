@@ -10,8 +10,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"airclip/pc-windows/internal/config"
@@ -69,11 +72,12 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	var trace *Trace
+	if opt != nil {
+		trace = opt.Trace
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	start := time.AfterFunc(time.Until(deadline), func() { cancel(context.DeadlineExceeded) })
-	defer start.Stop()
 	result := Result{
 		peer: id, device: auth.DeviceID, server: auth.ServerURL, Via: config.Local,
 		generation: auth.GroupGeneration, group: sha256.Sum256([]byte(auth.Token)),
@@ -93,7 +97,12 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 			if !opt.ProbeDeadline.IsZero() && opt.ProbeDeadline.Before(until) {
 				until = opt.ProbeDeadline
 			}
+			trace.bind("lan", "")
 			probe, done := context.WithDeadline(ctx, until)
+			var progress probeProgress
+			if trace != nil {
+				probe = progress.observe(probe)
+			}
 			if probe.Err() == nil {
 				addr, client, supported = sender.ProbeLiveLAN(probe, auth, phone)
 			}
@@ -108,7 +117,20 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 				client.CloseIdleConnections()
 				client, supported = nil, nil
 			}
+			switch {
+			case client != nil:
+				trace.Step("pinned_ping", "verified", until, false)
+			case !time.Now().Before(until):
+				trace.Step("pinned_ping", "timeout", until, true)
+			case phone.LANCertFP == "" && result.route.Fingerprint == "":
+				trace.Step("pinned_ping", "missing_pin", until, true)
+			case len(phone.LANAddrs) == 0 && result.route.Address == "":
+				trace.Step("pinned_ping", "missing_address", until, true)
+			default:
+				trace.Step("pinned_ping", progress.reason(), until, true)
+			}
 			if supported != nil && !*supported {
+				trace.Step("capability", "unsupported", until, true)
 				client.CloseIdleConnections()
 				return Result{}, ErrUnsupported
 			}
@@ -127,6 +149,7 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 			return Result{}, ErrUnreachable
 		}
 		result.Via = config.Relay
+		trace.bind("relay", "")
 		body, _ := json.Marshal(map[string]string{"from_device_id": auth.DeviceID, "to_device_id": id})
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(auth.ServerURL, "/")+"/api/v1/clipboard/pull", bytes.NewReader(body))
 		client = &http.Client{Transport: directhttp.Client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -144,15 +167,44 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 	req.Header.Set(protocol.HeaderFromID, auth.DeviceID)
 	req.Header.Set(protocol.HeaderToID, id)
 	req.Header.Set("Cache-Control", "no-store")
+	// Discovery and the pinned ping own a separate one-second budget. The
+	// response budget starts here and never extends the caller's deadline.
+	deadline := time.Now().Add(15 * time.Second)
+	legacyDeadline := deadline
+	// Old LAN parsers reject timeout values above 15000. Negotiate a
+	// separate consent window only for a ticketed LAN or bound relay pull.
+	consent := android && opt != nil && (result.Via == config.Relay || opt.Stage != nil)
+	if parent, ok := ctx.Deadline(); ok && time.Until(parent) < 40*time.Second {
+		consent = false
+	}
+	if consent {
+		deadline = time.Now().Add(43 * time.Second)
+		// Dev21 peers require this exact value. The phone owns the 20s
+		// decision window, which can finish before a slow reply begins.
+		req.Header.Set("X-AirClip-Consent-Ms", "30000")
+		req.Header.Set("X-AirClip-Pull-Hints", "1")
+		if result.Via == config.Local {
+			// ProbeLiveLAN returns a new private pinned transport per request.
+			if transport, ok := client.Transport.(*http.Transport); ok {
+				transport.ResponseHeaderTimeout = 0
+			}
+		}
+	}
+	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
+		deadline = parent
+	}
+	start := time.AfterFunc(time.Until(deadline), func() { cancel(context.DeadlineExceeded) })
+	defer start.Stop()
 	if opt != nil {
 		req.Header.Set("Accept-Encoding", "identity")
 		if opt.BeforeRead != nil {
 			if err := opt.BeforeRead(); err != nil {
+				trace.Step("before_read", "revoked", deadline, true)
 				return Result{}, err
 			}
 		}
 		if result.Via == config.Local {
-			ms := time.Until(deadline).Milliseconds()
+			ms := min(time.Until(legacyDeadline).Milliseconds(), time.Until(deadline).Milliseconds())
 			if ms <= 0 {
 				return Result{}, context.DeadlineExceeded
 			}
@@ -178,10 +230,15 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 				return errChanged
 			}
 			if opt.BeforeRead != nil {
-				return opt.BeforeRead()
+				if err := opt.BeforeRead(); err != nil {
+					trace.Step("reverse_check", "revoked", deadline, true)
+					return err
+				}
 			}
+			trace.Step("reverse_check", "verified", deadline, false)
 			return nil
 		})
+		trace.bind("lan", ticket.ID)
 		req.Header.Set(lan.PullIDHeader, ticket.ID)
 		if opt.Waiting != nil {
 			stop = make(chan struct{})
@@ -201,7 +258,87 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 			}()
 		}
 	}
+	// HTTP trace callbacks may race. A delayed write event must never
+	// replace a verified status, nor may an old hint outlive the request.
+	var progressMu sync.Mutex
+	var lastState string
+	var progressDone bool
+	if consent {
+		report := func(state string) {
+			progressMu.Lock()
+			defer progressMu.Unlock()
+			if progressDone || ctx.Err() != nil || lastState == state || state == "sent" && lastState != "" {
+				return
+			}
+			first := lastState == "" || lastState == "sent"
+			lastState = state
+			if state != "sent" {
+				trace.Step("prompt", state, deadline, false)
+			}
+			if opt.Progress != nil && first {
+				opt.Progress(state != "sent")
+			}
+			if opt.ProgressState != nil {
+				opt.ProgressState(state)
+			}
+		}
+		progress := &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					report("sent")
+				}
+			},
+			Got1xxResponse: func(code int, headers textproto.MIMEHeader) error {
+				if code != http.StatusProcessing {
+					return nil
+				}
+				if ctx.Err() != nil || !time.Now().Before(deadline) || !result.Valid(current()) {
+					return errChanged
+				}
+				for key, want := range map[string]string{protocol.HeaderFromID: id, protocol.HeaderToID: auth.DeviceID, "X-AirClip-Pull-State": "pending"} {
+					if values := headers.Values(key); len(values) != 1 || values[0] != want {
+						return errChanged
+					}
+				}
+				state := "pending"
+				if hints := headers.Values("X-AirClip-Pull-Hint"); len(hints) == 1 {
+					switch hints[0] {
+					case "locked", "open", "confirm":
+						state = hints[0]
+					}
+				}
+				report(state)
+				return nil
+			},
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), progress))
+	}
+	if result.Via == config.Relay && opt != nil && opt.Waiting != nil {
+		stop = make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-stop:
+					return
+				case <-ticker.C:
+					if err := opt.Waiting(); err != nil {
+						cancel(err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	trace.Step("request", "start", deadline, false)
 	resp, err := client.Do(req)
+	progressMu.Lock()
+	progressDone = true
+	boundPrompt := lastState != "" && lastState != "sent"
+	progressMu.Unlock()
 	if stop != nil {
 		close(stop)
 	}
@@ -210,14 +347,22 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 	}
 	if err != nil {
 		if ctx.Err() != nil {
+			reason := "cancelled"
+			if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+				reason = "timeout"
+			}
+			trace.Step("headers", reason, deadline, true)
 			return Result{}, context.Cause(ctx)
 		}
+		trace.Step("headers", "transport", deadline, true)
 		return Result{}, errors.New("未收到拉取响应，请先检查收件和传输记录")
 	}
 	defer resp.Body.Close()
 	if !start.Stop() || !time.Now().Before(deadline) {
+		trace.Step("headers", "late", deadline, true)
 		return Result{}, context.DeadlineExceeded
 	}
+	trace.Step("headers", strconv.Itoa(resp.StatusCode), deadline, resp.StatusCode != http.StatusOK)
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
@@ -233,9 +378,12 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 		return Result{}, errors.New("拉取请求被拒绝，请检查配对和通道设置")
 	}
 	if ids := resp.Header.Values(protocol.HeaderFromID); len(ids) != 1 || ids[0] != id {
+		trace.Step("response_identity", "wrong_source", time.Time{}, true)
 		return Result{}, errChanged
 	}
-	if dest := resp.Header.Values(protocol.HeaderToID); len(dest) > 1 || len(dest) == 1 && dest[0] != auth.DeviceID {
+	// Only legacy replies without a bound 102 may omit the destination.
+	if dest := resp.Header.Values(protocol.HeaderToID); len(dest) > 1 || len(dest) == 1 && dest[0] != auth.DeviceID || len(dest) == 0 && boundPrompt {
+		trace.Step("response_identity", "wrong_destination", time.Time{}, true)
 		return Result{}, errChanged
 	}
 	if !result.Valid(current()) {
@@ -249,14 +397,21 @@ func pull(ctx context.Context, current func() config.Config, auth config.Config,
 	} else {
 		result.ClipboardSnapshot, err = decode(resp.Header, io.LimitReader(body, maxBytes+1))
 	}
-	if err != nil {
-		return Result{}, err
-	}
 	if ctx.Err() != nil {
-		return Result{}, ctx.Err()
+		trace.Step("body", "interrupted", time.Time{}, true)
+		return Result{}, context.Cause(ctx)
+	}
+	if err != nil {
+		reason := "invalid"
+		if kind := resp.Header.Get(protocol.HeaderKind); kind == "error" || kind == "empty" {
+			reason = kind
+		}
+		trace.Step("body", reason, time.Time{}, true)
+		return Result{}, err
 	}
 	if !result.Valid(current()) {
 		return Result{}, errChanged
 	}
+	trace.Step("body", "verified", time.Time{}, false)
 	return result, nil
 }

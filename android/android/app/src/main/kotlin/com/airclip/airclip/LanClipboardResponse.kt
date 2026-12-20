@@ -14,39 +14,70 @@ internal object LanClipboardResponse {
     fun serve(context: Context, prefs: AirClipPrefs, cfg: AirClipConfig, pull: ClipboardPull,
               remote: String, out: OutputStream, running: () -> Boolean) {
         val start = System.nanoTime()
-        val initialFocus = LiveClipboardReader.foreground(context)
+        PullClipboardVersion(context).use { source ->
+            val initialFocus = LiveClipboardReader.foreground(context)
+            respond(context, prefs, cfg, pull, remote, out, running, start, initialFocus, source)
+        }
+    }
+
+    private fun respond(context: Context, prefs: AirClipPrefs, cfg: AirClipConfig, pull: ClipboardPull,
+                        remote: String, out: OutputStream, running: () -> Boolean, start: Long,
+                        initialFocus: (() -> Boolean)?, source: PullClipboardVersion) {
+        val trace = PullTrace(pull, start)
+        trace.step("received", if (initialFocus == null) "background" else "foreground")
         fun peer() = prefs.getRemoteDevices().singleOrNull { it.deviceId == pull.desktop }
         val initial = peer()
-        // A QR entry can be labelled Windows even if its platform was never advertised.
-        // Confirm that declaration once, with the existing SHA-256 pinned LAN client.
-        val verified by lazy {
-            initial != null && pull.allowed(cfg, cfg, initial) &&
-                runCatching { verify(cfg, initial, remote) }.getOrDefault(false)
-        }
-        val expires = start + TimeUnit.MILLISECONDS.toNanos(pull.timeoutMs.toLong())
+        val expires = start + TimeUnit.MILLISECONDS.toNanos(pull.totalMs.toLong())
+        fun remainingMs() = ((expires - System.nanoTime()) / 1_000_000).toInt()
         fun inTime() = expires - System.nanoTime() > 0
         fun allowed(): Boolean {
-            if (!running() || !verified) return false
-            val current = peer()
-            return running() && current?.lanCertFp == initial?.lanCertFp && current?.platform == initial?.platform &&
+            if (!running() || initial == null) return false
+            val current = peer() ?: return false
+            return running() && current.lanCertFp == initial.lanCertFp && current.platform == initial.platform &&
+                current.name == initial.name &&
                 pull.allowed(cfg, prefs.loadConfig(), current)
         }
-        if (pull.confirmId == null) {
-            // Keep old callers bound to the window that existed before reverse verification.
-            LiveClipboardReader.responder(context, pull, cfg, inTime = ::inTime, allowed = ::allowed).lan(out)
-            return
-        }
-        fun refuse() {
-            val hint = if (inTime()) PullReply.NOT_SENT else PullReply.EXPIRED
+        fun refuse(stage: String, reason: String = PullReply.NOT_SENT) {
+            val hint = if (inTime()) reason else PullReply.EXPIRED
+            trace.step(stage, if (inTime()) "denied" else "expired", true)
             PullResponder(pull, cfg, { true }, { true }) { PullReply.error(hint) }.lan(out)
         }
-        if (initial == null || !inTime() || !allowed() || !inTime() ||
-            !checkRequest(cfg, initial, remote, pull, LivePullTicket.PENDING) || !inTime() || !allowed()) return refuse()
-        val grant = PendingPulls.await(context, pull, initial, expires, initialFocus, ::allowed) ?: return refuse()
+        if (initial == null || !inTime() || !allowed()) return refuse("requester", PullReply.DENIED)
+        val bound = PullReverse.resolve(cfg, initial, remote, expires, ::allowed, trace)
+            ?: return refuse("reverse", PullReply.REVERSE_FAILED)
+        if (!inTime() || !allowed()) return refuse("requester")
+        if (pull.confirmId == null) {
+            if (initialFocus == null || !initialFocus()) return refuse("focus", PullReply.FOCUS)
+            LiveClipboardReader.responder(context, pull, cfg, source, inTime = ::inTime, trace = trace,
+                allowed = { initialFocus() && allowed() }).lan(out)
+            return
+        }
+        fun check(path: String): Boolean {
+            val left = remainingMs()
+            return left > 0 && checkRequest(cfg, bound, remote, pull, path, minOf(1500, left)) && inTime() && allowed()
+        }
+        if (!check(LivePullTicket.PENDING)) return refuse("pending")
+        trace.step("pending", "verified")
+        // Leave a small margin for the final HEAD and the response headers.
+        var decision = PullReply.NOT_SENT
+        val deadline = pull.decisionDeadline(start, expires, System.nanoTime())
+        var reported = false
+        val grant = PendingPulls.await(context, pull, initial, cfg.themeMode, deadline, initialFocus, trace,
+            onFailure = { decision = it },
+            tick = { hint ->
+                if (hint != null && (!reported || pull.acceptsHints)) {
+                    pull.reportPending(out, hint)
+                    reported = true
+                }
+                true
+            }, valid = { source.valid() && allowed() }) ?: return refuse("decision", decision)
         grant.use {
-            if (!grant.valid() || !allowed() || !inTime() ||
-                !checkRequest(cfg, initial, remote, pull, LivePullTicket.CONFIRM) || !grant.valid() || !inTime()) return refuse()
-            LiveClipboardReader.responder(context, pull, cfg, grant = grant, inTime = ::inTime, allowed = ::allowed).lan(out)
+            if (!grant.valid() || !allowed()) return refuse("focus")
+            if (!check(LivePullTicket.CONFIRM)) return refuse("confirm")
+            trace.step("confirm", "verified")
+            if (!grant.valid() || !inTime()) return refuse("focus")
+            LiveClipboardReader.responder(context, pull, cfg, source, grant = grant, trace = trace,
+                inTime = ::inTime, allowed = ::allowed).lan(out)
         }
     }
 
@@ -74,7 +105,13 @@ internal object LanClipboardResponse {
         if (!local(address, manual)) return null
         val hostPort = address.removePrefix("https://")
         val url = "https://$hostPort".toHttpUrlOrNull() ?: return null
-        if (url.host != remote || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+        // InetAddress may expand an IPv6 literal that OkHttp compresses. Only
+        // compare numeric forms, never resolve a requester-supplied hostname.
+        val sameHost = url.host == remote || (':' in url.host && ':' in remote &&
+            remote.matches(Regex("[0-9a-fA-F:.]+")) && runCatching {
+                InetAddress.getByName(url.host) == InetAddress.getByName(remote)
+            }.getOrDefault(false))
+        if (!sameHost || url.username.isNotEmpty() || url.password.isNotEmpty() ||
             url.encodedPath != "/" || url.query != null || url.fragment != null) return null
         return url.newBuilder().encodedPath("/api/v1/lan/ping").build().toString()
     }
@@ -83,7 +120,7 @@ internal object LanClipboardResponse {
         (listOf(peer.bestLanAddr, cfg.manual(peer.deviceId)) + peer.lanAddrs)
             .firstNotNullOfOrNull { endpoint(it, remote, cfg.manual(peer.deviceId)) }
 
-    internal fun checkRequest(cfg: AirClipConfig, peer: DeviceInfo, remote: String, pull: ClipboardPull, path: String): Boolean {
+    internal fun checkRequest(cfg: AirClipConfig, peer: DeviceInfo, remote: String, pull: ClipboardPull, path: String, timeoutMs: Int = 1500): Boolean {
         val id = pull.confirmId ?: return false
         if (path !in listOf(LivePullTicket.PENDING, LivePullTicket.CONFIRM) || peer.deviceId != pull.desktop ||
             cfg.deviceId != pull.phone || pull.requestId != null || !LivePullTicket.format.matches(id)) return false
@@ -92,7 +129,7 @@ internal object LanClipboardResponse {
             val sent = java.util.concurrent.atomic.AtomicBoolean()
             val client = AirClipNet.getLanHttp1Client(peer.lanCertFp).newBuilder()
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-                .callTimeout(1500, TimeUnit.MILLISECONDS).addNetworkInterceptor { chain ->
+                .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS).addNetworkInterceptor { chain ->
                     if (!sent.compareAndSet(false, true)) throw java.io.IOException()
                     chain.proceed(chain.request())
                 }.build()
@@ -103,11 +140,15 @@ internal object LanClipboardResponse {
         }.getOrDefault(false)
     }
 
-    internal fun verify(cfg: AirClipConfig, peer: DeviceInfo, remote: String): Boolean {
+    internal fun verify(cfg: AirClipConfig, peer: DeviceInfo, remote: String) = ping(cfg, peer, remote, 1500)
+
+    internal fun ping(cfg: AirClipConfig, peer: DeviceInfo, remote: String, timeoutMs: Int): Boolean {
         val url = address(cfg, peer, remote) ?: return false
+        // Only ping is repeatable when the shared LAN pool has a stale socket.
+        // Both ticket HEADs above remain one-shot with redirects disabled.
         val client = AirClipNet.getLanHttp1Client(peer.lanCertFp).newBuilder()
-            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-            .callTimeout(1500, TimeUnit.MILLISECONDS).build()
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(true)
+            .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS).build()
         val ping = Request.Builder().url(url).header("Authorization", "Bearer ${cfg.token}").build()
         return client.newCall(ping).execute().use { response ->
             if (response.code != 200) return false

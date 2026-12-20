@@ -3,6 +3,8 @@ package tray
 import (
 	"strconv"
 	"strings"
+
+	"airclip/pc-windows/internal/protocol"
 )
 
 func dropRound(dc uintptr, r rect, diameter int32, fill, stroke uintptr) {
@@ -22,6 +24,83 @@ func dropText(dc uintptr, s string, r rect, font, color, align uintptr) {
 	procSetTextColor.Call(dc, color)
 	drawWinText(dc, s, &r, align|dtSingleLine|dtVCenter|dtEndEllipsis)
 	procSelectObject.Call(dc, old)
+}
+
+// DevicePlatform is a display label only. Current Android peers share a
+// platform string, so use a clear tablet name when drawing their icon.
+func DevicePlatform(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "android", "android-tablet":
+		return "Android"
+	case "ios", "iphone":
+		return "iOS"
+	case "ipad", "ipados":
+		return "iPadOS"
+	case "tablet":
+		return "平板"
+	case "windows":
+		return "Windows"
+	case "macos", "darwin", "mac":
+		return "macOS"
+	case "linux":
+		return "Linux"
+	}
+	return "设备"
+}
+
+func deviceShape(platform, name string) string {
+	label := DevicePlatform(platform)
+	if label == "Android" || label == "iOS" || label == "设备" {
+		n := " " + strings.ToLower(name)
+		if strings.EqualFold(platform, "android-tablet") || strings.Contains(n, "平板") || strings.Contains(n, "ipad") || strings.Contains(n, " pad") || strings.Contains(n, " tab") || strings.Contains(n, "matepad") {
+			return "tablet"
+		}
+	}
+	return strings.TrimSpace(platform)
+}
+
+// DrawDeviceIcon shares the native drop glyph with all consent windows.
+func DrawDeviceIcon(dc uintptr, dpi int32, platform, name string, x, y int32, ink, bg uintptr) {
+	dz := dropZoneOverlay{dpi: dpi}
+	dz.deviceIcon(dc, deviceShape(platform, name), x, y, ink, bg)
+}
+
+func (dz *dropZoneOverlay) panelSlots(st MenuState) []dropSlot {
+	slots := dropSlots(st)
+	if dz.app == nil || dz.app.cb.GetKeys == nil {
+		return slots
+	}
+	cfg := dz.app.cb.GetKeys()
+	if cfg.GroupGeneration != st.GroupGeneration {
+		return slots
+	}
+	for i := range slots {
+		s := &slots[i]
+		if cfg.Aliases[s.deviceID] == "" || cfg.WindowsPeerVersion(s.deviceID) != s.version {
+			continue
+		}
+		for _, source := range []string{cfg.WindowsPeers[s.deviceID].Name, cfg.Routes[s.deviceID].Name} {
+			raw := strings.Join(strings.Fields(source), " ")
+			if raw != "" && raw != s.name && raw != s.deviceID {
+				s.subtitle = raw
+				break
+			}
+		}
+	}
+	return slots
+}
+
+func (s dropSlot) secondary() string {
+	if s.disabled || s.offline {
+		return s.label()
+	}
+	if s.subtitle != "" {
+		return s.subtitle
+	}
+	if platform := DevicePlatform(s.platform); platform != "设备" {
+		return platform
+	}
+	return protocol.IDHint(s.deviceID)
 }
 
 // Draw line icons instead of relying on an installed emoji font.
@@ -64,14 +143,66 @@ func (s dropSlot) label() string {
 	return ""
 }
 
+func (dz *dropZoneOverlay) paintSideCard(dc uintptr, s dropSlot, fill, text, accent, muted uintptr) {
+	px, b := dz.px, s.bounds
+	cx, height := (b.Left+b.Right)/2, b.Bottom-b.Top
+	name := rect{b.Left + px(4), b.Top, b.Right - px(4), b.Bottom}
+	// Keep the name and number on exceptionally short work areas. Do not
+	// let a fixed-size icon paint over the next frozen target.
+	if height < px(54) || b.Right-b.Left < px(82) {
+		label := s.name
+		if s.disabled {
+			label = s.label()
+		} else if s.offline {
+			label = "离线 " + label
+		}
+		if s.primary {
+			label = "默认 " + label
+		}
+		dropText(dc, strconv.Itoa(s.number)+" "+label, name, dz.fontSub, text, dtCenter)
+		return
+	}
+	cy := b.Top + height*29/96
+	num := rect{b.Left + px(2), b.Top + px(3), b.Left + px(28), b.Top + px(23)}
+	dropText(dc, strconv.Itoa(s.number), num, dz.fontSub, muted, dtCenter)
+	if s.primary {
+		dropText(dc, "默认", rect{max(cx+px(14), b.Right-px(38)), num.Top, b.Right - px(3), num.Bottom}, dz.fontSub, accent, dtCenter)
+	}
+	DrawDeviceIcon(dc, dz.dpi, s.platform, s.name+" "+s.subtitle, cx, cy, accent, fill)
+	name.Top = cy + px(14)
+	if height < px(72) {
+		label := s.name
+		if s.disabled || s.offline {
+			label = s.label() + " " + label
+		}
+		dropText(dc, label, name, dz.fontDevice, text, dtCenter)
+		return
+	}
+	name.Top, name.Bottom = max(name.Top, b.Top+height*49/96), b.Top+height*70/96
+	if height < px(90) {
+		name.Top, name.Bottom = cy+px(14), b.Bottom-px(16)
+	}
+	dropText(dc, s.name, name, dz.fontTitle, text, dtCenter)
+	name.Top, name.Bottom = name.Bottom, max(name.Bottom+px(15), b.Top+height*90/96)
+	if s.disabled || s.offline {
+		muted = accent
+	}
+	dropText(dc, s.secondary(), name, dz.fontSub, muted, dtCenter)
+}
+
 func (dz *dropZoneOverlay) paintDropPanel(dc uintptr) {
 	px := dz.px
 	procSetBkMode.Call(dc, transparentBk)
 	c := dropColors(dz.dark, dz.accent)
+	side := dropSide(dz.position)
+	if side && dz.dark {
+		c.base, c.line = rgbColor(19, 21, 30), rgbColor(57, 60, 75)
+		c.card, c.primary, c.button = rgbColor(34, 36, 47), rgbColor(48, 55, 86), rgbColor(41, 44, 59)
+	}
 	bg, tile := c.base, c.tile
 	blue, ink := c.accent, c.ink
 	line, muted := c.line, c.muted
-	dropRound(dc, rect{0, 0, dz.lastWidth, dz.lastHeight}, px(26), bg, line)
+	dropRound(dc, rect{0, 0, dz.lastWidth, dz.lastHeight}, dz.panelDiameter(), bg, line)
 	for i, s := range dz.slots {
 		b := s.bounds
 		fill, text, accent := c.card, ink, blue
@@ -86,7 +217,18 @@ func (dz *dropZoneOverlay) paintDropPanel(dc uintptr) {
 		case s.offline:
 			accent = c.offline
 		}
-		dropRound(dc, b, px(16), fill, fill)
+		stroke, number := fill, muted
+		if side && s.primary && !s.disabled {
+			stroke = blue
+		}
+		if i == dz.hoverIndex && !s.disabled {
+			number = c.onAccent
+		}
+		dropRound(dc, b, 2*dz.dropRadius(b, false), fill, stroke)
+		if side {
+			dz.paintSideCard(dc, s, fill, text, accent, number)
+			continue
+		}
 		cx, cy := (b.Left+b.Right)/2, (b.Top+b.Bottom)/2
 		num := strconv.Itoa(s.number)
 		if s.primary || len(dz.slots) == 1 {
@@ -118,7 +260,12 @@ func (dz *dropZoneOverlay) paintDropPanel(dc uintptr) {
 		dropText(dc, s.name, rect{b.Left + px(4), b.Bottom - px(25), b.Right - px(4), b.Bottom - px(3)}, dz.fontDevice, text, dtCenter)
 	}
 	p := dz.picker
-	if len(dz.slots) == 0 {
+	caption := "选设备发送"
+	if side {
+		if len(dz.slots) == 0 {
+			dropText(dc, "暂无在线设备", rect{p.Left, px(3), p.Right, p.Top}, dz.fontSub, muted, dtCenter)
+		}
+	} else if len(dz.slots) == 0 {
 		mid := dz.lastWidth / 2
 		dropText(dc, "暂无在线设备", rect{px(7), p.Top, mid - px(5), p.Bottom}, dz.fontDevice, muted, dtCenter)
 		dropRound(dc, rect{mid, p.Top + px(4), mid + px(1), p.Bottom - px(4)}, 1, line, line)
@@ -131,6 +278,6 @@ func (dz *dropZoneOverlay) paintDropPanel(dc uintptr) {
 	} else if dz.hoverIndex == pickerHit {
 		fill, label = blue, c.onAccent
 	}
-	dropRound(dc, p, px(16), fill, fill)
-	dropText(dc, "选设备发送", p, dz.fontDevice, label, dtCenter)
+	dropRound(dc, p, 2*dz.dropRadius(p, true), fill, fill)
+	dropText(dc, caption, p, dz.fontDevice, label, dtCenter)
 }

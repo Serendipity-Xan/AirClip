@@ -6,8 +6,6 @@ import (
 	"airclip/pc-windows/internal/transfer"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"golang.org/x/sys/windows"
 	"log"
 	"os"
 	"path/filepath"
@@ -23,62 +21,78 @@ func receiveDir(appDir string, c config.Config) string {
 }
 
 type entry struct {
-	Batch, Name, Peer, Route, Path, Identity string
-	Fallback                                 string `json:",omitempty"`
-	Size                                     int64
-	Sending                                  bool
-	Ordinal                                  int `json:",omitempty"`
-	At                                       time.Time
+	Batch, Name, Peer, Route, Path string
+	Fallback                       string `json:",omitempty"`
+	Size                           int64
+	Sending                        bool
+	Ordinal                        int `json:",omitempty"`
+	At                             time.Time
+	TextID                         string `json:",omitempty"`
+	SealedPreview                  []byte `json:",omitempty"`
+	preview                        string
+	expiredOnDiskError             bool
 }
 type journal struct {
 	sync.Mutex
-	path    string
-	entries []entry
-	version int64
+	path           string
+	entries        []entry
+	version        int64
+	warning        string
+	unreadable     bool
+	lifetime       time.Duration
+	cleanupPending bool
+	pendingReview  *cleanupReview
 }
 
 func openHistory(root string) *journal {
-	h := &journal{path: filepath.Join(root, "history.json")}
-	if b, e := os.ReadFile(h.path); e == nil {
-		if json.Unmarshal(b, &h.entries) != nil {
-			h.path = filepath.Join(root, "history-recovered.json")
-			h.entries = nil
+	return openHistoryWithDays(root, config.DefaultCacheRetentionDays)
+}
+
+func openHistoryWithDays(root string, days int) *journal {
+	h := &journal{path: filepath.Join(root, "history.json"), lifetime: historyLifetime(days)}
+	// A transient read failure must never turn an existing journal into an empty one.
+	for _, name := range []string{"history.json", "history-recovered.json"} {
+		h.path = filepath.Join(root, name)
+		b, err := os.ReadFile(h.path)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && json.Unmarshal(b, &h.entries) == nil) {
+			h.expireLocked(time.Now())
+			h.sweepOrphans()
+			return h
+		}
+		h.entries = nil
+		h.warning = "历史文件无法读取，原文件已保留"
+		if err != nil || name == "history-recovered.json" {
+			h.unreadable = true
+			break
 		}
 	}
 	return h
 }
-func identity(path string) string {
-	i, e := os.Lstat(path)
-	if e != nil || !i.Mode().IsRegular() {
-		return ""
+func (h *journal) replaceLocked(next []entry) error {
+	if h.unreadable {
+		return errHistoryWrite
 	}
-	f, e := os.Open(path)
-	if e != nil {
-		return ""
-	}
-	defer f.Close()
-	var st windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &st) != nil || st.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return ""
-	}
-	return fmt.Sprintf("%x-%x-%x-%x-%x-%x", st.VolumeSerialNumber, st.FileIndexHigh, st.FileIndexLow, st.CreationTime.Nanoseconds(), i.ModTime().UnixNano(), i.Size())
-}
-func (h *journal) save() error {
-	h.version++
-	b, e := json.Marshal(h.entries)
+	b, e := json.Marshal(next)
 	if e != nil {
 		return e
 	}
 	if e = os.WriteFile(h.path+".tmp", b, 0600); e != nil {
 		return e
 	}
-	return os.Rename(h.path+".tmp", h.path)
+	if err := os.Rename(h.path+".tmp", h.path); err != nil {
+		_ = os.Remove(h.path + ".tmp")
+		return err
+	}
+	h.entries = next
+	h.version++
+	h.warning = ""
+	return nil
 }
 func (h *journal) add(items ...entry) {
 	h.Lock()
 	defer h.Unlock()
-	h.entries = append(h.entries, items...)
-	if err := h.save(); err != nil {
+	if err := h.replaceLocked(append(h.entries, items...)); err != nil {
+		h.warnLocked()
 		log.Printf("history: %v", err)
 	}
 }
@@ -90,13 +104,20 @@ func (h *journal) sent(v transfer.View) {
 			return
 		}
 	}
-	h.entries = append(h.entries, entry{Ordinal: v.Index + 1, Batch: v.Batch, Name: v.Name, Peer: v.Peer, Route: v.Route, Fallback: v.Fallback, Size: v.Size, Sending: true, At: time.Now()})
-	if h.save() != nil {
-		log.Print("history: outgoing record could not be saved")
-	}
+	h.appendLocked(entry{Ordinal: v.Index + 1, Batch: v.Batch, Name: v.Name, Peer: v.Peer, Route: v.Route, Fallback: v.Fallback, Size: v.Size, Sending: true, At: time.Now()}, v.Receipt.HistoryText)
 }
 func (h *journal) received(ev receiver.DeliveryEvent) {
 	row := entry{Batch: ev.BatchID, Peer: ev.FromDeviceName, Route: ev.Mode, At: time.Now()}
+	if ev.HistoryText != "" {
+		row.Name = "剪贴板文本"
+		if len(ev.Paths) == 1 {
+			row.Path = ev.Paths[0]
+		}
+		h.Lock()
+		defer h.Unlock()
+		h.appendLocked(row, ev.HistoryText)
+		return
+	}
 	if len(ev.Paths) == 0 {
 		row.Name = "剪贴板文本"
 		h.add(row)
@@ -106,7 +127,6 @@ func (h *journal) received(ev receiver.DeliveryEvent) {
 	for _, path := range ev.Paths {
 		row.Name = filepath.Base(path)
 		row.Path = path
-		row.Identity = identity(path)
 		row.Size = 0
 		if info, e := os.Stat(path); e == nil {
 			row.Size = info.Size()
@@ -118,27 +138,41 @@ func (h *journal) received(ev receiver.DeliveryEvent) {
 func (h *journal) snapshot() ([]entry, int64) {
 	h.Lock()
 	defer h.Unlock()
-	return append([]entry(nil), h.entries...), h.version
+	now := time.Now()
+	h.expireLocked(now)
+	var rows []entry
+	for i, e := range h.entries {
+		if h.expired(e, now) {
+			continue
+		}
+		if e.TextID != "" {
+			if e.preview == "" {
+				if plain, err := draftCrypt(e.SealedPreview, false); err == nil {
+					e.preview = string(plain)
+					h.entries[i].preview = e.preview
+				}
+			}
+			if e.preview != "" {
+				e.Name = e.preview
+			}
+			e.SealedPreview = nil
+		}
+		rows = append(rows, e)
+	}
+	return rows, h.version
 }
-func (e entry) owned() bool { return !e.Sending && e.Identity != "" && identity(e.Path) == e.Identity }
-func (h *journal) clear(version int64, recycle func(string) error) error {
-	h.Lock()
-	defer h.Unlock()
+func (h *journal) clearLocked(version int64) error {
 	if version != h.version {
 		return errors.New("记录已更新，请重新确认")
 	}
-	var kept []entry
-	for _, e := range h.entries {
-		if e.owned() && recycle(e.Path) != nil {
-			kept = append(kept, e)
+	old := h.entries
+	if len(old) != 0 {
+		if err := h.replaceLocked(nil); err != nil {
+			return errHistoryWrite
 		}
-	}
-	h.entries = kept
-	if err := h.save(); err != nil {
-		return err
-	}
-	if len(kept) > 0 {
-		return errors.New("部分文件无法移入回收站，已保留相关记录")
+		for _, e := range old {
+			h.deleteText(e)
+		}
 	}
 	return nil
 }

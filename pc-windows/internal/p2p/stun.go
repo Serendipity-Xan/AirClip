@@ -41,7 +41,7 @@ func BuildSTUNBindingRequest(txID [12]byte) [stunHeaderSize]byte {
 	return pkt
 }
 
-// ParseSTUNBindingResponse parses an RFC 5389 STUN Binding Success Response and extracts the mapped IPv4 ip:port.
+// ParseSTUNBindingResponse parses an RFC 5389 STUN Binding Success Response and extracts the mapped IPv4 or IPv6 endpoint.
 // It prefers XOR-MAPPED-ADDRESS (0x0020) and falls back to MAPPED-ADDRESS (0x0001).
 func ParseSTUNBindingResponse(pkt []byte, expectedTxID [12]byte) (string, bool) {
 	if len(pkt) < stunHeaderSize {
@@ -76,6 +76,24 @@ func ParseSTUNBindingResponse(pkt []byte, expectedTxID [12]byte) (string, bool) 
 		}
 		val := pkt[valStart:valEnd]
 
+		if attrLen == 20 && val[1] == 2 && (attrType == stunAttrMappedAddr || attrType == stunAttrXORMappedAddr) {
+			port := binary.BigEndian.Uint16(val[2:4])
+			ip := append(net.IP(nil), val[4:]...)
+			if attrType == stunAttrXORMappedAddr {
+				port ^= uint16(stunMagicCookie >> 16)
+				// RFC 5389 section 15.2 uses the cookie followed by the transaction ID.
+				for i := range ip {
+					ip[i] ^= pkt[4+i]
+				}
+			}
+			addr := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+			if port != 0 && publicFamilies([]string{addr}) == 2 {
+				if attrType == stunAttrXORMappedAddr {
+					return addr, true
+				}
+				fallback = addr
+			}
+		}
 		switch attrType {
 		case stunAttrXORMappedAddr:
 			if attrLen >= 8 && val[1] == 0x01 { // IPv4
@@ -177,6 +195,7 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 	defer cancelResolve()
 
 	var txMu sync.Mutex
+	var resolving int
 	pending := make(map[[12]byte]*net.UDPAddr, len(servers))
 	for _, srv := range servers {
 		host, portStr, err := net.SplitHostPort(srv)
@@ -188,50 +207,39 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 			continue
 		}
 
-		var txID [12]byte
-		if _, err := rand.Read(txID[:]); err != nil {
-			continue
-		}
-		req := BuildSTUNBindingRequest(txID)
-
-		txMu.Lock()
-		pending[txID] = nil // resolving
-		txMu.Unlock()
-
-		go func(host string, port int, txID [12]byte, req [stunHeaderSize]byte) {
-			var ip net.IP
-			if parsed := net.ParseIP(host); parsed != nil {
-				ip = parsed.To4()
-			} else {
-				ips, err := net.DefaultResolver.LookupIP(resolveCtx, "ip4", host)
-				if err != nil || len(ips) == 0 {
-					txMu.Lock()
-					delete(pending, txID)
-					txMu.Unlock()
-					return
-				}
-				ip = ips[0].To4()
+		// Resolve the two families independently. A slow AAAA lookup must not
+		// hold back the IPv4 query. Cap work per server and family.
+		for _, network := range []string{"ip4", "ip6"} {
+			if network == "ip6" && conn.LocalAddr().(*net.UDPAddr).IP.To4() != nil {
+				continue
 			}
-			if ip == nil {
-				txMu.Lock()
-				delete(pending, txID)
-				txMu.Unlock()
-				return
+			if literal := net.ParseIP(host); literal != nil && (literal.To4() != nil) != (network == "ip4") {
+				continue
 			}
-			if resolveCtx.Err() != nil {
-				return
-			}
-			udpAddr := &net.UDPAddr{IP: ip, Port: port}
 			txMu.Lock()
-			pending[txID] = udpAddr
+			resolving++
 			txMu.Unlock()
-			if _, err := conn.WriteToUDP(req[:], udpAddr); err != nil {
+			go func(network, host string, port int) {
+				ips, _ := net.DefaultResolver.LookupIP(resolveCtx, network, host)
 				txMu.Lock()
-				delete(pending, txID)
-				txMu.Unlock()
-				return
-			}
-		}(host, port, txID, req)
+				defer txMu.Unlock()
+				resolving--
+				for _, ip := range ips[:min(2, len(ips))] {
+					if resolveCtx.Err() != nil {
+						return
+					}
+					var tx [12]byte
+					if _, err := rand.Read(tx[:]); err != nil {
+						return
+					}
+					req := BuildSTUNBindingRequest(tx)
+					target := &net.UDPAddr{IP: ip, Port: port}
+					if _, err := conn.WriteToUDP(req[:], target); err == nil {
+						pending[tx] = target
+					}
+				}
+			}(network, host, port)
+		}
 	}
 
 	// Bound reads also check context cancellation every 80ms.
@@ -259,10 +267,10 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 			break
 		}
 
-		// Retransmit once on the same socket when all initial requests went unanswered.
+		// Retry pending requests even if another server returned a private mapping.
 		txMu.Lock()
-		remaining := len(pending)
-		if len(results) == 0 && !retryAt.IsZero() && !now.Before(retryAt) {
+		remaining := len(pending) + resolving
+		if !retryAt.IsZero() && !now.Before(retryAt) {
 			for tx, addr := range pending {
 				if addr != nil {
 					req := BuildSTUNBindingRequest(tx)
@@ -305,14 +313,14 @@ func querySTUNServers(ctx context.Context, conn *net.UDPConn, servers []string, 
 		if mapped, ok := ParseSTUNBindingResponse(buf[:n], gotTx); ok {
 			txMu.Lock()
 			delete(pending, gotTx)
-			remaining := len(pending)
+			remaining := len(pending) + resolving
 			txMu.Unlock()
 
 			if _, dup := seen[mapped]; !dup {
 				seen[mapped] = struct{}{}
 				results = append(results, mapped)
 			}
-			if firstReplyAt.IsZero() {
+			if firstReplyAt.IsZero() && publicFamilies([]string{mapped}) == 1 {
 				firstReplyAt = time.Now()
 			}
 			if remaining == 0 {

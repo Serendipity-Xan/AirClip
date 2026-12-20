@@ -9,7 +9,32 @@ import java.util.concurrent.TimeUnit
 /** Presence, policy and storage limits must all be fresh. Cached online=false is never evidence. */
 internal object SendRouteCheck {
     data class Decision(val route: AirClipClipboardSync.ResolvedTarget, val mask: Int,
-                        val offer: SendGate.Offer?, val reason: String, val probe: LanProbeResult? = null)
+                        val offer: SendGate.Offer?, val reason: String, val probe: LanProbeResult? = null,
+                        val intentOnly: SendGate.Offer? = null) {
+        // Unknown presence can solicit intent but must never satisfy a requested ticket.
+        fun forCheck(ticket: SendGate.Check) = offer ?: intentOnly?.takeIf { ticket.requested == null }
+
+        // Build the transport window from the verified route, never the button.
+        // If a storage recipient came online the server must see online-only.
+        fun authorize(items: List<PushItemRequest>, ticket: SendGate.Check, valid: () -> Boolean): SendWindow {
+            val actual = offer
+            check(actual != null && ticket.requested?.covers(actual) == true && probe == null &&
+                actual.routes == mask && actual.option == route.offerFor(items.first().toDeviceId, mask)) {
+                "本批公网授权已失效"
+            }
+            return SendWindow(items, actual.option, valid).also {
+                check(it.choose(actual.option)) { "本批授权已失效" }
+            }
+        }
+
+        fun rejection(ticket: SendGate.Check): String = when {
+            ticket.requested?.option == SendOption.ONLINE && route.vpsFresh && !route.device.online ->
+                "设备已离线，本批仅授权在线发送，未暂存，请重新发送"
+            reason.endsWith("未发送") -> reason
+            reason.isNotBlank() -> "$reason，本次未发送"
+            else -> "通道权限已发生变化，本次未发送"
+        }
+    }
 
     fun allowsStorage(limits: JSONObject?, sizes: List<Long>): Boolean {
         if (limits == null || limits.opt("ok") != true || sizes.isEmpty()) return false
@@ -32,15 +57,16 @@ internal object SendRouteCheck {
         if (roster == null || roster.opt("ok") != true) return null
         val rows = roster.optJSONArray("devices") ?: return null
         var found: Boolean? = null
+        var matches = 0
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: continue
             if (row.opt("device_id") != peer.deviceId) continue
+            matches++
             val cert = row.optString("lan_cert_fp", "")
-            check(cert.isBlank() || cert.equals(peer.lanCertFp, true)) { "设备证书已变化，请重新配对" }
-            if (found != null) return null
-            found = row.opt("online") as? Boolean ?: return null
+            check(cert.isEmpty() || cert.equals(peer.lanCertFp, true)) { "设备身份冲突，请核实配对后重选" }
+            found = row.opt("online") as? Boolean
         }
-        return found
+        return found.takeIf { matches == 1 }
     }
 
     fun decide(peer: DeviceInfo, mask: Int, server: Boolean, online: Boolean?,
@@ -54,20 +80,30 @@ internal object SendRouteCheck {
             mask == 0 -> "双方没有共同允许的通道，本次未发送"
             !server -> "局域网不可达，未连接服务器，本次未发送"
             mask and (DIRECT or RELAY) == 0 -> if (live == true) "目标在线，局域网不通，仅允许局域网传输" else "局域网不可达，仅允许局域网传输"
-            live == null -> "无法确认设备状态，本次未发送"
-            option == SendOption.NONE -> "目标设备离线，未允许离线暂存"
-            option == SendOption.STORAGE && !storage -> "目标设备离线，无法核实暂存额度或本批超出上限"
+            live == null -> "暂时查不到对方状态"
+            option == SendOption.NONE -> "设备离线，未允许公网暂存"
+            option == SendOption.STORAGE && !storage -> "设备离线，暂存额度不足或文件大小未知"
             else -> ""
         }
         val offer = if (local == null && reason.isEmpty()) SendGate.Offer(option, mask) else null
-        return Decision(route, mask, offer, reason, local)
+        val intent = if (local == null && server && live == null && mask and RELAY != 0)
+            SendGate.Offer(SendOption.STORAGE, mask) else null
+        return Decision(route, mask, offer, reason, local, intent)
     }
 
-    private fun get(config: AirClipConfig, path: String): JSONObject? = runCatching {
+    fun unavailable(peer: DeviceInfo, mask: Int, policy: PairRoute?, sync: Routes.SyncResult): Decision {
+        val pending = decide(peer, mask, true, null, false, null)
+        val intent = pending.intentOnly?.takeIf { sync.unreachable && confirmed(policy) }
+        val reason = sync.serverError ?: "双方通道权限尚未同步，请检查通道设置"
+        return pending.copy(reason = if (intent == null) reason else "暂时查不到对方状态 · $reason",
+            intentOnly = intent?.copy(policy = policy?.policy))
+    }
+
+    internal fun get(config: AirClipConfig, path: String): JSONObject? = runCatching {
         val request = Request.Builder().url(config.normalizedServerUrl() + "/api/v1/" + path)
             .header("Cache-Control", "no-store").header("Authorization", "Bearer ${config.token}").get().build()
         val call = AirClipNet.relayHttpClient.forSend().newCall(request)
-        call.timeout().timeout(950, TimeUnit.MILLISECONDS)
+        call.timeout().timeout(3200, TimeUnit.MILLISECONDS)
         call.execute().use { if (it.code == 200) JSONObject(it.body!!.string()) else null }
     }.getOrNull()
 
@@ -97,18 +133,20 @@ internal object SendRouteCheck {
     }
 
     fun run(prefs: AirClipPrefs, config: AirClipConfig, peer: DeviceInfo, sizes: List<Long>,
-            discover: Boolean, valid: () -> Boolean): Decision {
+            discover: Boolean, onlineOnly: Boolean = false, valid: () -> Boolean): Decision {
         val id = peer.deviceId
         val initial = config.allowed(id) and prefs.loadConfig().allowed(id)
         val probe = if (initial and LAN != 0) local(config, peer, discover) else null
         check(valid()) { "设备或发送授权已变化，请重新选择" }
         if (probe != null) {
-            Routes.syncLan(prefs, peer, probe.addr, config.connectionEpoch)
+            check(Routes.syncLan(prefs, peer, probe.addr, config.connectionEpoch, activeSend = true)) {
+                "局域网通道权限同步失败，本次未发送"
+            }
             val fresh = prefs.loadConfig()
             check(fresh.routes[id]?.conflict == null && valid()) { "双方通道设置冲突，请重新确认" }
             val mask = initial and fresh.allowed(id)
             if (mask and LAN != 0) {
-                prefs.noteSendProbe(config, peer, probe)
+                check(prefs.noteSendProbe(config, peer, probe)) { "局域网设备身份已变化，本次未发送" }
                 return decide(peer, mask, false, null, false, probe)
             }
         }
@@ -116,57 +154,43 @@ internal object SendRouteCheck {
         if (!server || initial and (DIRECT or RELAY) == 0) {
             return decide(peer, initial and prefs.loadConfig().allowed(id), server, null, false, null)
         }
-        val synced = Routes.syncServer(prefs)
-        val fresh = prefs.loadConfig()
-        check(fresh.routes[id]?.conflict == null && valid()) { "通道设置已变化，请重新确认" }
-        val mask = initial and fresh.allowed(id)
-        val policy = fresh.routes[id]
-        val confirmed = synced && policy?.conflict == null && (policy?.edit ?: 0) == 0 && policy?.waiting.orEmpty().isEmpty()
-        if (!confirmed && synced && mask and (DIRECT or RELAY) != 0) {
-            return decide(peer, mask, server, null, false, null).copy(reason = "无法核实双方通道权限，请检查通道设置")
+        // Both requests are independent. Neither a cached offline bit nor a roster
+        // response alone establishes permission. Fail closed on a pending peer edit.
+        val executor = Executors.newSingleThreadExecutor()
+        val roster = executor.submit(Callable { get(config, "devices") to System.nanoTime() })
+        try {
+            val synced = Routes.syncSend(prefs, id, config.connectionEpoch)
+            val fresh = prefs.loadConfig()
+            check(valid()) { "设备组或通道设置已变化，请重新选择" }
+            val mask = initial and fresh.allowed(id)
+            val policy = fresh.routes[id]
+            if (!synced.ok || !confirmed(policy)) return unavailable(peer, mask, policy, synced)
+            val (rows, observedAt) = roster.get()
+            var online = presence(rows, peer)
+            val checkQuota = !onlineOnly && mask and RELAY != 0
+            var limits = if (online == false && checkQuota && valid()) get(fresh, "server/config") else null
+            // A slow sync or quota read can outlive the online observation.
+            if (online != null && System.nanoTime() - observedAt > TimeUnit.SECONDS.toNanos(1) && valid()) {
+                val previous = online == true
+                online = presence(get(fresh, "devices"), peer)
+                if (previous && online == false && checkQuota && valid()) limits = get(fresh, "server/config")
+            }
+            check(valid()) { "设备组或通道设置已变化，请重新选择" }
+            if (online != null) {
+                val choice = TargetChoice(id, config.connectionEpoch, config.deviceRevision, peer.lanCertFp, true)
+                prefs.notePullProbe(choice, config.manual(id), null, online)
+            }
+            val decision = decide(peer, mask, server, online, allowsStorage(limits, sizes), null)
+            val reason = if (online == false && checkQuota && limits?.opt("ok") != true)
+                "设备离线，暂存额度核验失败" else decision.reason
+            return decision.copy(reason = reason, offer = decision.offer?.copy(policy = policy?.policy),
+                intentOnly = decision.intentOnly?.copy(policy = policy?.policy))
+        } finally {
+            executor.shutdownNow()
         }
-        val online = if (confirmed && mask and (DIRECT or RELAY) != 0) presence(get(fresh, "devices"), peer) else null
-        if (online != null && valid()) {
-            val choice = TargetChoice(id, config.connectionEpoch, config.deviceRevision, peer.lanCertFp, true)
-            prefs.notePullProbe(choice, config.manual(id), null, online)
-        }
-        val storage = online == false && mask and RELAY != 0 && valid() && allowsStorage(get(fresh, "server/config"), sizes)
-        val decision = decide(peer, mask, server, online, storage, null)
-        return decision.copy(offer = decision.offer?.copy(policy = policy?.policy))
     }
 
-    /** An ambiguous entry point can refresh the list but may never pick a peer on the user's behalf. */
-    fun checkTargets(prefs: AirClipPrefs, choices: TargetChoices): String? {
-        val c = choices.config
-        val peers = choices.devices
-        val pool = Executors.newFixedThreadPool(minOf(5, peers.size + 1))
-        return try {
-            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
-            val roster = pool.submit(Callable { if (c.effectiveVpsEnabled) get(c, "devices") else null })
-            val found = AirClipNet.discoverLanViaUdp(c.token, 170)
-            val checks = peers.map { peer -> Callable { probe(c, peer, found, 500)?.let { peer to it } } }
-            val results = pool.invokeAll(checks, 750, TimeUnit.MILLISECONDS)
-            var local = false
-            for (future in results) {
-                if (future.isCancelled) continue
-                val (peer, result) = future.get() ?: continue
-                if (prefs.noteSendProbe(c, peer, result)) local = true
-            }
-            if (local) return null
-            val remaining = (until - System.nanoTime()).coerceAtLeast(0L)
-            val rows = runCatching { roster.get(remaining, TimeUnit.NANOSECONDS) }.getOrNull()
-            val status = peers.map { peer ->
-                val online = presence(rows, peer)
-                val choice = choices.resolve(peer.deviceId)
-                if (choice != null && online != null) prefs.notePullProbe(choice, c.manual(peer.deviceId), null, online)
-                online
-            }
-            when {
-                true in status -> null
-                c.effectiveVpsEnabled && null in status || results.any { it.isCancelled } -> "无法确认设备状态，本次未发送"
-                else -> "无在线设备"
-            }
-        } catch (_: Exception) { "无法确认设备状态，请刷新后重试" }
-        finally { pool.shutdownNow() }
-    }
+    fun confirmed(policy: PairRoute?) = policy?.conflict == null && (policy?.edit ?: 0) == 0 &&
+        policy?.waiting.orEmpty().isEmpty()
+
 }

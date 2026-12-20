@@ -30,6 +30,8 @@ type ClipboardPullPayload struct {
 }
 
 type clipboardWaiter struct {
+	prompt                   chan string
+	lastPrompt               string
 	ctx                      context.Context
 	fromDeviceID, toDeviceID string
 	requireIDs               bool
@@ -408,6 +410,46 @@ func (h *Hub) PendingClipboardPull(id, requester, responder string) bool {
 	defer h.mu.Unlock()
 	w := h.liveClipboardPullLocked(id)
 	return w != nil && requester != "" && requester != responder && w.fromDeviceID == requester && w.toDeviceID == responder
+}
+
+// ObserveClipboardPrompt is installed before the request is sent. The
+// hints are advisory and never consume or extend the reply slot.
+func (h *Hub) ObserveClipboardPrompt(id string) <-chan string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	w := h.liveClipboardPullLocked(id)
+	if w == nil || !w.requireIDs || w.prompt != nil {
+		return nil
+	}
+	w.prompt = make(chan string, 4)
+	return w.prompt
+}
+
+// CheckClipboardPrompt revalidates both peers at the time of each HEAD.
+// A plain lease probe has an empty prompt and cannot clear the current hint.
+func (h *Hub) CheckClipboardPrompt(id, requester, responder, prompt string) (time.Duration, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	w := h.liveClipboardPullLocked(id)
+	if w == nil || requester == "" || requester == responder || w.fromDeviceID != requester || w.toDeviceID != responder {
+		return 0, false
+	}
+	if prompt != "" && w.prompt != nil && prompt != w.lastPrompt {
+		w.lastPrompt = prompt
+		// Never block the hub on a slow HTTP writer. Only this lock's owner
+		// can enqueue, so dropping the oldest event guarantees space.
+		if len(w.prompt) == cap(w.prompt) {
+			select {
+			case <-w.prompt:
+			default:
+			}
+		}
+		w.prompt <- prompt
+	}
+	if deadline, ok := w.ctx.Deadline(); ok {
+		return time.Until(deadline), true
+	}
+	return 0, true
 }
 
 // CancelClipboardPull removes a pending clipboard pull waiter.

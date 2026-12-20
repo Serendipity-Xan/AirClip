@@ -14,17 +14,95 @@ function fixture(snapshot) {
     querySelector:()=>null, showModal(){this.open=true}, close(){this.open=false}};
   const sandbox = {
     document:{body:node, querySelectorAll:()=>[], querySelector:key => key === '#drop' ? null : node},
-    window:{airclip:async (_, q) => { if (q.action !== 'rect') calls.push(structuredClone(q)); if(q.action==='exitStatus') return snapshot.busy; }},
+    window:{airclip:async (_, q) => {
+      if (q.action !== 'rect') calls.push(structuredClone(q));
+      if (q.action === 'exitStatus') return snapshot.busy;
+      if (q.action === 'review') return snapshot.review;
+      if (['dismissReceived','clear'].includes(q.action) && snapshot.failure) throw Error(snapshot.failure);
+      if (q.action === 'dismissReceived') sandbox.snapshot.lanReceived = sandbox.snapshot.lanReceived.filter(r => r.Key !== q.id || r.Revision !== q.value);
+      if (q.action === 'clear') sandbox.snapshot.lanReceived = [];
+    }},
+    setTimeout(){}, clearTimeout(){},
     ResizeObserver:class {observe(){}}, matchMedia:() => ({}), setInterval() {},
     snapshot:{server:'https://example.invalid', online:true, ...snapshot},
   };
   // No host, polling, timers or network. Exercise the production templates and command dispatch.
   const ui = vm.runInNewContext(source.slice(0, source.lastIndexOf('\npoll();')) + `
     s = snapshot; render = transfers; poll = async () => transfers();
-    ({html:transfers, action, check:(job, checked) => section.onchange({target:{checked,dataset:{i:0,job}}})});`, sandbox);
+    ({html:transfers, home, action, check:(job, checked) => section.onchange({target:{checked,dataset:{i:0,job}}})});`, sandbox);
   ui.html();
   return {...ui, node, click:target => sandbox.document.onclick({target}), calls, s:sandbox.snapshot};
 }
+test('Dev22 remove uses the displayed failure once and refuses stale controls', async () => {
+  const {html,action,s,node,calls} = fixture({tasks:[job('same:0',{State:'failed', FailureID:'first', Retryable:true})]});
+  assert.match(html(), /data-action="dismiss" data-job="same:0" data-failure="first"/);
+  await action('dismiss', 'same:0', 'first');
+  assert.ok(!node.open);
+  assert.deepEqual(calls, [{action:'resolve',id:'same:0',state:'dismiss',value:'first'}]);
+  s.tasks[0].FailureID = 'second';
+  await assert.rejects(action('dismiss','same:0','first'), /状态已变化/);
+  s.tasks[0].FailureID = '';
+  assert.doesNotMatch(html(), /data-action="dismiss"|data-action="retry"/);
+  assert.equal(calls.length,1);
+});
+test('Dev22 global history confirmation binds review and reports partial failure', async () => {
+  const review = {count:9, failed:3, received:2, token:'scope'};
+  const {action,node,calls} = fixture({review});
+  await action('clear');
+  assert.match(node.innerHTML,/9 条收发记录.*文字正文.*3 个失败任务.*放弃/);
+  assert.match(node.innerHTML,/保留已接收文件、发送原件/);
+  await action('close');
+  assert.deepEqual(calls,[{action:'review'}]);
+  await action('tab1');
+  await action('clear');
+  await action('confirm');
+  assert.equal(node.open,false);
+  assert.deepEqual(calls.slice(1),[{action:'review'},{action:'clear',token:'scope'}]);
+  assert.match(node.textContent,/已清除 9 条收发记录、2 条局域网接收记录、3 个失败任务/);
+  const failed = fixture({review,failure:'部分未清除'});
+  await failed.action('clear');
+  await assert.rejects(failed.action('confirm'),/部分未清除/);
+  assert.equal(failed.node.open,false);
+  assert.ok(!failed.node.textContent);
+});
+test('Dev21 home separates server timing from explicit public presence and offline storage', () => {
+  const d = {id:'peer', name:'phone', platform:'android', mask:4, publicKnown:true, online:true};
+  const {home,s} = fixture({devices:[d], serverMs:3176});
+  const badge = () => home().split('class="actions grow badges">')[1].split('</div>')[0];
+  assert.match(badge(), /<i class="dot"><\/i>公网在线<\/span><span class="pill latency blue" title="[^"]*服务器[^"]*">3176ms<\/span>/);
+  d.online = false;
+  assert.match(badge(), /设备离线.*3176ms/);
+  assert.match(home(), /可公网暂存/);
+  d.mask = 2;
+  assert.doesNotMatch(home(), /可公网暂存/);
+  d.publicKnown = false;
+  assert.match(badge(), /状态未知/);
+  s.online = false;
+  s.serverUnreachable = true;
+  assert.match(badge(), /服务器不可达/);
+  assert.doesNotMatch(badge(), /ms/);
+  s.disconnect = true;
+  assert.match(badge(), /已断开服务器/);
+  assert.doesNotMatch(badge(), /ms/);
+  s.disconnect = false;
+  s.serverInvalid = true;
+  assert.match(badge(), /服务器地址无效/);
+  s.serverInvalid = false;
+  s.server = '';
+  assert.match(badge(), /未配置服务器/);
+  assert.doesNotMatch(badge(), /仅局域网|ms/);
+});
+test('Dev21 home LAN measurements never fall back to the server or display invalid values', () => {
+  const d = {id:'peer', name:'phone', mask:7, lan:true, lanMs:0, online:true};
+  const {home} = fixture({devices:[d], serverMs:93});
+  assert.match(home(), /局域网直连<\/span><span class="pill latency good" title="[^"]*目标设备[^"]*">0ms<\/span>/);
+  for (const ms of [-1, null, undefined, NaN, '1']) {
+    d.lanMs = ms;
+    assert.doesNotMatch(home(), /pill latency/);
+  }
+  d.mask = 4;
+  assert.match(home(), /公网在线.*93ms/);
+});
 test('selection survives reorder, detail, and pause; no draft or wait IDs reach transfer controls', async () => {
   const {html, action, check, s, calls} = fixture({sendWait:offer, unsent:[{...offer, Expires:42}],
     tasks:[job('a:0',{Total:2}), job('a:1',{State:'done'}), job('b:0')]});
@@ -141,8 +219,54 @@ test('closing the exit dialog keeps transfers; active exit requires explicit con
   assert.doesNotMatch(idle.node.innerHTML,/暂停并退出/);
   await idle.action('confirm'); assert.deepEqual(idle.calls.at(-1),{action:'quit'});
 });
-test('receipt summaries stay read-only and separate from live task controls', async () => {
-  const row = {Key:'0123abcd1234',Total:10,Saved:6,Pending:1,Cancelled:false,Unconfirmed:false};
+const summary = n => ({Key:n.toString(16).padStart(12,'0'),Revision:n.toString(16).padStart(32,'a'),Total:1,Saved:0,Pending:1,Cancelled:false,Unconfirmed:false});
+const removeButton = r => ({closest:() => ({dataset:{action:'dismissReceived',received:r.Key,revision:r.Revision},hasAttribute:()=>false,setAttribute(){},removeAttribute(){}})});
+
+test('Dev23 remove one pending LAN receipt directly on each tab, bound to the visible revision', async () => {
+  const [first,second] = [summary(1),summary(2)];
+  const {click,action,node,html,calls} = fixture({lanReceived:[first,second]});
+  assert.equal(html().match(/已保存 0 · 待确认 1/g).length,2);
+  assert.equal(html().match(/移除记录不影响/g).length,1);
+  assert.match(html(),new RegExp(`data-action="dismissReceived" data-received="${first.Key}" data-revision="${first.Revision}"`));
+  await click(removeButton(first));
+  assert.ok(!node.open);
+  assert.doesNotMatch(html(),new RegExp(first.Key));
+  await action('tab2');
+  assert.match(html(),new RegExp(second.Key));
+  await click(removeButton(second));
+  assert.ok(!node.open);
+  assert.doesNotMatch(html(),/局域网接收记录/);
+  assert.deepEqual(calls,[first,second].map(r=>({action:'dismissReceived',id:r.Key,value:r.Revision})));
+});
+test('Dev23 stale or malformed receipt controls and failed removal keep the current summary', async () => {
+  const r = summary(1);
+  const {click,calls,html,node} = fixture({lanReceived:[r],failure:'保存接收记录失败'});
+  await click(removeButton({...r,Revision:'b'.repeat(32)}));
+  assert.match(node.textContent,/记录已变化/);
+  assert.equal(calls.length,0);
+  await click(removeButton(r));
+  assert.match(node.textContent,/保存接收记录失败/);
+  assert.match(html(),new RegExp(r.Key));
+  assert.equal(calls.length,1);
+  for (const Revision of ['',null,undefined,'x'.repeat(32),'A'.repeat(32),'1'.repeat(33),'" onclick="x']) {
+    assert.doesNotMatch(fixture({lanReceived:[{...r,Revision}]}).html(),/dismissReceived|onclick/);
+  }
+});
+test('Dev23 receipt-only global clear uses the full review even when the display is capped', async () => {
+  const review={count:0,failed:0,received:27,token:'all-27'};
+  const {action,html,node,calls} = fixture({review,lanReceived:Array.from({length:20},(_,i)=>summary(i))});
+  await action('clear');
+  assert.match(node.innerHTML,/27 条局域网接收记录/);
+  assert.match(node.innerHTML,/待核对的发送记录.*移除局域网接收记录不影响该批次的回执和续传数据/);
+  assert.doesNotMatch(node.innerHTML,/放弃|失败任务/);
+  await action('confirm');
+  assert.equal(node.open,false);
+  assert.match(node.textContent,/已清除 27 条局域网接收记录/);
+  assert.doesNotMatch(html(),/dismissReceived/);
+  assert.deepEqual(calls,[{action:'review'},{action:'clear',token:'all-27'}]);
+});
+test('receipt summaries stay separate from live task controls', async () => {
+  const row = {...summary(0),Key:'0123abcd1234',Total:10,Saved:6};
   const {html,action,s,calls}=fixture({lanReceived:[row]});
   assert.match(html(),/局域网接收记录/);
   assert.match(html(),/已保存 6 · 待确认 1 · 无记录 3/);

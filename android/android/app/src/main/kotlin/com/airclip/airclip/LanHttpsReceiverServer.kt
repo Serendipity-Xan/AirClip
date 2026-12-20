@@ -506,12 +506,13 @@ class LanHttpsReceiverServer private constructor(
                                 // This GET is bodyless and closes after one response. EOF (or unexpected
                                 // input) withdraws a pending prompt, including on requester cancellation.
                                 val connected = java.util.concurrent.atomic.AtomicBoolean(true)
+                                if (pull.extendedConsent) s.soTimeout = pull.totalMs + 1_000
                                 if (pull.confirmId != null) workerPool.execute {
                                     try {
                                         rawIn.read()
                                         connected.set(false)
                                     } catch (_: SocketTimeoutException) {
-                                        // After 30 s the 15 s prompt is over. A slow file may still be streaming.
+                                        // The consent budget has ended. A slow file may still be streaming.
                                     } catch (_: java.io.IOException) {
                                         connected.set(false)
                                     }

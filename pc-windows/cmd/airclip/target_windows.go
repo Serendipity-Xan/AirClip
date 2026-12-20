@@ -9,12 +9,29 @@ import (
 	"airclip/pc-windows/internal/sender"
 )
 
+func rosterPeers(c config.Config, st relay.Status, local []protocol.DeviceInfo) []protocol.DeviceInfo {
+	st = st.ForDeviceGroup(c)
+	rows := peerList(c, st.Devices, local, true)
+	for i := range rows {
+		rows[i].Online = rows[i].Online && st.Connected
+		rows[i].PublicKnown = rows[i].PublicKnown && st.Connected
+	}
+	return rows
+}
+
 // Online describes relay presence only. Keep signed UDP addresses and certificate
 // together instead of mixing fresh endpoints with old registration data.
 func peerList(cfg config.Config, remote, local []protocol.DeviceInfo, includeHidden bool) []protocol.DeviceInfo {
 	byID := make(map[string]protocol.DeviceInfo, len(remote)+len(local))
+	duplicates := make(map[string]bool)
 	for _, d := range remote {
+		if _, found := byID[d.DeviceID]; found {
+			duplicates[d.DeviceID] = true
+		}
 		byID[d.DeviceID] = d
+	}
+	for id := range duplicates {
+		delete(byID, id)
 	}
 	for _, d := range local {
 		prev := byID[d.DeviceID]
@@ -25,6 +42,7 @@ func peerList(cfg config.Config, remote, local []protocol.DeviceInfo, includeHid
 			d.Platform = prev.Platform
 		}
 		d.Online = prev.Online
+		d.PublicKnown = prev.PublicKnown
 		d.LANFound = true
 		d.LANOnly = !prev.Online
 		byID[d.DeviceID] = d
@@ -36,10 +54,10 @@ func peerList(cfg config.Config, remote, local []protocol.DeviceInfo, includeHid
 	}
 	out := make([]protocol.DeviceInfo, 0, len(byID))
 	for _, d := range byID {
-		if cfg.WindowsRemoved(d.DeviceID) {
+		if !validDesktopID(cfg, d.DeviceID) || cfg.WindowsRemoved(d.DeviceID) {
 			continue
 		}
-		if includeHidden || (!cfg.Hidden(d.DeviceID) && (d.Online || d.LANFound || cfg.Routes[d.DeviceID].Address != "" || cfg.Pinned[d.DeviceID] || cfg.DefaultTargetID == d.DeviceID)) {
+		if includeHidden || (!cfg.Hidden(d.DeviceID) && (d.Online || d.LANFound || cfg.WindowsListed(d.DeviceID))) {
 			if alias := cfg.Aliases[d.DeviceID]; !includeHidden && alias != "" {
 				d.Name = alias
 			}

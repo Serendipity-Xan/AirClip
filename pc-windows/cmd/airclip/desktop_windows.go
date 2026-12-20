@@ -52,21 +52,32 @@ type command struct {
 	IDs, Files                                      []string
 	Rect                                            [4]int
 }
+
+// Sequence zero is reserved for a wake-up on the private child pipe.
+const liveWake = "refreshTransfers"
+
 type response struct {
 	Seq   int64
 	Data  any
 	Error string
 }
+type receiveInbox interface {
+	ReceiveCards() []lan.ReceiveCard
+	DismissReceiveCards([]lan.ReceiveCard, bool) error
+}
+
 type desktop struct {
 	sync.Mutex
+	probe           homeProbe
 	cache           *receiver.Staging
 	active          bool
+	wakeLive        chan struct{}
 	page            string
 	sendNotice      *sendNoticeTarget
 	handle          func(command) (any, error)
 	sends           *windowsSends
 	phone           desktopPhonePull
-	received        func() []lan.ReceiveSummary
+	received        receiveInbox
 	taskbarWindow   func(uintptr, uint32)
 	dropPreview     desktopDropPreview
 	startDark       func() bool
@@ -83,6 +94,14 @@ func (d *desktop) navigate(ctx context.Context, page string, notice *sendNoticeT
 	d.Lock()
 	d.page, d.sendNotice = page, notice
 	if d.active {
+		// Wake the existing child without waiting on its pipe. The snapshot
+		// still owns navigation, so a newer click can replace this one.
+		if page == "live" {
+			select {
+			case d.wakeLive <- struct{}{}:
+			default:
+			}
+		}
 		d.Unlock()
 		return
 	}
@@ -116,7 +135,26 @@ func (d *desktop) navigate(ctx context.Context, page string, notice *sendNoticeT
 		}
 		dec, enc := json.NewDecoder(out), json.NewEncoder(in)
 		var writeMu sync.Mutex
+		write := func(res response) {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			_ = enc.Encode(res)
+		}
 		var wg sync.WaitGroup
+		wake := make(chan struct{}, 1)
+		d.Lock()
+		d.wakeLive = wake
+		d.Unlock()
+		wg.Go(func() {
+			for range wake {
+				d.Lock()
+				pending := d.page == "live" && d.wakeLive == wake
+				d.Unlock()
+				if pending {
+					write(response{Data: liveWake})
+				}
+			}
+		})
 		for {
 			var req command
 			if dec.Decode(&req) != nil {
@@ -136,9 +174,7 @@ func (d *desktop) navigate(ctx context.Context, page string, notice *sendNoticeT
 				if e != nil {
 					res.Error = e.Error()
 				}
-				writeMu.Lock()
-				_ = enc.Encode(res)
-				writeMu.Unlock()
+				write(res)
 			}
 			// Register pulls in pipe order before EOF can close the session.
 			// Network work runs asynchronously in desktopPhonePull.start.
@@ -148,10 +184,14 @@ func (d *desktop) navigate(ctx context.Context, page string, notice *sendNoticeT
 				go reply(req)
 			}
 		}
+		d.Lock()
+		d.wakeLive = nil
+		close(wake)
+		d.Unlock()
 		if d.dropPreview.active {
 			_, _ = d.handle(command{Action: "dropPreview", State: "end"})
 		}
-		d.phone.stop(0)
+		d.phone.closeWindow()
 		wg.Wait()
 		if d.shortcutCapture != nil {
 			_ = d.shortcutCapture(false)
@@ -177,15 +217,15 @@ func themeCaption(hwnd uintptr, dark bool) {
 		return hr == 0
 	}
 	// DWM expects COLORREF (0x00BBGGRR).
-	mode, background, text := uint32(0), uint32(0xffffff), uint32(0x211b1c)
+	mode, text := uint32(0), uint32(0x211b1c)
 	if dark {
-		mode, background, text = 1, 0x181312, 0xebe2e3
+		mode, text = 1, 0xebe2e3
 	}
 	if !set(20, mode) { // DWMWA_USE_IMMERSIVE_DARK_MODE
 		set(19, mode) // Windows 10 before 20H1
 	}
-	set(35, background) // DWMWA_CAPTION_COLOR
-	set(36, text)       // DWMWA_TEXT_COLOR
+	set(35, uint32(startupColor(dark))) // DWMWA_CAPTION_COLOR
+	set(36, text)                       // DWMWA_TEXT_COLOR
 }
 
 func focusDesktop(hwnd uintptr) {
@@ -217,7 +257,6 @@ func runDesktop() {
 	defer w.Destroy()
 	w.SetSize(680, 510, webview.HintMin)
 	hwnd := uintptr(w.Window())
-	startup.unhook()
 	if startup.host == 0 {
 		startup.attach(hwnd)
 	}
@@ -236,6 +275,15 @@ func runDesktop() {
 			var res response
 			if dec.Decode(&res) != nil {
 				break
+			}
+			if res.Seq == 0 && res.Data == liveWake {
+				// Fixed code only. An early wake before script load is harmless:
+				// first paint and the periodic fallback both read the same slot.
+				w.Dispatch(func() {
+					focusDesktop(hwnd)
+					w.Eval(`if (typeof poll === 'function') poll()`)
+				})
+				continue
 			}
 			pendingMu.Lock()
 			ch := pending[res.Seq]
@@ -306,12 +354,15 @@ func runDesktop() {
 		}
 		switch q.Action {
 		case "firstFrame":
-			startup.finish()
+			startup.reveal()
 			return nil, nil
 		case "theme":
-			if startup.cover != 0 && startup.dark != q.Flag {
+			if startup.dark != q.Flag {
 				startup.dark = q.Flag
-				uiUser.NewProc("InvalidateRect").Call(startup.cover, 0, 0)
+				if startup.cover != 0 {
+					uiUser.NewProc("InvalidateRect").Call(startup.cover, 0, 0)
+					uiUser.NewProc("UpdateWindow").Call(startup.cover)
+				}
 			}
 			themeCaption(hwnd, q.Flag)
 			return nil, nil

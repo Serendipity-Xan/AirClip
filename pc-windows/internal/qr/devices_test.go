@@ -40,12 +40,16 @@ func TestDevicePreferences(t *testing.T) {
 		ui.handleConfig(w, r)
 		return w.Body.String()
 	}
+	group := store.Get().Token
 	body := post(url.Values{"default_target_id": {"absent-000000"}, "send_policy": {"1"}, "send_lan_only": {"on"}})
 	if !strings.Contains(body, "…000000 · 暂未发现") || !strings.Contains(body, "…345678") || !strings.Contains(body, "局域网已发现") {
 		t.Fatal("missing default or device presence not shown")
 	}
 	body = post(url.Values{"default_target_id": {id}, "hide_device": {id}})
 	c := store.Get()
+	if c.Token != group {
+		t.Fatal("editing device preferences switched the group")
+	}
 	if !c.SendLANOnly || c.DefaultTargetID != "" || !c.Hidden(id) || !strings.Contains(body, "恢复显示 …345678") {
 		t.Fatal("hidden default was not cleared")
 	}

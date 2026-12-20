@@ -103,8 +103,13 @@ func (p *relayPull) cleanup() {
 func (p *relayPull) run() {
 	defer p.cancel()
 	defer p.cleanup()
+	var resumed chan struct{}
 	for p.ctx.Err() == nil && p.allowed(p.client.opts.GetConfig()) {
 		p.task = transfer.Incoming(p.meta)
+		if resumed != nil {
+			close(resumed)
+			resumed = nil
+		}
 		p.task.SetBytes(p.confirmed * relayChunkSize)
 		err := p.attempt()
 		if p.delivered && p.client.allowRelay != nil {
@@ -136,18 +141,25 @@ func (p *relayPull) run() {
 		}
 		// Keep ownership of the same transfer ID while the user decides.
 		// A WS replay cannot start another writer or double-publish the file.
-		retry := make(chan struct{})
+		retry := make(chan chan struct{})
 		p.task.RetryCleanup(p.cancel)
 		p.task.Fail(err.Error(), func() {
+			// Keep the old card non-removable until the replacement owns the
+			// checkpoint. Its cleanup callback cancels this entire pull.
+			ready := make(chan struct{})
 			select {
-			case retry <- struct{}{}:
+			case retry <- ready:
+				select {
+				case <-ready:
+				case <-p.ctx.Done():
+				}
 			case <-p.ctx.Done():
 			}
 		})
 		select {
 		case <-p.ctx.Done():
 			return
-		case <-retry:
+		case resumed = <-retry:
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,6 +42,7 @@ type receiveBatch struct {
 	Total       int
 	Updated     int64
 	Items       []receiveItem
+	Dismissed   bool `json:",omitempty"` // display only; a new claim restores the complete batch
 	saved       atomic.Int32
 	stop        atomic.Int32 // 0 none, 1 durable, -1 unconfirmed
 }
@@ -152,6 +154,7 @@ func (e *lanReceipt) indexClaim(c config.Config, m protocol.TransferMeta) {
 	if row == nil {
 		row = &receiveBatch{Batch: batch, Peer: peer, Total: m.BatchTotal}
 	}
+	row.Dismissed = false
 	row.Updated = now.UnixMilli()
 	row.Items = append(row.Items, receiveItem{filepath.Base(e.path), e.fingerprint})
 	e.view = row
@@ -168,37 +171,70 @@ func (e *lanReceipt) indexClaim(c config.Config, m protocol.TransferMeta) {
 		kept = append(kept, r)
 	}
 	e.views = kept
-	data, err := json.Marshal(kept)
+	_ = e.saveReceiveIndex()
+}
+
+// Called under gapMu. Only the optional presentation index is replaced.
+func (b *receiptBook) saveReceiveIndex() error {
+	data, err := json.Marshal(b.views)
 	if err != nil || len(data) > receiveIndexBytes {
-		return
+		return errReceiveIndex
 	}
-	f, err := os.CreateTemp(e.dir, ".receive-view-*")
+	f, err := os.CreateTemp(b.dir, ".receive-view-*")
 	if err != nil {
-		return
+		return errReceiveIndex
 	}
 	defer os.Remove(f.Name())
-	if syncRecord(f, string(data)) == nil {
-		_ = os.Rename(f.Name(), filepath.Join(e.dir, receiveIndexName))
+	if syncRecord(f, string(data)) != nil || os.Rename(f.Name(), filepath.Join(b.dir, receiveIndexName)) != nil {
+		return errReceiveIndex
 	}
+	return nil
 }
 
 // ReceiveSummaries takes a fresh policy snapshot for every UI read, with no
 // filesystem access, lease renewal, task mutation or receipt requests.
 func (s *Server) ReceiveSummaries() []ReceiveSummary {
-	if s != nil {
-		if h := s.receipts.Load(); h != nil {
-			if b, ok := h.source.(*receiptBook); ok {
-				return b.summaries()
-			}
-		}
+	cards := s.ReceiveCards()
+	out := make([]ReceiveSummary, min(len(cards), 20))
+	for i := range out {
+		out[i] = cards[i].ReceiveSummary
 	}
-	return []ReceiveSummary{}
+	return out
 }
 
-func (b *receiptBook) summaries() []ReceiveSummary {
-	out := make([]ReceiveSummary, 0, 20)
+// Revision binds a local click to the exact version shown. The original
+// six-field ReceiveSummary used by interop clients remains unchanged.
+type ReceiveCard struct {
+	ReceiveSummary
+	Revision string
+}
+
+var errReceiveIndex = errors.New("局域网接收记录未能移除，请检查目录权限和可用空间")
+var errReceiveChanged = errors.New("局域网接收记录已变化，请刷新后重试")
+
+func (s *Server) receiveBook() *receiptBook {
+	if s != nil {
+		if h := s.receipts.Load(); h != nil {
+			b, _ := h.source.(*receiptBook)
+			return b
+		}
+	}
+	return nil
+}
+
+// ReceiveCards includes every eligible batch, even beyond the UI's 20-row page.
+func (s *Server) ReceiveCards() []ReceiveCard {
+	b := s.receiveBook()
+	if b == nil {
+		return nil
+	}
 	b.gapMu.Lock()
 	defer b.gapMu.Unlock()
+	return b.cardsLocked(nil)
+}
+
+func (b *receiptBook) cardsLocked(rows map[string]*receiveBatch) []ReceiveCard {
+	out := make([]ReceiveCard, 0, len(b.views))
 	if len(b.views) == 0 {
 		return out
 	}
@@ -222,14 +258,56 @@ func (b *receiptBook) summaries() []ReceiveSummary {
 	for _, r := range b.views {
 		saved, stop := int(r.saved.Load()), r.stop.Load()
 		path := filepath.Join(b.dir, "cancel-"+r.Batch)
-		if !allowed[r.Peer] || !r.recent(now) || saved == r.Total || b.active[path].count != 0 || active[path] && stop != 1 {
+		if r.Dismissed || !allowed[r.Peer] || !r.recent(now) || saved == r.Total || b.active[path].count != 0 || active[path] && stop != 1 {
 			continue
 		}
 		key := sha256.Sum256([]byte("view1:" + r.Batch))
-		out = append(out, ReceiveSummary{Key: hex.EncodeToString(key[:6]), Total: r.Total, Saved: saved, Pending: len(r.Items) - saved, Cancelled: stop == 1, Unconfirmed: stop < 0})
-		if len(out) == 20 {
-			break
+		summary := ReceiveSummary{Key: hex.EncodeToString(key[:6]), Total: r.Total, Saved: saved, Pending: len(r.Items) - saved, Cancelled: stop == 1, Unconfirmed: stop < 0}
+		digest := sha256.Sum256([]byte(fmt.Sprintf("card1:%s:%s:%d:%d:%d:%d:%d:%d", r.Batch, r.Peer, c.GroupGeneration, r.Updated, r.Total, len(r.Items), saved, stop)))
+		revision := hex.EncodeToString(digest[:16])
+		out = append(out, ReceiveCard{summary, revision})
+		if rows != nil {
+			rows[revision] = r
 		}
 	}
 	return out
+}
+
+// A single click may coexist with changes to unrelated rows. Global cleanup
+// requires the entire reviewed set to match, including rows beyond the page.
+func (s *Server) DismissReceiveCards(reviewed []ReceiveCard, single bool) error {
+	b := s.receiveBook()
+	if b == nil {
+		if !single && len(reviewed) == 0 {
+			return nil
+		}
+		return errReceiveChanged
+	}
+	b.gapMu.Lock()
+	defer b.gapMu.Unlock()
+	rows := make(map[string]*receiveBatch)
+	current := b.cardsLocked(rows)
+	if b.closed || b.s.exiting.Load() || len(current) != len(rows) {
+		return errReceiveChanged
+	}
+	if single {
+		if len(reviewed) != 1 || !slices.Contains(current, reviewed[0]) {
+			return errReceiveChanged
+		}
+	} else if !slices.Equal(current, reviewed) {
+		return errReceiveChanged
+	}
+	if len(reviewed) == 0 {
+		return nil
+	}
+	for _, card := range reviewed {
+		rows[card.Revision].Dismissed = true
+	}
+	if err := b.saveReceiveIndex(); err != nil {
+		for _, card := range reviewed {
+			rows[card.Revision].Dismissed = false
+		}
+		return err
+	}
+	return nil
 }

@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -23,7 +21,11 @@ type peerOrder struct {
 	Group       string
 	Known       []peerIdentity
 	Confirm     bool
-	ListVersion uint64 `json:",omitempty"`
+	ListVersion uint64               `json:",omitempty"`
+	Filtered    bool                 `json:",omitempty"`
+	Other       []peerIdentity       `json:",omitempty"`
+	Seen        map[string]int64     `json:",omitempty"`
+	Groups      map[string]peerOrder `json:",omitempty"`
 }
 type peerBook struct {
 	mu         sync.Mutex
@@ -34,7 +36,7 @@ type peerBook struct {
 }
 
 func groupKey(c config.Config) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(c.DeviceID+"\x00"+c.Token)))
+	return c.WindowsGroupKey()
 }
 func openPeerBook(path string, c config.Config) *peerBook {
 	b := &peerBook{path: path, generation: c.GroupGeneration}
@@ -42,8 +44,13 @@ func openPeerBook(path string, c config.Config) *peerBook {
 	if err == nil {
 		err = json.Unmarshal(data, &b.order)
 	}
-	if err != nil || b.order.Group != groupKey(c) {
-		b.order = peerOrder{Group: groupKey(c), Confirm: !errors.Is(err, os.ErrNotExist)}
+	if err != nil || b.order.Group == "" {
+		b.order = peerOrder{Group: groupKey(c), Filtered: true, Confirm: !errors.Is(err, os.ErrNotExist)}
+	} else if !b.order.Filtered {
+		// Dev19 numbered every server row, including never-online devices.
+		// Keep their names for manual addition only.
+		b.order.Other, b.order.Known = b.order.Known, nil
+		b.order.Filtered, b.dirty = true, true
 	}
 	b.syncConfig(c)
 	return b
@@ -74,16 +81,38 @@ func (b *peerBook) syncConfig(c config.Config) bool {
 	}
 	key := groupKey(c)
 	if key != b.order.Group || b.generation != c.GroupGeneration {
-		b.order = peerOrder{Group: key}
+		if b.order.Group == "" {
+			b.order.Group, b.order.Filtered = key, true
+		} else if key != b.order.Group {
+			groups := b.order.Groups
+			if groups == nil {
+				groups = make(map[string]peerOrder)
+			}
+			b.order.Groups = nil
+			groups[b.order.Group] = b.order
+			b.order = groups[key]
+			if b.order.Group != key || !b.order.Filtered {
+				b.order = peerOrder{}
+			}
+			delete(groups, key)
+			b.order.Group, b.order.Groups, b.order.Filtered = key, groups, true
+		}
 		b.dirty = true
 		b.generation = c.GroupGeneration
 	}
 	// Reconcile from the durable removal revision, not the latest visibility.
 	// Even an old file recovered after re-pair cannot restore a deleted slot.
 	if c.WindowsListVersion != b.order.ListVersion {
-		b.order.Known = slices.DeleteFunc(b.order.Known, func(p peerIdentity) bool {
+		removed := func(p peerIdentity) bool {
 			return c.WindowsRemoved(p.ID) || c.WindowsPeers[p.ID].LastRemoval > b.order.ListVersion
-		})
+		}
+		for id := range b.order.Seen {
+			if removed(peerIdentity{ID: id}) {
+				delete(b.order.Seen, id)
+			}
+		}
+		b.order.Known = slices.DeleteFunc(b.order.Known, removed)
+		b.order.Other = slices.DeleteFunc(b.order.Other, removed)
 		b.order.ListVersion = c.WindowsListVersion
 		b.dirty = true
 	}
@@ -131,20 +160,41 @@ type numberedPeer struct {
 func (b *peerBook) list(c config.Config, peers []protocol.DeviceInfo) ([]numberedPeer, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.listLocked(c, peers)
+}
+
+func (b *peerBook) listLocked(c config.Config, peers []protocol.DeviceInfo) ([]numberedPeer, bool) {
 	if !b.syncConfig(c) {
 		return nil, true
 	}
 	fresh := map[string]protocol.DeviceInfo{}
+	now := time.Now()
 	for _, p := range desktopPeers(c, peers) {
 		if p.DeviceID != "" && p.DeviceID != c.DeviceID && !c.Hidden(p.DeviceID) {
+			// Remember observations only, never the time the picker refreshed.
+			// Persist at most one change per displayed minute per device.
+			old := b.order.Seen[p.DeviceID]
+			if validDesktopSeen(p.LastSeen, now) && (p.LastSeen > old || !validDesktopSeen(old, now)) {
+				if b.order.Seen == nil {
+					b.order.Seen = make(map[string]int64)
+				}
+				b.order.Seen[p.DeviceID] = p.LastSeen
+				b.dirty = b.dirty || old/60 != p.LastSeen/60
+			}
 			fresh[p.DeviceID] = p
+		}
+	}
+	other := make(map[string]peerIdentity, len(b.order.Other))
+	for _, entry := range b.order.Other {
+		if validDesktopID(c, entry.ID) && !c.WindowsRemoved(entry.ID) {
+			other[entry.ID] = entry
 		}
 	}
 	var out []numberedPeer
 	appendPeer := func(i int) {
 		old := b.order.Known[i]
 		id := old.ID
-		if c.Hidden(id) || c.WindowsRemoved(id) || id == c.DeviceID || id == "" {
+		if c.Hidden(id) || c.WindowsRemoved(id) || !validDesktopID(c, id) {
 			return
 		}
 		d := fresh[id]
@@ -169,23 +219,50 @@ func (b *peerBook) list(c config.Config, peers []protocol.DeviceInfo) ([]numbere
 		appendPeer(i)
 	}
 	added := make([]string, 0, len(fresh))
-	for id := range fresh {
-		added = append(added, id)
+	for id, d := range fresh {
+		if d.Online || d.LANFound || c.WindowsListed(id) {
+			added = append(added, id)
+		}
 	}
 	slices.Sort(added)
 	for _, id := range added {
-		b.order.Known = append(b.order.Known, peerIdentity{ID: id})
+		entry := other[id]
+		entry.ID = id
+		b.order.Known = append(b.order.Known, entry)
 		b.dirty = true
 		appendPeer(len(b.order.Known) - 1)
+	}
+	// Retain unverified display rows for management after a disconnect, but
+	// keep them out of Known and out of the numbering space.
+	for id, d := range fresh {
+		entry := other[id]
+		entry.ID = id
+		if d.Name != "" && d.Name != id {
+			entry.Name = d.Name
+		}
+		if d.Platform != "" {
+			entry.Platform = d.Platform
+		}
+		other[id] = entry
+	}
+	for _, entry := range b.order.Known {
+		delete(other, entry.ID)
+	}
+	unlisted := make([]peerIdentity, 0, len(other))
+	for _, entry := range other {
+		unlisted = append(unlisted, entry)
+	}
+	slices.SortFunc(unlisted, func(a, b peerIdentity) int { return strings.Compare(a.ID, b.ID) })
+	if !slices.Equal(unlisted, b.order.Other) {
+		b.order.Other, b.dirty = unlisted, true
 	}
 	err := b.save()
 	return out, c.WindowsConfirm != 0 || b.order.Confirm || err != nil
 }
 func (q *windowsSends) candidates(c config.Config, local []protocol.DeviceInfo) ([]numberedPeer, bool) {
-	st := q.status()
-	peers := peerList(c, st.Devices, local, true)
-	for i := range peers {
-		peers[i].Online = peers[i].Online && st.Connected
+	peers := rosterPeers(c, q.status(), local)
+	if q.store != nil && !sameLANGroup(c, q.store.Network()) {
+		return nil, true
 	}
 	book := q.book
 	if book == nil {
@@ -305,10 +382,7 @@ func (q *windowsSends) selectSend(ctx context.Context, c config.Config, force bo
 	if remember || c.WindowsConfirm != 0 {
 		saved := false
 		_, err := q.store.Update(func(v *config.Config) {
-			check := *v
-			if check.Disconnect {
-				check.ServerURL = ""
-			}
+			check := v.NetworkConfig()
 			if w.valid(check) && v.DefaultTargetID == c.DefaultTargetID && v.WindowsConfirm == c.WindowsConfirm {
 				if remember {
 					v.DefaultTargetID = id

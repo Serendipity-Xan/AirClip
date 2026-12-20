@@ -48,6 +48,60 @@ func TestTaskbarAggregate(t *testing.T) {
 	check("all", false, "running", 100, row{Bytes: 201, Size: 200})
 }
 
+func TestTaskbarPreviewUsesHiddenProxy(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	a := NewApp(Callbacks{OnTransfers: func() { t.Error("preview triggered navigation") }})
+	a.hInst, _, _ = procGetModuleHandleW.Call(0)
+	class, _ := windows.UTF16PtrFromString("STATIC")
+	a.hWnd, _, _ = procCreateWindowExW.Call(wsExToolWindow, uintptr(unsafe.Pointer(class)), 0, wsPopup, 0, 0, 1, 1, 0, 0, a.hInst, 0)
+	if a.hWnd == 0 {
+		t.Fatal("test queue unavailable")
+	}
+	defer procDestroyWindow.Call(a.hWnd)
+	p := &a.panel
+	p.init(a)
+	defer p.destroy()
+	var bounds rect
+	ok, _, _ := modUser32.NewProc("GetWindowRect").Call(p.handle, uintptr(unsafe.Pointer(&bounds)))
+	visible, _, _ := modUser32.NewProc("IsWindowVisible").Call(p.handle)
+	if ok == 0 || !p.isProxy() || visible != 0 || bounds.Right-bounds.Left > 1 || bounds.Bottom-bounds.Top > 1 || p.capacity != 0 {
+		t.Fatalf("proxy allocated a panel: %+v, visible %d, capacity %d", bounds, visible, p.capacity)
+	}
+	p.ring(55)
+	if p.icon == 0 || p.sendThumbnail(31<<16|32) || p.sendThumbnail(32<<16|31) {
+		t.Fatal("missing ring or oversized thumbnail")
+	}
+	// Check the bitmap sent to DWM without manufacturing a shell request.
+	var copyHandle uintptr
+	getObject := modGdi32.NewProc("GetObjectW")
+	if !withRingBitmap(p.icon, func(h uintptr) bool {
+		copyHandle = h
+		var bitmap struct {
+			kind, width, height, stride int32
+			planes, bits                uint16
+			data                        uintptr
+		}
+		n, _, _ := getObject.Call(h, unsafe.Sizeof(bitmap), uintptr(unsafe.Pointer(&bitmap)))
+		return n != 0 && bitmap.width == 32 && bitmap.height == 32 && bitmap.bits == 32
+	}) {
+		t.Fatal("invalid DWM ring bitmap")
+	}
+	var raw [32]byte
+	if n, _, _ := getObject.Call(copyHandle, unsafe.Sizeof(raw), uintptr(unsafe.Pointer(&raw[0]))); n != 0 {
+		t.Fatal("copied bitmap still allocated after use")
+	}
+	p.opened = true
+	if p.isProxy() || p.sendThumbnail(120<<16|120) {
+		t.Fatal("overrode explicit legacy panel")
+	}
+	p.opened = false
+	a.cb.OnTransfers = nil
+	if p.isProxy() {
+		t.Fatal("legacy-only application treated as a transfer button")
+	}
+}
+
 func TestTaskbarActivationRoutesToAll(t *testing.T) {
 	called := make(chan struct{}, 2)
 	a := NewApp(Callbacks{OnTransfers: func() { called <- struct{}{} }})

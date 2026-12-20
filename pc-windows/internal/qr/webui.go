@@ -344,8 +344,14 @@ func (u *WebUI) handleConfig(w http.ResponseWriter, r *http.Request) {
 				data.ErrorMsg = "热键配置无效：" + hkErr.Error()
 			} else {
 				updated, err := u.store.Update(func(c *config.Config) {
-					c.ServerURL = serverURL
-					c.Token = token
+					// Partial preference posts must not disconnect or rotate the
+					// device group when no server credentials were submitted.
+					if r.PostForm.Has("server_url") {
+						c.ServerURL = serverURL
+					}
+					if r.PostForm.Has("token") {
+						c.Token = token
+					}
 					if r.PostForm.Has("send_policy") {
 						c.SendLANOnly = r.PostForm.Has("send_lan_only")
 					}

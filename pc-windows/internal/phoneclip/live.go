@@ -19,8 +19,11 @@ import (
 // Stage consumes exactly one validated file into unpublished storage. The
 // caller owns cleanup, including when a later part or authorization fails.
 type LiveOptions struct {
-	RelayOnly     bool      // explicit one-time online consent after a failed LAN ping
-	ProbeDeadline time.Time // optional shared budget for discovery and the pinned ping only
+	Trace         *Trace
+	Progress      func(pending bool) // Dev21 callback, sent then at most one pending event
+	ProgressState func(state string) // sent, pending or a verified locked/open/confirm hint
+	RelayOnly     bool               // explicit one-time online consent after a failed LAN ping
+	ProbeDeadline time.Time          // optional shared budget for discovery and the pinned ping only
 	BeforeRead    func() error
 	Waiting       func() error // lightweight local check only while a verified Android prompt is pending
 	Stage         func(name string, size int64, r io.Reader) error

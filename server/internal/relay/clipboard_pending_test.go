@@ -47,6 +47,41 @@ type clipboardDeadline struct {
 
 func (c clipboardDeadline) Deadline() (time.Time, bool) { return c.at, true }
 
+func TestDev22ClipboardHintLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := relay.NewHub()
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+		defer cancel()
+		if _, err := h.RegisterClipboardRequest(ctx, "req", "pc", "phone", true); err != nil {
+			t.Fatal(err)
+		}
+		hints := h.ObserveClipboardPrompt("req")
+		for i := 0; i < 20; i++ {
+			// Exercise a busy writer without consuming its pending hints.
+			hint := []string{"open", "locked"}[i%2]
+			if left, ok := h.CheckClipboardPrompt("req", "pc", "phone", hint); !ok || left != time.Duration(40-i)*time.Second {
+				t.Fatal("lease changed", i, left)
+			}
+			time.Sleep(time.Second)
+		}
+		var last string
+		for len(hints) != 0 {
+			last = <-hints
+		}
+		if last != "locked" {
+			t.Fatal("latest hint lost", last)
+		}
+		// 20s ends the phone's decision window, not an already-authorized reply.
+		if left, ok := h.CheckClipboardPrompt("req", "pc", "phone", ""); !ok || left != 20*time.Second {
+			t.Fatal(left)
+		}
+		time.Sleep(20 * time.Second)
+		if _, ok := h.CheckClipboardPrompt("req", "pc", "phone", "confirm"); ok || len(hints) != 0 || h.DeliverClipboardReply("req", "phone", "pc", relay.ClipboardPullPayload{}) {
+			t.Fatal("expired slot revived")
+		}
+	})
+}
+
 func TestClipboardWaiterLifetime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, scenario := range []string{"cancel", "deadline"} {

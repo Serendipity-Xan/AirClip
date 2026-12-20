@@ -306,7 +306,7 @@ object AirClipClipboardSync {
         }
         fun merge(found: List<DeviceInfo>, server: Boolean) {
             val byId = devices.associateBy { it.deviceId }.toMutableMap()
-            if (server) byId.replaceAll { _, d -> d.copy(online = false) }
+            if (server) byId.replaceAll { _, d -> d.copy(online = false, publicOnline = null) }
             for (d in found) {
                 if (d.deviceId == config.deviceId) continue
                 if (pullChoice != null && (d.deviceId != pullChoice.id ||

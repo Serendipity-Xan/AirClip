@@ -45,8 +45,10 @@ void main() {
       tester.widget<DashboardPage>(dashboard).devices.single.lanReachable,
       isTrue,
     );
+    expect(tester.widget<DashboardPage>(dashboard).lastProbe, isNotNull);
     calls.clear();
     await tester.pump(const Duration(seconds: 66));
+    expect(tester.widget<DashboardPage>(dashboard).lastProbe, isNull);
     expect(calls.where((c) => c == 'routes'), hasLength(11));
     expect(calls.toSet(), {'routes', 'transferTasks'});
     await messenger.handlePlatformMessage(

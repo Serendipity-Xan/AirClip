@@ -24,7 +24,11 @@ class DashboardPage extends StatelessWidget {
     required this.onPickMedia,
     required this.onPickFiles,
     required this.onOpenPairing,
+    this.onConfigureServer,
     this.lanOutbox,
+    this.selectedCount = 0,
+    this.onContinue,
+    this.onDiscard,
   });
 
   final AirClipConfig config;
@@ -42,7 +46,11 @@ class DashboardPage extends StatelessWidget {
   final VoidCallback onPickMedia;
   final VoidCallback onPickFiles;
   final VoidCallback onOpenPairing;
+  final VoidCallback? onConfigureServer;
   final Widget? lanOutbox;
+  final int selectedCount;
+  final VoidCallback? onContinue;
+  final VoidCallback? onDiscard;
 
   @override
   Widget build(BuildContext context) {
@@ -126,6 +134,21 @@ class DashboardPage extends StatelessWidget {
 
           // 3. Primary Section: File Transfer (2 big clear cards)
           const SectionHeader(title: '发送文件'),
+          if (selectedCount > 0)
+            Row(
+              children: [
+                Expanded(child: Text('已选 $selectedCount 项')),
+                if (devices.isEmpty || !config.isConfigured)
+                  TextButton(onPressed: onOpenPairing, child: const Text('添加设备'))
+                else
+                  TextButton(onPressed: onContinue, child: const Text('继续发送')),
+                IconButton(
+                  onPressed: onDiscard,
+                  tooltip: '清除选择',
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
           Row(
             children: [
               Expanded(
@@ -212,7 +235,11 @@ class DashboardPage extends StatelessWidget {
     final String detail;
     final bool showingLanLatency;
     final mask = RoutePanel.mask(config, target?.deviceId);
-    final offline = RoutePanel.state.value['disconnect'] == true;
+    final offline = config.hasServerUrl && RoutePanel.state.value['disconnect'] == true;
+    final sample = lastProbe;
+    final serverReady = sample?.vpsReachable == true || receiverState.wsConnected;
+    final measured = !probing && target != null && sample != null &&
+        sample.devices.any((d) => d.samePullIdentity(target));
     if (!config.isConfigured) {
       statusColor = AirClipTheme.offlineAmber;
       statusLabel = '未配对';
@@ -233,49 +260,65 @@ class DashboardPage extends StatelessWidget {
       statusLabel = target == null ? '待探测' : '待确认';
       latencyText = '';
       headline = target?.name ?? '暂无设备';
-      detail = target == null ? '请探测设备或重新配对。' : '原置顶设备已移除，下次发送时请确认设备。';
-    } else if ((offline || !config.hasServerUrl) && mask & 1 == 0) {
+      detail = target == null ? '请扫码配对，或在「设置 → 本机与设备 → 设备管理」添加或恢复设备。' : '原置顶设备已移除，下次发送时请确认设备。';
+    } else if (RoutePanel.pending(target.deviceId) || mask == 0) {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
-      statusLabel = offline ? '已断开服务器' : '未配置服务器';
+      statusLabel = RoutePanel.pending(target.deviceId)
+          ? '通道待确认'
+          : offline ? '已断开服务器' : RoutePanel.restriction(config) ?? '无可用通道';
       latencyText = '';
       headline = target.name;
-      detail = '当前通道需要服务器。请启用局域网直连或连接服务器。';
+      detail = '请在「传输通道」中检查通道偏好与服务器设置。';
     } else if (mask & 1 != 0 && target.lanReachable) {
       showingLanLatency = true;
       statusColor = AirClipTheme.lanGreen;
       statusLabel = '局域网直连';
-      latencyText = target.lanLatencyMs >= 0 ? '${target.lanLatencyMs}ms' : '';
+      latencyText = measured && target.lanLatencyMs >= 0 &&
+              sample.devices.any((d) => d.deviceId == target.deviceId && d.lanReachable &&
+                  d.bestLanAddr == target.bestLanAddr && d.lanLatencyMs == target.lanLatencyMs)
+          ? '${target.lanLatencyMs}ms' : '';
       headline = target.name;
       detail = receiverState.lanAddr.isNotEmpty
           ? '本机前台监听已就绪 (${receiverState.lanAddr}) · 打开首页即可互传'
           : '局域网加密直连已就绪';
-    } else if (!offline &&
-        mask & 6 != 0 &&
-        (lastProbe?.vpsReachable == true ||
-            target.online)) {
-      showingLanLatency = false;
-      statusColor = AirClipTheme.p2pTeal;
-      statusLabel = '公网就绪';
-      latencyText = (lastProbe != null && lastProbe!.vpsLatencyMs >= 0)
-          ? '${lastProbe!.vpsLatencyMs}ms'
-          : '';
-      headline = target.name;
-      detail = '打开首页自动接收其他设备发来的文件';
-    } else if (offline || mask == 1) {
+    } else if (offline || !config.hasServerUrl || mask & 6 == 0) {
       showingLanLatency = false;
       statusColor = AirClipTheme.offlineAmber;
-      statusLabel = '仅局域网';
+      statusLabel = offline ? '已断开服务器' : '仅局域网';
       latencyText = '';
       headline = target.name;
       detail = '请让两台设备接入同一局域网后点击「探测」';
     } else {
       showingLanLatency = false;
-      statusColor = AirClipTheme.offlineAmber;
-      statusLabel = '待探测';
-      latencyText = '';
       headline = target.name;
-      detail = lastProbe?.vpsError ?? '点击「探测」刷新局域网与公网连接状态';
+      // Registration measures the server even when the selected device is offline.
+      latencyText = measured && sample.vpsReachable && sample.vpsLatencyMs >= 0
+          ? '${sample.vpsLatencyMs}ms' : '';
+      final presence = serverReady ? target.publicOnline : null;
+      final conflict = RoutePanel.row(target.deviceId)['conflict'] != null;
+      statusColor = presence == true ? AirClipTheme.p2pTeal : AirClipTheme.offlineAmber;
+      statusLabel = switch (presence) {
+        true => '公网在线',
+        false => '设备离线',
+        null when !serverReady && sample?.vpsError == '服务器不可达' => '服务器不可达',
+        null => '状态未知',
+      };
+      if (conflict) {
+        detail = '请先解决传输通道设置冲突';
+      } else if (presence == false && mask & 4 != 0) {
+        detail = '服务器可达，可公网暂存';
+      } else if (presence == false) {
+        detail = '服务器可达，设备上线后可发送';
+      } else if (presence == true) {
+        detail = mask == 4 ? '仅公网中转' : '服务器可达，设备在线';
+      } else if (serverReady) {
+        detail = '服务器可达，尚未确认设备状态';
+      } else {
+        detail = sample?.vpsError == '服务器不可达'
+            ? '无法确认设备状态，请检查网络后重新探测'
+            : sample?.vpsError ?? '点击「探测」刷新局域网与公网连接状态';
+      }
     }
 
     return FlCard(
@@ -308,13 +351,18 @@ class DashboardPage extends StatelessWidget {
                       compact: true,
                     ),
                     if (latencyText.isNotEmpty)
-                      StatusPill(
-                        label: latencyText,
-                        color: showingLanLatency
-                            ? AirClipTheme.lanGreen
-                            : AirClipTheme.relayBlue,
-                        showDot: false,
-                        compact: true,
+                      Tooltip(
+                        message: showingLanLatency
+                            ? '本机到目标设备的局域网探测耗时'
+                            : '本机向服务器注册并获取设备名单的耗时',
+                        child: StatusPill(
+                          label: latencyText,
+                          color: showingLanLatency
+                              ? AirClipTheme.lanGreen
+                              : AirClipTheme.relayBlue,
+                          showDot: false,
+                          compact: true,
+                        ),
                       ),
                   ],
                 ),
@@ -384,7 +432,7 @@ class DashboardPage extends StatelessWidget {
           ] else ...[
             if (devices.length <= 1) ...[
               const Divider(height: 24),
-              RoutePanel(config: config, peer: target),
+              RoutePanel(config: config, peer: target, onConfigureServer: onConfigureServer),
             ] else
               ExpansionTile(
                 tilePadding: EdgeInsets.zero,
@@ -394,7 +442,8 @@ class DashboardPage extends StatelessWidget {
                     ListTile(
                       title: Text('${peer.name} · ${peer.deviceId}'),
                       subtitle: Text(RoutePanel.description(config, peer.deviceId)),
-                      onTap: () => RoutePanel.edit(context, peer.deviceId, peer.name, config),
+                      onTap: () => RoutePanel.edit(context, peer.deviceId, peer.name, config,
+                          onConfigureServer: onConfigureServer),
                     ),
                 ],
               ),

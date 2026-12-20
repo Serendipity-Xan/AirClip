@@ -146,6 +146,9 @@ func (p *progressPanel) present(frame TaskbarFrame) {
 		return
 	}
 	if !p.active && !p.opened {
+		if p.isProxy() {
+			p.positionProxy()
+		}
 		procShowWindow.Call(p.handle, 7)
 	}
 	p.active = true

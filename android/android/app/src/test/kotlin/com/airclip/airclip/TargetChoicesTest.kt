@@ -93,6 +93,8 @@ class TargetChoicesTest {
         val a = DeviceInfo("A-000001", "Same", "windows", false, emptyList(), "a".repeat(64), 1L)
         val b = a.copy(deviceId = "B-000001", online = true)
         local.saveCachedDevices(listOf(a, b), cfg.connectionEpoch)
+        assertNull(local.targetChoices().resolve(a.deviceId))
+        assertTrue(local.addDevice(a.deviceId, cfg.connectionEpoch, cfg.deviceRevision, a.lanCertFp, false))
         local.saveConfig(mapOf("default_target_id" to b.deviceId))
         assertNull(local.targetChoices().pullSource())
         val chosen = requireNotNull(local.targetChoices().resolve(a.deviceId))
@@ -136,9 +138,32 @@ class TargetChoicesTest {
         }
     }
 
+    @Test fun dev20PresenceChangeCannotReplaceExplicitSelectionOrRestoreRemovedDefault() {
+        scan("A-123456")
+        val cfg = scan("B-123456")
+        val choices = prefs.targetChoices()
+        val a = requireNotNull(choices.resolve("A-123456"))
+        val b = requireNotNull(choices.resolve("B-123456"))
+        assertTrue(prefs.savePullSource(a, true))
+        val rows = prefs.getCachedDevices().map { it.copy(online = it.deviceId == a.id) }
+        prefs.saveCachedDevices(rows, cfg.connectionEpoch)
+        assertTrue(prefs.targetChoices().accepts(b))
+        assertEquals(a.id, prefs.targetChoices().defaultPullSourceId)
+        prefs.saveCachedDevices(emptyList(), cfg.connectionEpoch)
+        assertTrue(prefs.removeOfflineDevice(a.id, cfg.connectionEpoch, cfg.deviceRevision))
+        val remaining = requireNotNull(prefs.targetChoices().resolve(b.id))
+        prefs.saveCachedDevices(rows, cfg.connectionEpoch)
+        assertTrue(prefs.targetChoices().accepts(remaining))
+        assertEquals(b.id, prefs.targetChoices().pullSource()?.deviceId)
+        assertEquals("", prefs.targetChoices().defaultPullSourceId)
+        assertFalse(prefs.savePullSource(a, true))
+        assertNull(prefs.targetChoices().resolve(a.id))
+    }
+
     @Test fun dev18StaleBindingAndRevokedRouteAreRejected() {
         scan("one")
-        val c = scan("two")
+        scan("two")
+        val c = prefs.saveConfig(mapOf("server_url" to "https://example.invalid"))
         val args = mapOf("target_device_id" to "one", "epoch" to c.connectionEpoch,
             "revision" to c.deviceRevision, "lan_cert_fp" to "")
         val choices = prefs.targetChoices()
@@ -186,6 +211,120 @@ class TargetChoicesTest {
         assertEquals(fresh.lanAddrs.single(), runCheck().single().probe?.addr)
         assertEquals(listOf("one/192.168.1.10:18443", "one/192.168.1.20:18443").let { it + it }, calls)
         assertEquals("one", prefs.getRemoteDevices().single { it.lanReachable }.deviceId)
+    }
+
+    @Test fun dev24OnlyUsableHttpBasesCanEnablePublicRoutes() {
+        scan("one")
+        for (good in listOf("https://example.invalid", "http://127.0.0.1:8080/airclip/",
+            "HTTPS://[::1]:65535/reverse/proxy", "https://example.invalid:1/path%20ok")) {
+            val cfg = prefs.saveConfig(mapOf("server_url" to good))
+            assertTrue(good, cfg.hasServerUrl)
+            assertEquals(good.trimEnd('/'), cfg.normalizedServerUrl())
+            Routes.update(prefs, "one", DIRECT, "")
+        }
+        for (bad in listOf("https://", "https:///missing", "example.invalid", "https:host", "ftp://host",
+            "https://a:0", "https://a:65536", "https://a:+1", "https://a:", "https://user@host",
+            "https://@host", "https://host/path?", "https://host/path#", "http://bad host")) {
+            val cfg = prefs.saveConfig(mapOf("server_url" to bad))
+            assertEquals(bad, cfg.serverUrl)
+            assertFalse(bad, cfg.hasServerUrl)
+            assertEquals(false, cfg.toMap()["server_url_valid"])
+            assertEquals("", cfg.normalizedServerUrl())
+            assertEquals(DIRECT, cfg.configuredMask("one"))
+            assertEquals(0, cfg.allowed("one"))
+            assertTrue(runCatching { Routes.update(prefs, "one", LAN or DIRECT, "") }.isFailure)
+        }
+        val payload = requireNotNull(PairingPayload.parse("airclip://pair?url=https%3A%2F%2F&token=synthetic&target_id=one"))
+        val paired = prefs.applyPairing(payload)
+        assertEquals("https://", paired.serverUrl)
+        assertFalse(paired.effectiveVpsEnabled)
+        assertEquals(0, paired.allowed("one"))
+    }
+
+    @Test fun dev24PublicMasksRequireServerAndNeverReviveAnActiveBatchWhenBlocked() {
+        val noServer = scan("one")
+        val url = "https://example.invalid"
+        fun checkDenied() {
+            val old = prefs.loadConfig().routes
+            for (bits in 0..8) if (bits != LAN) {
+                assertTrue(runCatching { Routes.update(prefs, "one", bits, "bad") }.isFailure)
+                assertEquals(old, prefs.loadConfig().routes)
+            }
+        }
+        assertEquals(LAN, noServer.allowed("one"))
+        checkDenied()
+        prefs.saveConfig(mapOf("server_url" to url))
+        Routes.update(prefs, "one", DIRECT, "")
+        val live = prefs.loadConfig()
+        assertTrue(Routes.accept(live, "one", "dev24", 2, DIRECT))
+        assertFalse(Routes.accept(live.copy(serverUrl = ""), "one", "dev24", 2, DIRECT))
+        assertFalse(Routes.accept(live.copy(disconnected = true), "one", "dev24", 2, DIRECT))
+        val off = prefs.saveConfig(mapOf("disconnected" to true))
+        assertEquals(DIRECT, off.configuredMask("one"))
+        assertEquals(0, off.allowed("one"))
+        checkDenied()
+        assertEquals(DIRECT, prefs.saveConfig(mapOf("disconnected" to false)).allowed("one"))
+        assertEquals(0, prefs.saveConfig(mapOf("server_url" to "")).allowed("one"))
+        checkDenied()
+        assertEquals(DIRECT, prefs.saveConfig(mapOf("server_url" to url)).allowed("one"))
+    }
+
+    @Test fun dev24LegacyDefaultsAndPairMasksSurviveAddressAliasAndRestart() {
+        val storage = store()
+        val local = AirClipPrefs(storage)
+        val payload = requireNotNull(PairingPayload.parse("airclip://pair?token=group&target_id=desk"))
+        local.applyPairing(payload)
+        local.saveConfig(mapOf("allow_lan" to false))
+        assertEquals(0, local.applyPairing(payload).allowed("desk"))
+        val legacy = """{"desk":{"mask":3,"edit":2}}"""
+        storage.edit().putString("pair_routes", legacy).commit()
+        val row = requireNotNull(local.loadConfig().routes["desk"])
+        assertEquals(DIRECT, row.edit)
+        val conflict = row.copy(conflict = RoutePolicy(7, 0, 1, 1, "desk"))
+        local.saveRoutes(mapOf("desk" to conflict))
+        assertTrue(local.editDevice("desk", "本机别名", true))
+        val address = "10.0.0.2:18443"
+        Routes.update(local, "desk", null, address)
+        val reopened = AirClipPrefs(storage)
+        assertEquals(conflict.copy(address = address), reopened.loadConfig().routes["desk"])
+        assertEquals(0, reopened.loadConfig().allowed("desk"))
+        assertEquals(DIRECT, reopened.saveConfig(mapOf("server_url" to "https://example.invalid")).allowed("desk"))
+        assertEquals(DIRECT or RELAY, reopened.loadConfig().configuredMask("other"))
+    }
+
+    @Test fun dev24SaveBindsGroupPolicyAddressAndCertificateButNotPresence() {
+        scan("one")
+        val cfg = scan("two")
+        fun binding(): String {
+            val choices = prefs.targetChoices()
+            return Routes.binding(choices.config, "one", requireNotNull(choices.resolve("one")).fingerprint)
+        }
+        fun reject(stale: String?) {
+            val before = prefs.loadConfig().routes
+            assertTrue(runCatching { Routes.updateBound(prefs, "one", stale, LAN, "bad") }.isFailure)
+            assertEquals(before, prefs.loadConfig().routes)
+        }
+        val first = binding()
+        val rows = prefs.getCachedDevices().reversed().map { it.copy(online = true) }
+        prefs.saveCachedDevices(rows, cfg.connectionEpoch)
+        Routes.updateBound(prefs, "one", first, null, "10.0.0.2:18443")
+        assertNull(prefs.loadConfig().routes["one"]?.policy)
+        reject(null)
+        reject(first)
+        val beforePolicy = binding()
+        Routes.update(prefs, "one", LAN, "10.0.0.2:18443")
+        reject(beforePolicy)
+        val beforeCert = binding()
+        prefs.saveCachedDevices(rows.map { it.copy(lanCertFp = "f".repeat(64)) }, cfg.connectionEpoch)
+        reject(beforeCert)
+        val beforeServer = binding()
+        prefs.saveConfig(mapOf("server_url" to "https://example.invalid"))
+        prefs.saveConfig(mapOf("server_url" to ""))
+        reject(beforeServer)
+        val beforeGroup = binding()
+        scan("one", "other")
+        reject(beforeGroup)
+        assertTrue(prefs.loadConfig().routes.isEmpty())
     }
 
     // Self-contained synthetic SharedPreferences; no Android storage or clipboard.

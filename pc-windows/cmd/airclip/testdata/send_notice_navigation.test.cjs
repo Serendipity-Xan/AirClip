@@ -10,7 +10,7 @@ const item = (Batch, Name, extra = {}) => ({Batch, Name, ID:Batch + ':0', Sendin
   At:'2026-12-10T10:15:00Z', Size:100, Bytes:30, Route:'lan', State:'running', ...extra});
 const notice = fields => ({SendNotice:{Group:5, ...fields}});
 function fixture(extra = {}) {
-  const calls = [], nodes = new Map();
+  const calls = [], nodes = new Map(), frames = [];
   const get = key => {
     if (key === '#drop') return null;
     if (!nodes.has(key)) nodes.set(key, {
@@ -29,12 +29,15 @@ function fixture(extra = {}) {
       if (q.action === 'history') return {list:structuredClone(history),version:snapshot.version};
     }},
     ResizeObserver:class {observe(){}}, matchMedia:()=>({}),
+    requestAnimationFrame:fn => frames.push(fn), setTimeout:fn => fn(),
   };
   // Run actual poll, render, selection and action logic, not a reimplemented filter.
   const ui = vm.runInNewContext(source.slice(0,source.lastIndexOf('\npoll();')) + `
     ({poll,action,selection:()=>batchSelection.size + itemSelection.size, controls:()=>liveRows.length})`, sandbox);
   const html = () => get('section').innerHTML + get('#body').innerHTML;
   return {...ui, snapshot, calls, html, dialog:get('dialog'),
+    startup(){ get('html').dataset = {startup:'native'}; },
+    paint(){ return frames.shift()(); },
     records(rows) { history = rows; snapshot.version++; },
     async open(page = '') {snapshot.page = page; await ui.poll(); return html();},
     readOnly() {
@@ -99,6 +102,24 @@ test('waiting, draft and failed cards use exact IDs, never DisplayID or action c
     assert.match(await ui.open(notice(target)),/已失效/);
     ui.readOnly();
   }
+});
+
+test('taskbar shows live before decrypting history, cold or already open', async () => {
+  const ui = fixture({tasks:[item('a','in-progress')]});
+  ui.startup();
+  ui.records([item('old','saved')]);
+  assert.match(await ui.open('live'), /in-progress/);
+  assert.equal(ui.calls.includes('history'), false);
+  assert.ok(ui.calls.includes('focus'));
+  ui.snapshot.page = '';
+  await ui.paint();
+  assert.ok(ui.calls.indexOf('history') > ui.calls.indexOf('firstFrame'));
+  ui.records([item('old','revised')]);
+  ui.calls.length = 0;
+  await ui.open('live');
+  assert.equal(ui.calls.includes('history'), false);
+  assert.match(await ui.open(notice({Batch:'old'})), /revised/);
+  ui.readOnly();
 });
 
 test('sequential clicks, wrong group, group change and taskbar reset', async () => {

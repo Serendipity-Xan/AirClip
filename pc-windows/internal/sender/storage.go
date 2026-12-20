@@ -15,12 +15,15 @@ import (
 	"time"
 
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/directhttp"
 	"airclip/pc-windows/internal/protocol"
 )
 
 const permitHeader = "X-AirClip-Permit"
 
 var (
+	ErrOnlinePeerOffline  = errors.New("设备已离线，该项未发送，请重新发送")
+	ErrOnlineUnavailable  = errors.New("未获得在线中转许可，该项未发送")
 	ErrStorageDenied      = errors.New("本次公网暂存授权已失效，请检查设备和通道设置后重新选择")
 	ErrStorageUnavailable = errors.New("服务器未授权公网暂存或不支持此功能，未上传该项内容")
 	permitPattern         = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -39,6 +42,12 @@ type storageGrant struct {
 	usedPermits                   sync.Map // SHA-256 fingerprints, scoped to this batch
 	current                       func() config.Config
 	transport                     http.RoundTripper
+	beforeBatch                   func(context.Context) error
+	beforeUpload                  func(context.Context, bool) (bool, error)
+	firstBody                     sync.Once
+	bodyEvent                     func()
+	trace                         func(stage, source string, start time.Time, err error)
+	permitFailure                 func(int) // optional, before any payload for this ordinal
 }
 
 // NewStorageSender is for a single explicit user choice to allow storage for
@@ -130,14 +139,16 @@ func (g *storageGrant) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if req.Body != nil && req.Body != http.NoBody {
 		req = req.WithContext(req.Context())
-		req.Body = storageBody{req.Body, g}
+		payload := req.Method == http.MethodPut || strings.HasSuffix(req.URL.Path, "/relay/push")
+		req.Body = storageBody{req.Body, g, payload}
 	}
 	return g.transport.RoundTrip(req)
 }
 
 type storageBody struct {
 	io.ReadCloser
-	grant *storageGrant
+	grant   *storageGrant
+	payload bool
 }
 
 func (b storageBody) Read(p []byte) (int, error) {
@@ -145,6 +156,9 @@ func (b storageBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 && !b.grant.live(b.grant.current()) {
 		return 0, ErrStorageDenied
+	}
+	if n > 0 && b.payload && b.grant.bodyEvent != nil {
+		b.grant.firstBody.Do(b.grant.bodyEvent)
 	}
 	return n, err
 }
@@ -156,27 +170,61 @@ func (s *Sender) pushStorage(ctx context.Context, cfg config.Config, target prot
 		if !s.storage.valid(cfg, target, item.batchID) {
 			return PushResult{}, ErrStorageDenied
 		}
-		permit, err := s.authorizeStorage(ctx, cfg, target, item)
-		if err != nil {
-			return PushResult{}, err
+		onlineOnly := s.storage.onlineOnly
+		permit, err := item.permit, item.permitErr
+		for {
+			if permit == "" && err == nil {
+				permit, err = s.authorizeStorage(ctx, cfg, target, item, onlineOnly)
+			}
+			if err != nil {
+				if report := s.storage.permitFailure; report != nil {
+					report(item.batchIndex)
+					if onlineOnly && errors.Is(err, ErrStorageUnavailable) {
+						return PushResult{}, ErrOnlineUnavailable
+					}
+				}
+				return PushResult{}, err
+			}
+			if err := item.task.Wait(ctx); err != nil {
+				return PushResult{}, err
+			}
+			if check := s.storage.beforeUpload; check != nil {
+				online, err := check(ctx, onlineOnly)
+				if err != nil {
+					s.storage.permitFailure(item.batchIndex)
+					return PushResult{}, err
+				}
+				// Discard an unused storage permit when the original peer wakes.
+				// Narrow this item once, before opening any body or starting controls.
+				if online && !onlineOnly {
+					onlineOnly = true
+					permit = ""
+					continue
+				}
+			}
+			if !s.storage.valid(s.getConfig(), target, item.batchID) {
+				if report := s.storage.permitFailure; report != nil {
+					report(item.batchIndex)
+				}
+				return PushResult{}, ErrStorageDenied
+			}
+			item.permit, item.onlineOnly = permit, onlineOnly
+			break
 		}
-		if err := item.task.Wait(ctx); err != nil {
-			return PushResult{}, err
-		}
-		if !s.storage.valid(s.getConfig(), target, item.batchID) {
-			return PushResult{}, ErrStorageDenied
-		}
-		item.permit = permit
 		stop := item.task.Sync(ctx, s.relayClient, strings.TrimRight(cfg.ServerURL, "/")+"/api/v1/relay/control", cfg.Token)
 		defer stop()
 		var res PushResult
+		started := time.Now()
 		if s.storage.onlineRelay.Load() && target.Online && item.kind != protocol.KindText && item.size > 0 && item.openRange != nil {
 			u := relayUpload{sender: s, cfg: cfg, target: target, item: item, workers: NormalizeRelayMaxThreads(workers), count: (item.size-1)/MultipartChunkSize + 1}
 			res, err = u.runAuthorized(ctx)
 		} else {
 			res, err = s.pushRelayLegacy(ctx, cfg, target, item, workers)
 		}
-		if s.storage.onlineOnly && err == nil && res.Mode != protocol.ModeStream {
+		if err != nil && s.storage.trace != nil {
+			s.storage.trace("upload", "relay", started, err)
+		}
+		if onlineOnly && err == nil && res.Mode != protocol.ModeStream {
 			// A contradictory reply after submission is never a normal success
 			// or permission to try another upload.
 			return PushResult{}, ErrDeliveryUnconfirmed
@@ -191,7 +239,31 @@ func (s *Sender) pushStorage(ctx context.Context, cfg config.Config, target prot
 	return res, err
 }
 
-func (s *Sender) authorizeStorage(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem) (string, error) {
+// An init response may arrive after a pause, disconnect or roster change.
+// The server may already have consumed this permit. Do not re-authorize,
+// downgrade a route or resend anything from this point on.
+func (s *Sender) checkNegotiatedRelay(ctx context.Context, item uploadItem) error {
+	g := s.storage
+	if g == nil {
+		return nil
+	}
+	if err := item.task.Wait(ctx); err != nil {
+		return err
+	}
+	if g.beforeUpload == nil {
+		return nil
+	}
+	online, err := g.beforeUpload(ctx, item.onlineOnly)
+	if err == nil && online != item.onlineOnly {
+		err = ErrStorageDenied
+	}
+	if err != nil {
+		g.permitFailure(item.batchIndex)
+	}
+	return err
+}
+
+func (s *Sender) authorizeStorage(ctx context.Context, cfg config.Config, target protocol.DeviceInfo, item uploadItem, onlineOnly bool) (_ string, resultErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.ServerURL, "/")+"/api/v1/relay/authorize", nil)
@@ -199,12 +271,18 @@ func (s *Sender) authorizeStorage(ctx context.Context, cfg config.Config, target
 		return "", ErrStorageDenied
 	}
 	applyAirClipHeaders(req.Header, cfg, target, item)
-	if s.storage.onlineOnly {
+	if onlineOnly {
 		req.Header.Set("X-AirClip-Storage", "online")
 	} else {
 		req.Header.Set("X-AirClip-Storage", "allow")
 	}
-	resp, err := s.relayClient.Do(req)
+	var resp *http.Response
+	if trace := s.storage.trace; trace != nil {
+		start := time.Now()
+		trace("permit", "start", start, nil)
+		defer func() { trace("permit", directhttp.Outcome(resp, err), start, resultErr) }()
+	}
+	resp, err = s.relayClient.Do(req)
 	if err != nil {
 		if errors.Is(err, ErrStorageDenied) {
 			return "", ErrStorageDenied
@@ -216,6 +294,12 @@ func (s *Sender) authorizeStorage(ctx context.Context, cfg config.Config, target
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if onlineOnly && s.storage.beforeUpload != nil && resp.StatusCode == http.StatusConflict {
+			var api *APIError
+			if errors.As(parseAPIError(resp), &api) && api.Code == "TARGET_OFFLINE" {
+				return "", ErrOnlinePeerOffline
+			}
+		}
 		return "", ErrStorageUnavailable
 	}
 	const limit = 4096
@@ -223,7 +307,7 @@ func (s *Sender) authorizeStorage(ctx context.Context, cfg config.Config, target
 	if err != nil || len(body) > limit || !json.Valid(body) {
 		return "", ErrStorageUnavailable
 	}
-	permit := storageDecision(body, "permit", s.storage.onlineOnly)
+	permit := storageDecision(body, "permit", onlineOnly)
 	if !permitPattern.MatchString(permit) {
 		return "", ErrStorageUnavailable
 	}

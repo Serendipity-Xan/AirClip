@@ -48,6 +48,19 @@ type Status struct {
 	OnlinePeers int
 	Devices     []protocol.DeviceInfo
 	LastError   string
+
+	// A reconnect is asynchronous. A previously published list must never
+	// be interpreted as a discovery in the next device group.
+	deviceGeneration uint64
+	deviceServer     string
+	deviceGroup      string
+}
+
+func (s Status) ForDeviceGroup(c config.Config) Status {
+	if s.deviceServer != "" && (s.deviceGeneration != c.GroupGeneration || s.deviceServer != c.ServerURL || c.Disconnect || s.deviceGroup != c.WindowsGroupKey()) {
+		return Status{}
+	}
+	return s
 }
 
 // Options configures the VPS WebSocket & Relay client.
@@ -455,7 +468,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 					return
 				}
 				lastAddrs = append([]string(nil), curr...)
-				c.logf("updated LAN addrs to server: %v", curr)
+				c.logf("updated LAN addresses count=%d", len(curr))
 			}
 		}
 	})
@@ -488,7 +501,7 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			}
 			if msg.Type == "welcome" || connected && msg.Type == "devices_updated" {
 				connected = true
-				c.publishDevices(cfg.DeviceID, msg.Devices)
+				c.publishDeviceList(cfg, msg.Devices)
 			}
 			if connected && c.allowRelay != nil && (msg.Type == "welcome" || msg.Type == "incoming_transfer" || msg.Type == "relay_committed") {
 				c.sessionMessage(cfg, payload)
@@ -506,17 +519,20 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 			continue
 		}
 
+		if msg.Type == "welcome" || msg.Type == "devices_updated" {
+			markRosterPresence(payload, msg.Devices)
+		}
 		switch msg.Type {
 		case "welcome":
 			connected = true
-			c.publishDevices(cfg.DeviceID, msg.Devices)
+			c.publishDeviceList(cfg, msg.Devices)
 			if len(msg.PendingItems) > 0 {
 				items := append([]protocol.TransferMeta(nil), msg.PendingItems...)
 				c.wg.Go(func() { c.drainPendingItems(ctx, cfg, items) })
 			}
 
 		case "devices_updated":
-			c.publishDevices(cfg.DeviceID, msg.Devices)
+			c.publishDeviceList(cfg, msg.Devices)
 
 		case "incoming_transfer":
 			if msg.Transfer != nil {
@@ -551,12 +567,35 @@ func (c *Client) runSession(clientCtx, ctx context.Context, cfg config.Config) (
 	}
 }
 
+// The protocol's bool defaults to false for omitted/null fields. Preserve the
+// distinction for display without changing the transport or routing model.
+func markRosterPresence(payload []byte, devices []protocol.DeviceInfo) {
+	var msg struct {
+		Devices []struct {
+			Online *bool `json:"online"`
+		} `json:"devices"`
+	}
+	if len(devices) == 0 || json.Unmarshal(payload, &msg) != nil || len(msg.Devices) != len(devices) {
+		return
+	}
+	for i, d := range msg.Devices {
+		devices[i].PublicKnown = d.Online != nil
+	}
+}
+
 func (c *Client) publishDevices(selfID string, devices []protocol.DeviceInfo) {
+	c.publishDeviceList(config.Config{DeviceID: selfID}, devices)
+}
+
+func (c *Client) publishDeviceList(cfg config.Config, devices []protocol.DeviceInfo) {
 	c.setStatus(Status{
-		Configured:  true,
-		Connected:   true,
-		OnlinePeers: countOnlinePeers(devices, selfID),
-		Devices:     devices,
+		Configured:       true,
+		Connected:        true,
+		OnlinePeers:      countOnlinePeers(devices, cfg.DeviceID),
+		Devices:          devices,
+		deviceGeneration: cfg.GroupGeneration,
+		deviceServer:     cfg.ServerURL,
+		deviceGroup:      cfg.WindowsGroupKey(),
 	})
 }
 
@@ -893,7 +932,9 @@ func (c *Client) answerDirect(clientCtx context.Context, cfg config.Config, msg 
 			}
 			getConfig = c.opts.Store.Network
 		}
-		err := p2p.HandleOffer(clientCtx, p2p.OfferOptions{
+		// HandleOffer emits a redacted terminal event. Transport errors can
+		// include paths, addresses or private WebSocket details.
+		_ = p2p.HandleOffer(clientCtx, p2p.OfferOptions{
 			Store:            c.opts.Store,
 			GetConfig:        getConfig,
 			SessionID:        sessionID,
@@ -921,8 +962,5 @@ func (c *Client) answerDirect(clientCtx context.Context, cfg config.Config, msg 
 			PunchTimeout:    c.opts.P2PPunchTimeout,
 			Logf:            c.opts.Logf,
 		})
-		if err != nil && clientCtx.Err() == nil {
-			c.logf("p2p responder session %s ended: %v", sessionID, err)
-		}
 	}()
 }

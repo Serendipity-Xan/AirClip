@@ -109,7 +109,7 @@ func coldNoticeDetail(root, key string) string {
 	if !ok {
 		return ""
 	}
-	rows, _ := openHistory(root).snapshot()
+	rows, _ := openHistoryWithDays(root, c.CacheRetentionDays).snapshot()
 	var out strings.Builder
 	for _, r := range l.Refs {
 		if r.Batch == "" {

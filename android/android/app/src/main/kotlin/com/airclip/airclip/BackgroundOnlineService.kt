@@ -95,10 +95,7 @@ class BackgroundOnlineService : Service() {
         private fun enabled(ctx: Context) = prefs(ctx).getBoolean("enabled", false)
         private fun paired(ctx: Context): Boolean = synchronized(Routes) {
             val store = AirClipPrefs(ctx)
-            val cfg = store.loadConfig()
-            cfg.isConfigured && store.getCachedDevices().any {
-                it.deviceId.isNotBlank() && it.deviceId != cfg.deviceId && !store.isRemoved(it.deviceId)
-            }
+            store.getRemoteDevices().isNotEmpty()
         }
 
         private fun notificationsAllowed(ctx: Context): Boolean {

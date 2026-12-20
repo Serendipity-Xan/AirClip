@@ -91,12 +91,32 @@ test('device action binds the original peer without another picker or changes to
   }
 });
 
+test('Dev21 phone consent progress requires a matching live request and remains cancellable', async () => {
+  const f = fixture([phone]);
+  await f.open();
+  const ID = f.ticket();
+  f.snapshot.phonePull = {ID:ID - 1, Progress:'等待手机同意，请查看手机弹框'};
+  await f.poll();
+  assert.doesNotMatch(f.home(), /等待手机同意/);
+  f.snapshot.phonePull = {ID, Progress:'拉取请求已发出'};
+  await f.poll();
+  assert.match(f.home(), /拉取请求已发出/);
+  f.snapshot.phonePull.Progress = '等待手机同意，请查看手机弹框';
+  await f.poll();
+  assert.match(f.home(), /等待手机同意/);
+  assert.equal(f.ticket(), ID);
+  await f.action('cancelPhone');
+  assert.equal(f.calls.at(-1).version, ID);
+});
+
 test('WAN permission belongs to one eligible Android source and starts unchecked on every change', async () => {
   for (const id of ['phone','pad']) {
     const f = fixture([phone, peer('pad', 'android'), pc, mac]);
     await f.open();
     assert.equal(f.nodes['#wanPull'], undefined);
     await f.choose(id);
+    assert.match(f.dialog.html, /弹框中同意[\s\S]*打开手机 AirClip 确认/);
+    assert.doesNotMatch(f.dialog.html, /通知/);
     assert.equal(f.nodes['#wanPull'].checked, false);
     f.nodes['#wanPull'].checked = true;
     await f.send();

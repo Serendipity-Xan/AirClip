@@ -12,6 +12,9 @@ type PeerState struct {
 	Version     uint64 `json:"version"`
 	LastRemoval uint64 `json:"last_removal,omitempty"`
 	Removed     bool   `json:"removed,omitempty"`
+	Added       bool   `json:"added,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Platform    string `json:"platform,omitempty"`
 }
 
 func (c Config) WindowsPeerVersion(id string) uint64 {
@@ -44,7 +47,7 @@ func (c *Config) updatePeerVersions(old Config) {
 		}
 	}
 	for id, state := range c.WindowsPeers {
-		if state.Removed != old.WindowsRemoved(id) {
+		if state.Removed != old.WindowsRemoved(id) || state.Added != old.WindowsPeers[id].Added {
 			changed[id] = true
 		}
 	}
@@ -79,7 +82,8 @@ func (c *Config) RemoveWindowsPeer(id string) {
 		c.WindowsPeers = make(map[string]PeerState)
 	}
 	state := c.WindowsPeers[id]
-	state.Removed = true
+	state.Removed, state.Added = true, false
+	state.Name, state.Platform = "", ""
 	c.WindowsPeers[id] = state
 	delete(c.Aliases, id)
 	delete(c.Pinned, id)

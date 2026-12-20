@@ -193,6 +193,10 @@ func discoverAt(ctx context.Context, token string, deadline time.Time, targets [
 		}
 		lanAddr := net.JoinHostPort(remoteIP, strconv.Itoa(reply.LANPort))
 		mergeDiscoveryReply(peersByID, reply, lanAddr, time.Now().Unix())
+		// Include retry time, but never the rest of the receive window.
+		if peer := peersByID[reply.DeviceID]; peer != nil && peer.LANDiscovery == 0 {
+			peer.LANDiscovery = time.Since(now)
+		}
 	}
 
 	return peersByID
