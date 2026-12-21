@@ -340,8 +340,16 @@ func (a *engine) control(req command) {
 	}
 	a.taskMu.Lock()
 	jobs := make(map[string]*transfer.Task)
+	var batch string
 	for _, id := range ids {
 		if row := a.active[id]; row != nil {
+			// Multiple explicit selections are sent as separate commands. Never
+			// apply one whole-batch operation to unrelated local instances.
+			if batch != "" && batch != row.batch {
+				a.taskMu.Unlock()
+				return
+			}
+			batch = row.batch
 			if row.committed || row.duplicate {
 				continue
 			}
@@ -396,11 +404,18 @@ func (a *engine) rejected(req command, peer, msg string) {
 		a.notice("error", msg)
 		return
 	}
+	// A rejected multi-file request has no sender batch yet. Give just this
+	// selection an opaque local handle, never derived from the paths.
+	var paths []string
 	for _, path := range req.Paths {
 		if filepath.IsAbs(path) {
-			a.emitTransfer(transferID(), &tracking{target: req.Target, kind: protocol.KindFile, path: path, failure: msg},
-				transfer.View{Sending: true, State: transfer.Failed, Name: filepath.Base(path), Peer: peer, Size: -1})
+			paths = append(paths, path)
 		}
+	}
+	batch := transferID()
+	for i, path := range paths {
+		a.emitTransfer(transferID(), &tracking{target: req.Target, kind: protocol.KindFile, path: path, failure: msg, batch: batch},
+			transfer.View{Sending: true, State: transfer.Failed, Name: filepath.Base(path), Peer: peer, Size: -1, Index: i, Total: len(paths)})
 	}
 	a.notice("error", msg)
 }

@@ -10,6 +10,10 @@ struct Record: Codable {
     // Optional so history written by earlier previews still decodes.
     let bytes: Int64?
     let route: String?
+    // The helper salts the local batch handle per process, peer, direction and
+    // group generation. Never infer a batch from filenames, peers or dates.
+    let batch: String?
+    let index, total: Int?
     var clipboardFailed, clipboardPreserved, unconfirmed, partial, saveFailed: Bool?
     var state, note: String
 
@@ -25,10 +29,31 @@ struct Record: Codable {
         sending = e.direction == "send"
         size = e.size ?? 0
         bytes = e.done
+        if let key = e.batch, !key.isEmpty, let count = e.total, count > 1,
+           let position = e.index, (0..<count).contains(position) {
+            batch = key
+            index = position
+            total = count
+        } else {
+            batch = nil
+            index = nil
+            total = nil
+        }
         unconfirmed = e.unconfirmed
         route = e.route == "" ? nil : e.route
         state = e.phase ?? "failed"
         note = e.message ?? ""
+    }
+
+    struct BatchKey: Hashable {
+        let handle, group, target: String
+        let sending: Bool
+        let total: Int
+    }
+
+    var batchKey: BatchKey? {
+        guard let batch, !batch.isEmpty, let total, total > 1, let index, (0..<total).contains(index) else { return nil }
+        return BatchKey(handle: batch, group: group, target: target, sending: sending, total: total)
     }
 
     func canRetry(group: String) -> Bool {
@@ -150,7 +175,7 @@ struct Journal {
             if phase == "queued" && current.phase != "queued" { return nil }
             if let target = current.target, let next = event.target, target != next { return nil }
             if let direction = current.direction, let next = event.direction, direction != next { return nil }
-            if current.direction == "receive", current.batch != event.batch || current.index != event.index { return nil }
+            if current.batch != event.batch || current.index != event.index || current.total != event.total { return nil }
         }
         switch phase {
         case "queued", "stored", "running", "paused":
@@ -328,24 +353,70 @@ struct Journal {
         save()
     }
 
-    mutating func clear(ifUnchanged expected: UInt64) -> Bool {
-        guard revision == expected else { return false }
-        // Batch progress and pending writes for live tasks survive this clear.
-        records.removeAll()
-        recentText.removeAll()
-        save()
+    enum Scope: String { case one, batch, sent, received, failed, all }
+
+    struct Review {
+        let revision: UInt64
+        let ids: Set<String>
+        let title: String
+    }
+
+    // Resolve an opaque anchor natively. An absent/stale anchor must never
+    // broaden a row or batch operation to the current tab or entire history.
+    func review(_ scope: Scope, id: String = "") -> Review? {
+        let matches: [Record], title: String
+        switch scope {
+        case .one, .batch:
+            guard !id.isEmpty, let anchor = records.first(where: { $0.id == id }) else { return nil }
+            let direction = anchor.sending ? "发送" : "接收"
+            if scope == .one {
+                matches = [anchor]
+                title = "单条\(direction)记录「\(anchor.name)」"
+            } else {
+                guard let key = anchor.batchKey else { return nil }
+                matches = records.filter { $0.batchKey == key }
+                title = "「\(anchor.name)」所在\(direction)批次的现有记录"
+            }
+        case .sent, .received, .failed, .all:
+            guard id.isEmpty else { return nil }
+            switch scope {
+            case .sent: matches = records.filter(\.sending); title = "发送记录（含失败和取消）"
+            case .received: matches = records.filter { !$0.sending }; title = "接收记录（含失败和取消）"
+            case .failed: matches = records.filter { $0.state == "failed" }; title = "失败记录（收发双向）"
+            default: matches = records; title = "全部收发记录"
+            }
+        }
+        guard !matches.isEmpty, Set(records.map(\.id)).count == records.count else { return nil }
+        return Review(revision: revision, ids: Set(matches.map(\.id)), title: title)
+    }
+
+    // Serialize the reviewed index after any pending saves. Don't surrender
+    // retry/text data or report success if the local index cannot be replaced.
+    mutating func clear(_ review: Review, retrying: Set<String>) throws -> Bool {
+        guard revision == review.revision, review.ids.isDisjoint(with: retrying) else { return false }
+        let kept = records.filter { !review.ids.contains($0.id) }
+        guard records.count - kept.count == review.ids.count else { return false }
+        try queue.sync { try Self.write(kept, to: file) }
+        records = kept
+        for id in review.ids { recentText.removeValue(forKey: id) }
+        // Live tasks, progress slots, replay guards and pending delivery survive.
+        revision &+= 1
         return true
     }
 
     func text(_ id: String) -> String? { recentText[id] }
 
+    private static func write(_ records: [Record], to file: URL?) throws {
+        guard let file else { throw CocoaError(.fileNoSuchFile) }
+        try JSONEncoder().encode(records).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
     private mutating func save() {
         revision &+= 1
         queue.async { [records, file, onFailure] in
             do {
-                guard let file = file else { throw CocoaError(.fileNoSuchFile) }
-                try JSONEncoder().encode(records).write(to: file, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                try Self.write(records, to: file)
             } catch {
                 DispatchQueue.main.async { onFailure?() }
             }
@@ -355,7 +426,17 @@ struct Journal {
     func flush() { queue.sync {} }
 
     func rows(group: String) -> [Command] {
-        records.map { $0.row(group: group, canCopyText: recentText[$0.id] != nil) }
+        var anchors: [Record.BatchKey: String] = [:]
+        return records.map { record in
+            var row = record.row(group: group, canCopyText: recentText[record.id] != nil)
+            if let key = record.batchKey {
+                if anchors[key] == nil { anchors[key] = record.id }
+                row["Batch"] = anchors[key]
+                row["Index"] = record.index
+                row["Total"] = record.total
+            }
+            return row
+        }
     }
 
     private static func taskRow(_ e: CoreEvent, id: String, done: Bool) -> Command {
@@ -404,6 +485,11 @@ struct Journal {
             let whole: Bool
         }
         guard let selection = try? JSONDecoder().decode(Selection.self, from: Data(value.utf8)) else { return nil }
+        // A bulk command represents one batch, never a union of batches.
+        let tasks = selection.ids.compactMap { active[$0] }
+        guard let first = tasks.first, tasks.allSatisfy({
+            ($0.batch ?? $0.id) == (first.batch ?? first.id) && $0.direction == first.direction && $0.target == first.target
+        }) else { return nil }
         let ids = Set(selection.ids.filter { allowed($0, whole: selection.whole) })
         guard !ids.isEmpty else { return nil }
         return ["op": op, "ids": ids.sorted(), "whole": selection.whole]

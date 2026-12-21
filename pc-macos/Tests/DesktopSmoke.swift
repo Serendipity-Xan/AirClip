@@ -188,7 +188,7 @@ struct DesktopSmoke {
         guard let window = d.window, let sheet = window.attachedSheet else { preconditionFailure("Missing history sheet") }
         try feed(["event": "transfer", "phase": "failed", "id": "late", "direction": "send", "name": "late.bin"])
         window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
-        try await wait("Stale clear refused") { window.attachedSheet == nil && d.message.contains("未清空") && !d.rendering }
+        try await wait("Stale clear refused") { window.attachedSheet == nil && d.message.contains("未清除") && !d.rendering }
         d.journal.flush()
         let restored = Journal(folder: folder)
         precondition(restored.records.count == 4 && restored.records[1].clipboardPreserved == true)
@@ -206,7 +206,8 @@ struct DesktopSmoke {
         d.handle(try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: start)), board: partialBoard)
         try feed(["event": "transfer", "phase": "success", "id": "partial", "direction": "receive",
                   "batch": "gap", "index": 0, "total": 2, "kind": "file", "path": file.path, "awaitDelivery": true])
-        precondition(d.journal.clear(ifUnchanged: d.journal.revision))
+        let cleared = try d.journal.clear(d.journal.review(.all)!, retrying: [])
+        precondition(cleared)
         let fields: Command = ["event": "publish", "ids": ["partial"], "kind": "files", "paths": [file.path], "partial": true]
         let publish = try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: fields))
         d.handle(publish, board: partialBoard)

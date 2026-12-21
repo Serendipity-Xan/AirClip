@@ -302,12 +302,6 @@ extension AppDelegate {
 
     func recordAction(_ op: String, _ id: String, board: NSPasteboard = .general) {
         guard let row = journal.records.first(where: { $0.id == id }) else { return }
-        if op == "dismiss" {
-            guard !retrying.contains(id), row.state == "failed" else { return }
-            journal.removeFailure(id)
-            render()
-            return
-        }
         if op == "retry" && (state == nil || retrying.contains(id) || !row.canRetry(group: devices.group)) { return }
         if op == "copy", let text = journal.text(id) {
             let ok = Clipboard.publish(kind: "text", paths: [], text: text, board: board)
@@ -332,8 +326,10 @@ extension AppDelegate {
                 : "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
             panel.addButton(withTitle: "取消")
             panel.addButton(withTitle: "重新发送")
+            let epoch = core.groupEpoch
             panel.beginSheetModal(for: window) { [weak self] result in
                 guard result == .alertSecondButtonReturn, let self = self, self.state != nil,
+                      self.core.groupEpoch == epoch,
                       self.journal.records.contains(where: { $0.id == id && $0.canRetry(group: self.devices.group) }) else { return }
                 let current = try? FileManager.default.attributesOfItem(atPath: row.path)
                 guard current?[.type] as? FileAttributeType == type else {
@@ -351,21 +347,30 @@ extension AppDelegate {
         }
     }
 
-    func clearHistory() {
-        guard let window = window, window.attachedSheet == nil else { return }
-        let revision = journal.revision
+    func clearHistory(_ scope: Journal.Scope, id: String, revision: String) {
+        guard let window, window.attachedSheet == nil else { return }
+        let stale = "传输记录或重试状态已变化，未清除。请查看最新记录后重新确认。"
+        guard revision == String(journal.revision), let review = journal.review(scope, id: id),
+              review.ids.isDisjoint(with: retrying) else {
+            report(stale, error: true, notify: false)
+            return
+        }
         let panel = NSAlert()
-        panel.messageText = "清空传输记录？"
-        panel.informativeText = "仅清除已结束任务的本机记录。原文件、已接收文件、进行中的任务和服务器暂存内容都会保留。"
+        panel.messageText = "清除\(review.title)？"
+        panel.informativeText = "仅清除本机已结束的 \(review.ids.count) 条记录，包括关联的临时文本和重试入口。不会删除发送原件或接收文件，不影响进行中、暂停、排队的任务及服务器暂存内容。"
         panel.addButton(withTitle: "取消")
-        panel.addButton(withTitle: "清空记录")
+        panel.addButton(withTitle: "清除 \(review.ids.count) 条记录")
         panel.beginSheetModal(for: window) { [weak self] result in
-            guard result == .alertSecondButtonReturn, let self = self else { return }
-            guard self.journal.clear(ifUnchanged: revision) else {
-                self.report("传输记录已变化，未清空。请查看最新记录后重新确认。", error: true, notify: false)
-                return
+            guard result == .alertSecondButtonReturn, let self else { return }
+            do {
+                guard try self.journal.clear(review, retrying: self.retrying) else {
+                    self.report(stale, error: true, notify: false)
+                    return
+                }
+                self.report("已清除 \(review.ids.count) 条记录，文件已保留。")
+            } catch {
+                self.report("无法保存清理结果，请检查本机存储。", error: true, notify: false)
             }
-            self.report("已清空记录，文件已保留。")
         }
     }
 

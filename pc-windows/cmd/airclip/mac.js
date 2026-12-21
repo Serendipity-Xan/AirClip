@@ -111,6 +111,11 @@ function taskRow(group) {
     <div class="task-progress">${taskProgress(summary)}</div>
   </article>`;
 }
+// Keep the scope and native revision on the rendered button. Never resolve
+// a delayed click against a different snapshot or the newly selected tab.
+function clearButton(scope, label, id = '') {
+  return `<button class="danger" data-action="clear" data-id="${esc(id)}" data-value="${scope}" data-revision="${esc(s.historyRevision)}">${label}</button>`;
+}
 function recordRow(r, mini = false) {
   const {time, peer} = recordDetails(r, !mini);
   const channel = r.Route ? route(r.Route) : r.State === 'success' ? '未知通道' : '未连接';
@@ -123,10 +128,10 @@ function recordRow(r, mini = false) {
     (r.CanOpen ? action('reveal', '在 Finder 中显示', 'folder') : '') +
     (r.CanCopy ? action('copy', '重新复制', 'copy') : '') +
     (r.CanRetry && !mini ? action('retry', '重试') : '') +
-    (r.State === 'failed' && !mini ? action('dismiss', '移除') : '');
+    (mini ? '' : clearButton('one', '移除此条', r.ID));
   return `<article class="row record" ${!mini && highlighted === r.ID ? 'aria-current="true"' : ''}>${documentIcon(r.Name)}<div class="grow">
     <h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)}</h3><p class="cut">${peer} · ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p>
-    ${mini ? '' : `<p>${time} · ${esc(channel)} · ${result}</p>${r.Note ? `<p>${esc(r.Note)}</p>` : ''}`}</div>
+    ${mini ? '' : `<p>${time} · ${esc(channel)} · ${result}${r.Batch ? ` · 第 ${Number(r.Index) + 1} / ${Number(r.Total)} 项` : ''}</p>${r.Note ? `<p>${esc(r.Note)}</p>` : ''}`}</div>
     ${mini ? time : ''}${controls ? `<div class="actions">${controls}</div>` : ''}</article>`;
 }
 function liveTasks() {
@@ -234,10 +239,10 @@ function home() {
 function failedTasks() {
   const failed = s.records.filter(r => r.State === 'failed');
   if (!failed.length) return '';
-  return heading(`需要处理 · ${failed.length}`) + `<div class="list task-failures">${failed.map(r =>
+  return heading(`需要处理 · ${failed.length}`, clearButton('failed', `清除失败记录 (${failed.length})`)) + `<div class="list task-failures">${failed.map(r =>
     `<article class="row"><div class="grow"><h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)} · ${esc(r.Peer)}</h3>
      <p class="warn">${esc(r.Note || '传输中断')}</p><p>${bytes(r.Bytes || 0)} / ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p></div>
-     <div class="actions">${command('dismiss', r.ID, '移除')}${r.CanRetry ? command('retry', r.ID, '重试') : ''}</div></article>`).join('')}</div>`;
+     <div class="actions">${clearButton('one', '移除此条', r.ID)}${r.CanRetry ? command('retry', r.ID, '重试') : ''}</div></article>`).join('')}</div>`;
 }
 const relayConnected = () => s.ready && s.network?.connected && !s.network.disconnected;
 function inviteGroups() {
@@ -304,28 +309,55 @@ function activePanel() {
   const targets = rows.filter(g => !selected.size || selected.has(rowID(g))).flat();
   const tools = `<div class="task-tools">${detail ? btn('back', '返回批次') : ''}
     ${keys.size ? btn('all', selected.size === keys.size ? '取消全选' : '全选') + `<small>已选 ${selected.size} 项</small>` : ''}
-    ${targets.some(inTransfer) ? btn('bulkPause', '暂停') + btn('bulkResume', selected.size ? '继续' : '全部继续') : ''}
+    ${targets.some(inTransfer) ? btn('bulkPause', '暂停') + btn('bulkResume', '继续') : ''}
     ${targets.some(t => canControl(t, 'cancel')) ? btn('bulkCancel', '取消传输', '', 'danger') : ''}</div>`;
   return failures + tools + `<div id="live" class="list">${rows.map(taskRow).join('')}</div>`;
 }
-function bulkControl(op) {
-  const ids = taskRows().filter(g => selected.has(rowID(g)) || (!selected.size && op === 'resume'))
-    .flat().filter(t => canControl(t, op, !detail)).map(t => t.ID);
-  if (!ids.length) return toast(!selected.size && op !== 'resume' ? '请先选择任务' : '没有可执行该操作的任务');
-  const payload = JSON.stringify({ids, whole: !detail});
-  if (op === 'cancel') return modal('取消选中的传输？', '<p>保留发送原件和已完成的文件。</p>', 'cancel',
-    `<div class="actions">${btn('close', '继续传输')}<button class="danger" data-action="confirmBulkCancel" data-value="${esc(payload)}">取消传输</button></div>`);
+// One helper command per explicitly selected batch, even for Select All.
+// Inside details, IDs denote individual tasks and never expand to siblings.
+function sendSelections(op, selections) {
   selected.clear();
-  post(op, '', payload);
+  for (const selection of selections) post(op, '', JSON.stringify(selection));
   render();
 }
+function bulkControl(op) {
+  const rows = taskRows();
+  if (!selected.size) return toast('请先选择任务');
+  const whole = !detail;
+  const selections = rows.filter(g => selected.has(rowID(g))).map(g => ({
+    ids: g.filter(t => canControl(t, op, whole)).map(t => t.ID), whole,
+  })).filter(group => group.ids.length);
+  if (!selections.length) return toast('没有可执行该操作的任务');
+  if (op === 'cancel') {
+    const count = selections.reduce((sum, g) => sum + g.ids.length, 0);
+    return modal('取消选中的传输？', `<p>取消${whole ? '所选批次中' : ''}可取消的 ${count} 项，保留发送原件和已完成的文件。</p>`, 'cancel',
+      `<div class="actions">${btn('close', '继续传输')}<button class="danger" data-action="confirmBulkCancel" data-value="${esc(JSON.stringify(selections))}">取消传输</button></div>`);
+  }
+  sendSelections(op, selections);
+}
+function historyRows(records) {
+  const groups = new Map();
+  for (const r of records) {
+    const key = r.Batch || r.ID;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  return [...groups.values()].map(group => {
+    const first = group[0];
+    const header = first.Batch ? `<div class="row"><strong class="grow">批次 · 现有 ${group.length} 条记录</strong>${clearButton('batch', '清除此批记录', first.ID)}</div>` : '';
+    return header + group.map(r => recordRow(r)).join('');
+  }).join('');
+}
 function transfers() {
-  const head = `<header><h1>传输记录</h1>${s.records.length ? btn('clear', '清空记录', 'trash', 'danger') : ''}</header>
+  const records = tab ? s.records.filter(r => r.Sending === (tab === 1)) : s.records;
+  const scope = ['all', 'sent', 'received'][tab];
+  const label = ['全部收发', '发送', '接收'][tab];
+  const clear = records.length ? clearButton(scope, `清除${label}记录 (${records.length})`) : '';
+  const head = `<header><h1>传输记录</h1>${clear}</header>
     <div class="tabs" role="group" aria-label="传输状态">${tabs.map((title, i) =>
       `<button data-action="tab${i}" aria-pressed="${tab === i}">${title}</button>`).join('')}</div>`;
   if (tab === 0) return head + relayPanel() + activePanel();
-  const records = s.records.filter(r => r.Sending === (tab === 1));
-  return head + list(records.map(r => recordRow(r)).join('') || empty('timer', `暂无${tabs[tab]}记录`));
+  return head + list(historyRows(records) || empty('timer', `暂无${tabs[tab]}记录`));
 }
 const seenTime = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false});
 function lastOnline(seconds) {
@@ -778,7 +810,7 @@ function navigate(next, filter = 0, record = '') {
   render();
   main.scrollTop = 0;
 }
-function action({action: op, id, value}) {
+function action({action: op, id, value, revision}) {
   if (!s) return;
   if (/^nav[0-3]$/.test(op)) return navigate(Number(op[3]));
   if (/^tab[0-2]$/.test(op)) return navigate(1, Number(op[3]));
@@ -904,16 +936,13 @@ function action({action: op, id, value}) {
     case 'bulkCancel': return bulkControl('cancel');
     case 'confirmBulkCancel': {
       dialog.close();
-      selected.clear();
-      const ids = new Set(JSON.parse(value).ids);
-      if (s.tasks.some(t => ids.has(t.ID) && !canControl(t, 'cancel'))) toast('任务状态已变化，请重新选择');
-      else post('cancel', '', value);
-      return render();
+      const selections = JSON.parse(value);
+      if (selections.some(g => g.ids.some(id => !s.tasks.some(t => t.ID === id && canControl(t, 'cancel'))))) {
+        return toast('任务状态已变化，请重新选择');
+      }
+      return sendSelections('cancel', selections);
     }
-    case 'dismiss':
-      return modal('移除失败任务？', '<p>仅移除此条失败记录，发送原件和已完成的文件会保留。</p>', 'dismiss',
-        `<div class="actions">${btn('close', '保留')}${command('confirmDismiss', id, '移除', '', 'danger')}</div>`);
-    case 'confirmDismiss': dialog.close(); return post('dismiss', id);
+    case 'clear': return post('clear', id, value, {historyRevision:revision});
     case 'cancel':
       return modal('取消这次传输？', '<p>发送原件和已完成的文件会保留。</p>', 'cancel',
         `<div class="actions">${btn('close', '继续传输')}${command('confirmCancel', id, '取消传输', '', 'danger')}</div>`);

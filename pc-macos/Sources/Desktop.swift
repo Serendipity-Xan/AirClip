@@ -161,6 +161,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "cacheDays": state?.cacheDays ?? 7, "cacheMB": state?.cacheMB ?? 2048,
                 "singleImageMode": state?.singleImageMode ?? "bitmap", "batchMode": state?.batchMode ?? "atomic",
                 "target": devices.selected, "tasks": journal.tasks, "records": journal.rows(group: devices.group),
+                "historyRevision": String(journal.revision),
                 "dragEnabled": dragEnabled, "dragKey": dragKey, "permission": DropZone.hasPermission,
                 "dragListening": zone.listening, "dragDetected": zone.detectedShortcut, "dragAccepted": zone.acceptedFiles,
                 "autostart": login == .enabled, "approval": login == .requiresApproval,
@@ -313,7 +314,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             render()
         case "cancelWait" where id == waitID: cancelWait()
         case "pause", "resume", "cancel": controlTransfers(op, id, value)
-        case "copy", "openFile", "reveal", "retry", "dismiss": recordAction(op, id)
+        case "copy", "openFile", "reveal", "retry": recordAction(op, id)
         case "accent": setAirClipAccent(value); render()
         case "sendKey":
             guard let binding = QuickSend.Binding(rawValue: id), let key = request["value"] as? String else { return }
@@ -328,7 +329,10 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             guard let folder = try? Core.supportFolder(), NSWorkspace.shared.open(folder) else {
                 report("无法打开配置目录。", error: true); return
             }
-        case "clear": clearHistory()
+        case "clear":
+            guard let scope = Journal.Scope(rawValue: value), let anchor = request["id"] as? String,
+                  let revision = request["historyRevision"] as? String else { return }
+            clearHistory(scope, id: anchor, revision: revision)
         case "theme" where ["system", "light", "dark"].contains(value):
             defaults.set(value, forKey: op); applyTheme(); render()
         case "auto": saveSettings(auto: value == "true")
