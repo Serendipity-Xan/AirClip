@@ -140,7 +140,8 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             return URL(fileURLWithPath: path).lastPathComponent
         } ?? ""
         let lan = state?.lanReady == true
-        let version = state?.version ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        let version = state?.version ?? (Bundle.main.object(forInfoDictionaryKey: "AirClipPreviewVersion") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
         return ["name": state?.name ?? "AirClip", "version": version,
                 "platform": "macOS", "server": networkInfo?.connected == true, "network": networkSnapshot(),
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qrReady,

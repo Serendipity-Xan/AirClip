@@ -24,12 +24,15 @@ jobs:
         host: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 20
-    env:
-      PREVIEW: AirClip-macOS-arm64-v1.6.0
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Identify checked-out preview
+        run: |
+          version="1.8.0-preview.$(git rev-parse --short=12 HEAD)"
+          echo "PREVIEW_VERSION=$version" >> "$GITHUB_ENV"
+          echo "PREVIEW=AirClip-macOS-arm64-v$version" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v6
         with:
           go-version-file: pc-windows/go.mod
@@ -92,8 +95,9 @@ jobs:
           test "$(readlink "$mount/Applications")" = /Applications
           test -s "$app/Contents/Resources/AirClip.icns"
           plutil -lint "$app/Contents/Info.plist"
-          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.6.0
-          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 5
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.8.0
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 6
+          test "$(plutil -extract AirClipPreviewVersion raw "$app/Contents/Info.plist")" = "$PREVIEW_VERSION"
           test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 13.0
           for binary in "$app/Contents/MacOS/AirClip" "$helper"; do
             test -x "$binary"
@@ -108,7 +112,7 @@ jobs:
             cp -R "$app" "$native"
             app="$native"
             helper="$app/Contents/Helpers/airclip-core"
-            (cd ../../pc-windows && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$helper" ./cmd/airclip-mac)
+            (cd ../../pc-windows && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$PREVIEW_VERSION" -o "$helper" ./cmd/airclip-mac)
             xcrun swiftc -O -parse-as-library -swift-version 5 -target x86_64-apple-macosx13.0 ../Sources/*.swift -o "$app/Contents/MacOS/AirClip"
             codesign --force --sign - --timestamp=none "$helper"
             codesign --force --sign - --timestamp=none "$app"
@@ -138,7 +142,7 @@ jobs:
                           if state.get('event') in ('state', 'network', 'devices') and {'qr', 'token', 'uri'} & state.keys():
                               raise RuntimeError('Unexpected pairing material in snapshot')
                           if state.get('event') == 'state':
-                              if state.get('version') != os.environ['PREVIEW'].split('-v')[-1]:
+                              if state.get('version') != os.environ['PREVIEW_VERSION']:
                                   raise RuntimeError('Unexpected helper version')
                               version_checked = True
                           if state.get('event') == 'network' and version_checked:
