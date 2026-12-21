@@ -438,8 +438,8 @@ struct DesktopSmoke {
         let saved = d.devices
         defer { d.devices = saved; d.phonePull = nil; d.render() }
         let session = d.networkInfo!.session!, epoch = d.core.groupEpoch
-        let request: Command = ["session": String(session), "groupEpoch": String(epoch)]
-        let phone = Device(id: "and-chosen", name: "同名", platform: "android", online: true, canPull: true)
+        let request: Command = ["session": String(session), "groupEpoch": String(epoch), "pullKey": "chosen", "useDefault": false]
+        let phone = Device(id: "and-chosen", name: "同名", platform: "android", online: true, canPull: true, pullKey: "chosen")
         let pc = Device(id: "and-pc", name: "同名", platform: "windows", online: true, canPull: true)
         d.devices.update([phone, pc], preferred: pc.id)
         precondition(d.phoneCommand("", request: request, board: board) == nil)
@@ -457,7 +457,20 @@ struct DesktopSmoke {
             let data = try JSONSerialization.data(withJSONObject: message)
             d.handle(try JSONDecoder().decode(CoreEvent.self, from: data), board: board)
         }
-        let before = board.changeCount, first = begin(), next = begin()
+        let before = board.changeCount
+        var automatic = request
+        automatic["useDefault"] = true
+        precondition(d.phoneCommand(phone.id, request: automatic, board: board) == nil)
+        d.devices.update([phone, pc], preferred: pc.id, defaultPull: phone.id)
+        let savedRequest = d.phoneCommand(phone.id, request: automatic, board: board)!
+        precondition(savedRequest["useDefault"] as? Bool == true && d.devices.selected == pc.id)
+        var replaced = phone
+        replaced.pullKey = "new-identity"
+        d.devices.update([replaced, pc], preferred: pc.id, defaultPull: phone.id)
+        try deliver(savedRequest["id"] as! String)
+        precondition(board.changeCount == before && d.phoneCommand(phone.id, request: request, board: board) == nil)
+        d.devices.update([phone, pc], preferred: pc.id, defaultPull: phone.id)
+        let first = begin(), next = begin()
         try deliver(first)
         precondition(board.changeCount == before)
         try deliver(next)

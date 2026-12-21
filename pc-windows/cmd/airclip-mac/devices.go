@@ -172,13 +172,16 @@ func (a *engine) knownDevices(c *config.Config) map[string]protocol.DeviceInfo {
 		add(id)
 	}
 	add(c.DefaultTargetID)
+	add(c.DefaultPullID)
 	return known
 }
 
 // The native client gets management rows, including hidden and offline IDs.
 // The sender gets only visible, live destinations keyed by the exact same ID.
 func (a *engine) publishDevices(c config.Config) {
+	validateMacPullSource(&c)
 	known := a.knownDevices(&c)
+	choices := make(map[string]pullChoice)
 	a.peers = make(map[string]protocol.DeviceInfo, len(a.discovered))
 	rows := make([]event, 0, len(known))
 	for _, id := range slices.Sorted(maps.Keys(known)) {
@@ -194,12 +197,20 @@ func (a *engine) publishDevices(c config.Config) {
 		if mask == 0 && !hidden && !storage && !direct {
 			reason = blockedRoute
 		}
-		phone, canPull := a.phoneLocked(c, id)
-		if canPull {
-			p.Platform = phone.Platform
+		source := a.pullSourceLocked(c, id)
+		var key string
+		if source.available {
+			p.Platform = source.phone.Platform
+			choice := a.pullChoices[id]
+			if choice.key == "" || choice.identity != source.identity {
+				choice = newPullChoice(source.identity)
+			}
+			choices[id], key = choice, choice.key
 		}
-		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform, "canPull": canPull,
-			"mask": mask, "canDirect": direct, "canStore": storage, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
+		rows = append(rows, event{"id": id, "name": p.DisplayName(), "platform": p.Platform, "canPull": source.available,
+			"pullKey": key, "pullChanged": source.changed, "lastSeen": a.observations.Seen[id],
+			"canDefaultPull": source.available && strings.TrimSpace(source.phone.LANCertFP) != "",
+			"mask":           mask, "canDirect": direct, "canStore": storage, "policyMask": c.Routes[id].Effective(), "blockedReason": reason,
 			"lanOnline": online, "serverOnline": serverOnline, "pending": r.Pending(), "conflict": r.Conflict, "address": r.Address,
 			"alias": c.Aliases[id], "online": online || serverOnline, "hidden": hidden, "keep": c.Pinned[id]})
 		if online && !hidden {
@@ -209,7 +220,9 @@ func (a *engine) publishDevices(c config.Config) {
 			a.peers[id] = p
 		}
 	}
-	_ = a.emit(event{"event": "devices", "devices": rows, "target": c.DefaultTargetID})
+	a.observations.flush()
+	a.pullChoices = choices
+	_ = a.emit(event{"event": "devices", "devices": rows, "target": c.DefaultTargetID, "defaultPull": c.DefaultPullID})
 	a.pruneInvitesLocked(c)
 	if a.waiting != nil {
 		a.refreshOfferLocked(a.waiting, c, false)
@@ -222,6 +235,9 @@ func (a *engine) deviceCommand(req command) error {
 	c := a.store.Get()
 	if req.GroupEpoch != a.groupEpoch {
 		return errors.New("设备组已重新导入，请重新选择设备")
+	}
+	if req.Op == "defaultPull" {
+		return a.setDefaultPullLocked(c, req)
 	}
 	id, text := req.ID, strings.TrimSpace(req.Text)
 	if req.Op == "pairURI" || req.Op == "pairQR" {
@@ -299,7 +315,10 @@ func (a *engine) deviceCommand(req command) error {
 			if !next.Hidden(id) {
 				next.HiddenDeviceIDs = append(next.HiddenDeviceIDs, id)
 			}
-			// Config.Normalize clears a hidden default. Restore never reselects it.
+			// Normalize only validates the pull binding on Windows.
+			if next.DefaultPullID == id {
+				next.SetPullSource("", "")
+			}
 		case "restore", "remove":
 			next.HiddenDeviceIDs = slices.DeleteFunc(next.HiddenDeviceIDs, func(v string) bool { return v == id })
 			if req.Op == "remove" {
@@ -345,6 +364,7 @@ func (a *engine) deviceCommand(req command) error {
 		delete(a.netState.devices, id)
 		delete(a.discovered, id)
 		delete(a.recent, id)
+		a.observations.forget(id)
 		a.discoveryEpoch++
 		a.wake()
 	}

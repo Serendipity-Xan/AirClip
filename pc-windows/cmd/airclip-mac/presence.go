@@ -81,6 +81,7 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 	n.connected, n.failed = st.Connected, st.LastError != ""
 	n.devices = make(map[string]protocol.DeviceInfo)
 	if st.Connected {
+		now := time.Now()
 		for _, p := range st.Devices {
 			if !otherDevice(&c, p.DeviceID) || containsPairLink(p.Name) {
 				continue
@@ -91,6 +92,8 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 				continue
 			}
 			n.devices[p.DeviceID] = p
+			// Never substitute the time of this roster refresh for a missing observation.
+			a.observations.observe(p.DeviceID, p.LastSeen, now)
 		}
 		// Persist names only. A server registration never becomes a live LAN target.
 		for id, p := range n.devices {
@@ -166,6 +169,7 @@ func (a *engine) renewPresenceLocked(epoch uint64, cfg config.Config, confirmed 
 		}
 		entry.seen = now
 		a.recent[id] = entry
+		a.observations.observe(id, now.Unix(), now)
 	}
 }
 

@@ -4,6 +4,10 @@ import ServiceManagement
 extension AppDelegate {
     func handle(_ event: CoreEvent, board: NSPasteboard? = nil) {
         switch event.event {
+        case "error" where event.op == "defaultPull":
+            guard event.groupEpoch == core.groupEpoch, event.session == networkInfo?.session else { return }
+            report(event.message ?? "无法保存默认拉取来源。", error: true, notify: false)
+            return
         case "error" where event.session != nil, "network", "secret", "vps":
             handleNetwork(event)
             return
@@ -22,9 +26,10 @@ extension AppDelegate {
             let list = event.devices ?? []
             let first = !receivedDevices
             receivedDevices = true
-            let changed = first || devices.known != list || devices.preferred != event.target
-            devices.update(list, preferred: event.target)
-            if let pull = phonePull, devices.peer(pull.target)?.phoneAvailable != true { invalidatePhonePull() }
+            let source = event.defaultPull ?? ""
+            let changed = first || devices.known != list || devices.preferred != event.target || devices.defaultPull != source
+            devices.update(list, preferred: event.target, defaultPull: source)
+            if let pull = phonePull, !pull.matches(devices) { invalidatePhonePull() }
             if message == "正在探测局域网设备…" { report("探测完成 · \(devices.online.count) 台在线") }
             if let paths = launchFiles {
                 launchFiles = nil

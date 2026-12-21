@@ -414,6 +414,7 @@ struct Devices {
     private(set) var known: [Device] = []
     private(set) var selected = ""
     private(set) var preferred = ""
+    private(set) var defaultPull = ""
     private(set) var group: String
     private let defaults: UserDefaults
 
@@ -464,15 +465,17 @@ struct Devices {
     // A selected device can wait for discovery. Never substitute a live peer.
     var destination: Device? { peer(selected) }
 
-    mutating func update(_ list: [Device], preferred target: String? = nil) {
+    mutating func update(_ list: [Device], preferred target: String? = nil, defaultPull source: String = "") {
         guard let target = target else {
             // The helper stopped. Keep the selection for its next snapshot,
             // but prevent sends and edits until the group has been verified.
             known = []
+            defaultPull = ""
             return
         }
         clearLegacy()
         known = list
+        defaultPull = source
         if target != preferred {
             preferred = target
             if !target.isEmpty { selected = target }
@@ -504,7 +507,9 @@ struct Devices {
                     "mask": device.mask ?? 1, "blockedReason": device.blockedReason ?? "",
                     "canStore": device.canStore == true, "canDirect": device.canDirect == true && server,
                     "online": live, "available": device.available, "presence": device.presence,
-                    "canPull": device.phoneAvailable]
+                    "lastSeen": device.lastSeen ?? 0, "pullChanged": device.pullChanged == true,
+                    "canDefaultPull": device.phoneAvailable && device.canDefaultPull == true,
+                    "pullKey": device.phoneAvailable ? device.pullKey ?? "" : "", "canPull": device.phoneAvailable]
         }
     }
 }

@@ -151,7 +151,8 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qrReady,
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
                 "theme": theme, "accent": airClipAccentKey(),
-                "devices": devices.rows, "defaultTarget": devices.preferred, "phonePullBusy": phonePull != nil,
+                "devices": devices.rows, "defaultTarget": devices.preferred,
+                "defaultPull": devices.defaultPull, "phonePullBusy": phonePull != nil,
                 "relayInvites": relayInvites.map(\.row),
                 "relayOutgoing": (relayOutgoing ?? []).map(\.row), "outgoingLoaded": relayOutgoing != nil,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
@@ -274,6 +275,16 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "server", "disconnect", "reconnect", "lanOnly", "threads", "route", "resolve", "address", "limits", "rename", "alias",
              "showToken", "generateToken", "vpsGet", "vpsSet":
             networkAction(op, id, value, request)
+        case "defaultPull":
+            guard loaded, state != nil, phonePull == nil, let info = networkInfo,
+                  let session = info.session, info.groupEpoch == core.groupEpoch,
+                  request["session"] as? String == String(session),
+                  request["groupEpoch"] as? String == String(core.groupEpoch),
+                  let command = devices.defaultPullCommand(id, request: request, session: session) else {
+                report("手机或连接已变化，请重新选择拉取来源。", error: true, notify: false)
+                return
+            }
+            core.send(command)
         case "pullPhone":
             guard loaded, phonePull == nil else { return }
             guard let command = phoneCommand(id, request: request, board: .general) else {

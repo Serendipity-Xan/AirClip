@@ -113,6 +113,7 @@ struct PasteboardTests {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        try verifyPullSources(defaults: defaults, message: message)
         var peers = Devices(defaults)
         var a = Device(id: "a", name: "同名手机", platform: "android")
         var b = Device(id: "b", name: "同名手机", platform: "android")
@@ -276,6 +277,47 @@ struct PasteboardTests {
         try verifyJournal(folder: folder, message: message)
         try verifyAutomaticCopy(board: board, icon: icon, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
+    }
+
+    @MainActor private static func verifyPullSources(defaults: UserDefaults, message: (Command) throws -> CoreEvent) throws {
+        let frame = try message(["event": "devices", "target": "win", "defaultPull": "and-a", "devices": [
+            ["id": "win", "name": "PC", "platform": "windows", "online": true],
+            ["id": "and-a", "name": "手机", "platform": "android", "online": true, "canPull": true,
+             "pullKey": "choice-a", "lastSeen": 1767200000],
+            ["id": "and-b", "name": "手机", "platform": "android", "online": true, "canPull": true,
+             "pullKey": "choice-b", "canDefaultPull": true]]])
+        let list = frame.devices!
+        var devices = Devices(defaults)
+        func refresh() { devices.update(list, preferred: frame.target, defaultPull: frame.defaultPull!) }
+        refresh()
+        precondition(devices.selected == "win" && devices.defaultPull == "and-a")
+        precondition(devices.rows[1]["lastSeen"] as? Int64 == 1767200000 && devices.rows[2]["lastSeen"] as? Int64 == 0)
+        precondition(devices.matchesPhone("and-a", key: "choice-a", useDefault: true))
+        precondition(!devices.matchesPhone("and-b", key: "choice-b", useDefault: true))
+        precondition(devices.matchesPhone("and-b", key: "choice-b", useDefault: false))
+        let change: Command = ["expectedPull": "and-a", "pullKey": "choice-b"]
+        precondition(devices.defaultPullCommand("and-b", request: change, session: 7)?["id"] as? String == "and-b")
+        precondition(devices.defaultPullCommand("and-b", request: ["expectedPull": "", "pullKey": "choice-b"], session: 7) == nil)
+        precondition(devices.defaultPullCommand("", request: ["expectedPull": "and-a", "pullKey": ""], session: 7) != nil)
+        devices.select("and-b")
+        refresh()
+        precondition(devices.selected == "and-b" && devices.preferred == "win" && devices.defaultPull == "and-a")
+        devices = Devices(defaults)
+        refresh()
+        precondition(devices.selected == "win" && devices.defaultPull == "and-a")
+        let pending = PhonePull(id: "one", target: "and-a", session: 7, epoch: 0, revision: 1, key: "choice-a", useDefault: true)
+        precondition(pending.matches(devices))
+        var replaced = list[1]
+        replaced.pullChanged = true
+        devices.update([list[0], replaced, list[2]], preferred: "win", defaultPull: "and-a")
+        precondition(!pending.matches(devices) && devices.rows[1]["pullKey"] as? String == "")
+        devices.update([list[0], list[2]], preferred: "win", defaultPull: "and-a")
+        precondition(!pending.matches(devices) && devices.defaultPull == "and-a" && devices.selected == "win")
+        devices.update(list, preferred: "win", defaultPull: "and-b")
+        precondition(!pending.matches(devices) && devices.selected == "win")
+        devices.reset(groupChanged: false)
+        precondition(devices.defaultPull.isEmpty && devices.selected.isEmpty)
+        print("Verified independent send and pull preferences, temporary choices and stale identities")
     }
 
     @MainActor private static func verifyLegacyHistory(folder: URL, icon: String,

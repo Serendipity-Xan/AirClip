@@ -20,10 +20,9 @@ function collapse(on) {
 narrow.onchange = () => collapse(narrow.matches);
 collapse(narrow.matches);
 let s, page = 0, tab = 0, lastNotice, toastTimer;
-function post(op, id = '', value = '', requestID) {
-  const message = {op, id, value: String(value)};
-  if (requestID) Object.assign(message, {requestID, session: s.network.session});
-  if (['receiveRelay','ignoreRelay','refreshRelay','revokeRelay','pullPhone'].includes(op)) message.session = s.network.session;
+function post(op, id = '', value = '', fields = {}) {
+  const message = {op, id, value: String(value), ...fields};
+  if (fields.requestID || ['receiveRelay','ignoreRelay','refreshRelay','revokeRelay','pullPhone','defaultPull'].includes(op)) message.session = s.network.session;
   if (s?.network?.groupEpoch) message.groupEpoch = s.network.groupEpoch;
   window.webkit.messageHandlers.airclip.postMessage(message);
 }
@@ -152,7 +151,7 @@ function connection(device) {
   // A manually configured peer can be reachable even if no local interface
   // is eligible for automatic LAN discovery.
   const online = onLAN(device) && s.ready;
-  const name = device ? nameOf(device) : s.devices.length ? '选择目标设备' : '尚未配对设备';
+  const name = device ? nameOf(device) : s.devices.length ? '选择发送目标' : '尚未配对设备';
   const presence = !s.ready ? (s.error ? '服务已停止' : '正在启动') :
     online ? '局域网在线' : device?.serverOnline ? '仅服务器在线' : !s.lanReady ? '局域网不可用' :
     device ? '设备离线' : s.devices.length ? '待选择' : '待配对';
@@ -167,20 +166,39 @@ function connection(device) {
       s.lanReady && s.ready ? `仅等待此设备局域网上线 · 最多 15 秒 · ${esc(device.id.slice(-6))}` : '请检查局域网连接');
   return `<div class="connection">
     <div class="bar"><span class="presence ${blocked ? 'warn' : online ? 'good' : 'sub'}"><i class="dot"></i>${presence}</span>${btn('refresh', '探测', 'radar')}</div>
-    <button class="target" data-action="target"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
+    <button class="target" data-action="target" title="选择发送目标"><span class="cut" title="${esc(name)}">${esc(name)}</span>${svg('down')}</button>
     <p>${hint}</p>
     <div class="row channel">${svg('route')}<span class="grow">传输通道</span><small>${channel}</small></div>
   </div>`;
 }
-function pullablePhones() {
-  return s.devices.filter(d => d.id && d.id !== s.network?.deviceID && !d.hidden && onlinePeer(d) &&
-    d.platform?.toLowerCase() === 'android' && d.canPull === true);
+// Bind clicks to the rendered snapshot, not just a reusable device ID. The
+// opaque identity stays in memory, never in markup or a button's dataset.
+let phoneRevision = 0;
+const canPull = d => d?.id && d.id !== s.network?.deviceID && !d.hidden && onlinePeer(d) &&
+  d.platform?.toLowerCase() === 'android' && d.canPull === true && !d.pullChanged &&
+  typeof d.pullKey === 'string' && d.pullKey.length > 0;
+const savedPhone = () => s.devices.find(d => d.id === s.defaultPull && !d.hidden);
+function pullHint(phone) {
+  if (!s.defaultPull) return '选择手机拉取一次';
+  if (phone?.pullChanged) return '默认手机身份已变化';
+  if (phone && !onlinePeer(phone)) return `默认手机已离线 · ${nameOf(phone)}`;
+  return canPull(phone) ? `默认 · ${nameOf(phone)}` : '默认手机不可用';
 }
 function phoneChoices() {
-  const rows = pullablePhones().map(d => `<div class="row identity">
-    <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3><p>${esc(d.id)}</p></div>
-    ${command('pullPhone', d.id, '拉取')}</div>`);
-  return list(rows.join('') || empty('devices', '暂无可用手机，请检查手机网络和传输通道'));
+  const button = (op, id, label, cls = '') =>
+    `<button class="${cls}" data-action="${op}" data-id="${esc(id)}" data-value="${phoneRevision}">${label}</button>`;
+  const saved = savedPhone();
+  const warning = s.defaultPull && !canPull(saved) ? `<p class="warn" role="status">${esc(pullHint(saved))}。${saved?.pullChanged ?
+    '如需继续使用这台手机，请清除默认来源，核对身份后再选择。' : '不会自动改用其他手机。可临时选择，或清除默认来源。'}</p>` : '';
+  const rows = s.devices.filter(canPull).map(d => `<div class="row peer">${tile('phone', 'accent')}
+    <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3>
+    <p>${esc(d.id.slice(-6))} · ${peerStatus(d)}</p></div>
+    <div class="actions">${d.id === s.defaultPull ? pill('默认来源', 'accent', 'check') :
+      d.canDefaultPull ? button('defaultPull', d.id, '设为默认来源') : '<small title="手机未提供可绑定的设备指纹">仅限单次</small>'}
+      ${button('pullPhone', d.id, '拉取一次', 'primary')}</div></div>`);
+  return '<p>请让 Android 手机上的 AirClip 保持前台。「拉取一次」会将文本或图片写入本机剪贴板，不更改默认来源。</p>' +
+    warning + heading('拉取来源', s.defaultPull ? button('defaultPull', '', '清除默认来源') : '') +
+    list(rows.join('') || empty('devices', '暂无可用手机，请检查手机网络和传输通道'));
 }
 function home() {
   const liveCount = s.tasks.filter(isLive).length;
@@ -188,10 +206,13 @@ function home() {
   const ready = s.ready && !!device && (canTryLAN(device) || preferP2P(device) || device.canStore === true);
   const recent = s.records.filter(r => !r.Sending && r.State === 'success').slice(0, 3);
   const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '自动发现不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
+  const phone = savedPhone();
+  const pullDisabled = !networkReady() || s.phonePullBusy ? 'disabled' : '';
+  const choose = `<button data-action="choosePhone" ${pullDisabled}>${s.defaultPull ? '临时选择手机' : '选择拉取来源'}${svg('down')}</button>`;
   const card = (action, icon, tone, title, hint) => {
     const transfer = action === 'picker' || action === 'push';
     const attrs = action === 'dropzone' ? 'id="drop" title="从 Finder 拖入，或点击打开投递浮窗"' :
-      action === 'choosePhone' && (!networkReady() || s.phonePullBusy) ? 'disabled' : '';
+      action === 'pullDefault' ? `data-value="${phoneRevision}" ${pullDisabled}` : action === 'choosePhone' ? pullDisabled : '';
     return `<button class="quick" ${attrs} data-action="${action}" ${transfer ? `data-id="${esc(s.target)}" ${ready ? '' : 'disabled'}` : ''}>
       <span class="${tone}">${svg(icon)}</span><strong>${title}</strong><small class="cut" title="${esc(hint)}">${esc(hint)}</small></button>`;
   };
@@ -199,8 +220,9 @@ function home() {
     <div class="home"><div>${connection(device)}
       ${heading('发送文件', btn(s.qrReady ? 'pair' : 'import', s.qrReady ? '扫码配对' : '导入配对', s.qrReady ? 'pair' : 'download'))}
       <div class="grid">${card('picker', 'file', 'good', '选择文件', '多选文件或文件夹（ZIP）')}${card('dropzone', 'upload', 'blue', '拖到这里发送', '从 Finder 拖入')}</div>
-      ${heading('剪贴板')}
-      <div class="grid">${card('push', 'clip', 'purple', '发送剪贴板', '发送当前剪贴板内容')}${card('choosePhone', 'download', 'accent', s.phonePullBusy ? '正在拉取…' : '拉取剪贴板', '手机 AirClip 需保持前台')}</div>
+      ${heading('剪贴板', choose)}
+      <div class="grid">${card('push', 'clip', 'purple', '发送剪贴板', '发送当前剪贴板内容')}
+        ${card(canPull(phone) ? 'pullDefault' : 'choosePhone', 'download', 'accent', s.phonePullBusy ? '正在拉取…' : '拉取剪贴板', s.phonePullBusy ? '请保持手机 AirClip 在前台' : pullHint(phone))}</div>
     </div><div>
       ${heading('正在传输', btn('live', '查看全部' + (liveCount > 1 ? ` (${liveCount})` : '')))}
       <div id="live" class="list">${liveTasks()}</div>
@@ -305,26 +327,32 @@ function transfers() {
   const records = s.records.filter(r => r.Sending === (tab === 1));
   return head + list(records.map(r => recordRow(r)).join('') || empty('timer', `暂无${tabs[tab]}记录`));
 }
+const seenTime = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false});
+function lastOnline(seconds) {
+  if (!Number.isSafeInteger(seconds) || seconds < 946684800 || seconds > Date.now() / 1000 + 300) return '未知';
+  return seenTime.format(new Date(seconds * 1000));
+}
 let showArchived = false;
 function deviceList(manage = false) {
   const row = d => {
     const current = d.id === s.target, preferred = d.id === s.defaultTarget;
-    const select = current ? pill('当前', 'accent', 'check') : command('select', d.id, '选择');
+    const select = current ? pill('当前目标', 'accent', 'check') : command('select', d.id, '选为目标');
     const actions = d.hidden ? command('restore', d.id, '恢复显示') : select +
-      command('default', preferred ? '' : d.id, preferred ? '取消默认' : '设为默认') +
+      command('default', preferred ? '' : d.id, preferred ? '取消默认发送' : '设为默认发送') +
       (manage ? command('manageDevice', d.id, '管理', 'settings') : '');
     return `<div class="row peer">${tile(deviceIcon(d), onLAN(d) ? 'good' : d.serverOnline ? 'blue' : 'sub')}
       <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3>
-      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${peerStatus(d)}</p></div>
+      <p>${esc(d.platform || '设备')} · ${esc(d.id.slice(-6))} · ${peerStatus(d)}</p>
+      <p>最后在线：${lastOnline(d.lastSeen)}</p></div>
       <div class="actions">${actions}</div></div>`;
   };
   const entries = s.devices.filter(candidate), archived = s.devices.filter(d => !candidate(d));
   const manageOld = manage && archived.length ? heading('离线与隐藏', btn('showArchived', showArchived ? '收起' : `管理 (${archived.length})`, 'down')) +
     (showArchived ? list(archived.map(row).join('')) : '') : '';
   const missing = s.defaultTarget && !s.devices.some(d => !d.hidden && d.id === s.defaultTarget);
-  return heading('目标设备', btn('refresh', '重新探测', 'radar')) + list(entries.map(row).join('') ||
+  return heading('发送目标', btn('refresh', '重新探测', 'radar')) + list(entries.map(row).join('') ||
     empty('devices', archived.length ? '暂无在线设备' : '暂未发现设备，请先配对并连接同一局域网')) + manageOld +
-    (missing ? `<div class="bar"><p>未发现默认设备</p>${command('default', '', '取消默认')}</div>` : '');
+    (missing ? `<div class="bar"><p>未发现默认发送目标</p>${command('default', '', '取消默认发送')}</div>` : '');
 }
 function devices() {
   const pair = s.qrReady ? settingItem('pair', 'pair', 'blue', '扫码配对', '首次使用时，让手机 AirClip 扫描本机二维码') +
@@ -512,7 +540,7 @@ function requestNetwork(op, id = '', value = '', inline = false) {
       all('dialog input,dialog button:not([data-action=close])').forEach(el => el.disabled = true);
     }
   }
-  post(op, id, typeof value === 'object' ? JSON.stringify(value) : value, requestID);
+  post(op, id, typeof value === 'object' ? JSON.stringify(value) : value, {requestID});
 }
 function setTokenVisible(visible) {
   $('#secret').type = visible ? 'text' : 'password';
@@ -833,19 +861,30 @@ function action({action: op, id, value}) {
       return;
     }
     case 'choosePhone':
-      if (networkReady() && !s.phonePullBusy) {
-        modal('拉取剪贴板', `<p>请选择 Android 手机，并让手机 AirClip 保持前台。拉取的文本或图片将写入这台 Mac 的剪贴板。</p>
-          <div id="phoneChoices">${phoneChoices()}</div>`, 'phone', btn('refresh', '重新探测', 'radar'));
+      if (!dialog.open && networkReady() && !s.phonePullBusy) {
+        modal('拉取剪贴板', `<div id="phoneChoices">${phoneChoices()}</div>`, 'phone', btn('refresh', '重新探测', 'radar'));
       }
       return;
+    case 'pullDefault':
     case 'pullPhone':
-      if (!dialog.open || dialog.dataset.mode !== 'phone' || !networkReady() || s.phonePullBusy ||
-          !pullablePhones().some(d => d.id === id)) return;
-      dialog.close();
-      return post(op, id);
+    case 'defaultPull': {
+      if (!networkReady() || s.phonePullBusy || value !== String(phoneRevision)) return;
+      const useDefault = op === 'pullDefault';
+      if (useDefault ? dialog.open || page !== 0 : !dialog.open || dialog.dataset.mode !== 'phone') return;
+      const phone = useDefault ? savedPhone() : s.devices.find(d => d.id === id);
+      if (op === 'defaultPull') {
+        const expectedPull = s.defaultPull || '';
+        if (id === expectedPull || (id !== '' && (!canPull(phone) || !phone.canDefaultPull))) return;
+        dialog.close();
+        return post(op, id, '', {expectedPull, pullKey: id ? phone.pullKey : ''});
+      }
+      if (!canPull(phone)) return;
+      if (!useDefault) dialog.close();
+      return post('pullPhone', phone.id, '', {pullKey: phone.pullKey, useDefault});
+    }
     case 'target':
       if (!s.devices.some(candidate)) return navigate(2);
-      return modal('选择设备', `<div id="targets">${deviceList()}</div>`, 'target', btn('nav2', '管理与配对设备', 'devices'));
+      return modal('选择发送目标', `<div id="targets">${deviceList()}</div>`, 'target', btn('nav2', '管理与配对设备', 'devices'));
     case 'detail':
     case 'back':
       page = 1;
@@ -973,6 +1012,9 @@ window.airclipUpdate = snapshot => {
   s = {...snapshot, devices: snapshot.devices || [], tasks: snapshot.tasks || [], records: snapshot.records || []};
   const changedGroup = previous?.network?.groupEpoch !== s.network?.groupEpoch;
   const changedSession = changedGroup || ['serverURL','disconnected','session'].some(k => previous?.network?.[k] !== s.network?.[k]);
+  const phonesChanged = changedSession || previous?.network?.deviceID !== s.network?.deviceID ||
+    ['devices', 'defaultPull', 'phonePullBusy', 'ready'].some(key => !sameData(previous?.[key], s[key]));
+  if (phonesChanged) phoneRevision++;
   if (changedSession || !s.ready) {
     changes.clear();
     if (!s.ready) sessionSave = null;
@@ -998,9 +1040,13 @@ window.airclipUpdate = snapshot => {
     return $('.record[aria-current]')?.scrollIntoView({block: 'center'});
   }
   if (dialog.open && dialog.dataset.mode === 'sendKeys' && previous?.keysError !== s.keysError) showKeyErrors();
-  if (dialog.open && dialog.dataset.mode === 'phone') {
-    if (s.phonePullBusy) dialog.close();
-    else if (!sameData(previous?.devices, s.devices)) $('#phoneChoices').innerHTML = phoneChoices();
+  if (phonesChanged && dialog.open && dialog.dataset.mode === 'phone') {
+    const old = new Map(previous.devices.map(d => [d.id, d]));
+    const identityChanged = s.devices.some(d => old.has(d.id) &&
+      (old.get(d.id).pullKey !== d.pullKey || old.get(d.id).pullChanged !== d.pullChanged));
+    if (!networkReady() || s.phonePullBusy || identityChanged || previous.defaultPull !== s.defaultPull ||
+        previous.network.deviceID !== s.network.deviceID) dialog.close();
+    else $('#phoneChoices').innerHTML = phoneChoices();
   }
   if (previous && dialog.open && dialog.dataset.mode === 'target' &&
       ['devices', 'target', 'defaultTarget', 'ready'].some(key => !sameData(previous[key], s[key]))) {
