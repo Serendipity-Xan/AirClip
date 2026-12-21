@@ -28,9 +28,25 @@ import (
 	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0"
+// Preview builds inject the same revision as the signed app and disk image.
+var version = "1.8.0-preview"
+
+type lanAttempt struct {
+	key, id string
+	legacy  bool
+}
+
+var (
+	errLANCheckpoint = errors.New("无法保存续传记录，未开始上传")
+	errLegacyLAN     = errors.New("对方不支持局域网续传，请先确认对方未收到，再重新发送")
+	errLANIdentity   = errors.New("源文件、设备或配对信息已变更，不能继续原传输")
+)
 
 type command struct {
+	LANResume                            string
+	Saved                                bool
+	ExpectedPull, PullKey                string
+	UseDefault                           bool
 	StorageOffer                         string
 	Session                              uint64
 	ServerURL, Token                     string
@@ -133,6 +149,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		}
 		migrateLegacyDevices(c, init)
 		initializeNetwork(c)
+		validateMacPullSource(c)
 	}); err != nil {
 		return errors.New("无法保存本机配置")
 	}
@@ -148,10 +165,11 @@ func run(home string, input io.Reader, b *bridge) error {
 	defer cancel()
 	app := &engine{bridge: b, store: store, ctx: ctx, refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}
 	app.stage = cache.Root()
+	app.openObservations(store.Get())
 	defer cache.Close()
 	agg := app.newReceiver(cache.CacheManager)
 	defer agg.Close()
-	srv, err := lan.StartServer(store.Get().LANPort, cert, store.Get, agg, store)
+	srv, err := app.startLAN(cert, agg)
 	if err != nil {
 		return errors.New("局域网接收服务启动失败")
 	}
@@ -162,9 +180,11 @@ func run(home string, input io.Reader, b *bridge) error {
 	app.startNetwork()
 	app.startDiscovery(err, app.discover)
 	defer func() {
+		pauseLAN(srv)
 		cancel() // unblock pending clipboard reads before closing HTTP
 		app.peerMu.Lock()
 		app.cancelWaitLocked("")
+		app.observations.flush()
 		app.clearInvitesLocked()
 		app.peerMu.Unlock()
 		if responder != nil {
@@ -196,7 +216,7 @@ func run(home string, input io.Reader, b *bridge) error {
 			} else if req.Op == "server" || req.Op == "disconnect" || req.Op == "reconnect" {
 				app.state()
 			}
-		case "clipboard":
+		case "clipboard", "checkpointLAN":
 			app.reply(req)
 		case "pullPhone":
 			app.pullPhone(req)
@@ -217,9 +237,9 @@ func run(home string, input io.Reader, b *bridge) error {
 		case "limits", "clean":
 			app.storage(req, cache)
 			app.state()
-		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI", "pairQR":
+		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "defaultPull", "pairURI", "pairQR":
 			if err := app.deviceCommand(req); err != nil {
-				if req.Op == "pairURI" || req.Op == "pairQR" || req.Session != 0 {
+				if req.Op == "defaultPull" || req.Op == "pairURI" || req.Op == "pairQR" || req.Session != 0 {
 					app.networkError(req, err)
 				} else {
 					b.notice("error", err.Error())
@@ -262,6 +282,7 @@ type engine struct {
 	peerMu            sync.Mutex
 	peers, discovered map[string]protocol.DeviceInfo
 	recent            map[string]seenPeer
+	observations      observationBook
 	recovery          map[string]seenPeer // expired LAN hints, never live destinations
 	discoveryEpoch    uint64
 	refreshHints      []protocol.DeviceInfo
@@ -269,7 +290,8 @@ type engine struct {
 	stage             string
 	workers           sync.WaitGroup
 	waiting           *pendingSend
-	phonePull         *phoneRequest // protected by peerMu
+	pullChoices       map[string]pullChoice // last published choices, protected by peerMu
+	phonePull         *phoneRequest         // protected by peerMu
 	sending           bool
 	taskMu            sync.Mutex
 	active            map[string]*tracking
@@ -288,7 +310,7 @@ type macReceiver struct {
 
 func (a *engine) newReceiver(cache *receiver.CacheManager) *macReceiver {
 	agg := receiver.NewAggregator(receiver.AggregatorOptions{
-		GroupLock: a.store.GroupLock.RLocker(), ClipboardForDelivery: a.clipboardForDelivery,
+		LANBatchGap: 2 * time.Minute, GroupLock: a.store.GroupLock.RLocker(), ClipboardForDelivery: a.clipboardForDelivery,
 		Cache: cache, Clipboard: a, EchoGuard: clipboard.NewEchoGuard(clipboard.DefaultEchoTTL),
 		GetConfig: a.store.Get, OnDelivered: a.delivered, OnPublished: a.published, OnDuplicate: a.duplicate, BatchActive: a.batchActive,
 	})
@@ -444,6 +466,7 @@ func (a *engine) startSendLocked(req command, p protocol.DeviceInfo) {
 func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol.DeviceInfo, s *sender.Sender, route string) {
 	endpoint := a.store.Network().ServerURL
 	initiallyBlocked := route == protocol.ModeLAN && a.lanConfig().Allowed(p.DeviceID) == 0
+	initial := a.lanConfig()
 	a.sending = true
 	a.workers.Add(1)
 	go func() {
@@ -458,6 +481,7 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 			}
 		}
 		a.notice("status", "正在发送至 "+p.DisplayName()+"…")
+		var attempt lanAttempt
 		var count int
 		original := make(map[string]string)
 		s.OnTask = func(t *transfer.Task, kind, path string) {
@@ -465,7 +489,8 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 			if src, ok := original[path]; ok {
 				path = src
 			}
-			a.register(transferID(), &tracking{task: t, target: p.DeviceID, kind: kind, path: path, queued: req.Op == "pull", endpoint: endpoint})
+			attempt.id = transferID()
+			a.register(attempt.id, &tracking{lanResume: attempt.key, legacyLAN: attempt.legacy, task: t, target: p.DeviceID, kind: kind, path: path, queued: req.Op == "pull", endpoint: endpoint})
 			if count == 1 && req.ID != "" {
 				_ = a.emit(event{"event": "retried", "id": req.ID})
 			}
@@ -496,7 +521,14 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 				err = ctx.Err()
 			}
 			if err == nil {
-				res, err = s.SendSelectedFiles(ctx, p, paths, protocol.SyncSourceShare, req.approved)
+				switch {
+				case route == protocol.ModeLAN && req.Op == "send" && len(paths) == 1 && len(original) == 0 && len(req.approved) == 1 && req.approved[0].Size() > sender.LANMultipartThreshold:
+					res, err = a.sendLANFile(ctx, s, p, req, initial, &attempt)
+				case req.LANResume != "":
+					err = errLANIdentity
+				default:
+					res, err = s.SendSelectedFiles(ctx, p, paths, protocol.SyncSourceShare, req.approved)
+				}
 			}
 			if cleanup != nil && cleanup() != nil {
 				defer a.notice("error", "临时 ZIP 未能清除，请稍后在存储设置中清理旧缓存。")
@@ -530,7 +562,19 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 			if errors.Is(err, errSelectionChanged) {
 				msg = errSelectionChanged.Error()
 			}
+			if req.LANResume != "" {
+				msg = errLANIdentity.Error()
+			}
+			if errors.Is(err, sender.ErrLANProbe) || errors.Is(err, sender.ErrNoAllowedRoute) || errors.Is(err, errLegacyLAN) {
+				msg = err.Error()
+			}
 			a.rejected(req, p.DisplayName(), msg)
+		case errors.Is(err, errLANCheckpoint):
+			a.notice("error", errLANCheckpoint.Error())
+		case attempt.legacy && err != nil:
+			a.notice("error", errLegacyLAN.Error())
+		case attempt.key != "" && err != nil:
+			a.notice("error", lanResumeNote)
 		case errors.Is(err, sender.ErrDeliveryUnconfirmed):
 			a.notice("error", sender.ErrDeliveryUnconfirmed.Error())
 		case route == protocol.ModeStream && err != nil:

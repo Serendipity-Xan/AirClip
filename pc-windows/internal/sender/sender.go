@@ -1037,7 +1037,7 @@ func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target prot
 	})
 }
 
-// Only Windows LAN-only senders opt in. The session owns neither POST.
+// Only dedicated LAN senders opt in. The session owns neither POST.
 type lanRecoverySession interface {
 	check() error
 	put(context.Context, *http.Client, string, int, int64, int64) error
@@ -1123,7 +1123,7 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 		return PushResult{}, errors.New("无效的局域网分片参数")
 	}
 
-	// Only opt-in Windows tracked transports need the negotiated geometry
+	// Only opt-in tracked transports need the negotiated geometry
 	// to verify a live session after an interrupted PUT.
 	if tr, ok := client.Transport.(interface {
 		trackLANSession(string, int64, int) error

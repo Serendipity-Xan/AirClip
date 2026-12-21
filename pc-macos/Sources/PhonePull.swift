@@ -1,11 +1,31 @@
 import AppKit
 import ImageIO
 
-// One private request per helper. The page sees only availability and busy state.
+// A selection key is a helper-local handle. Never send a fingerprint or binding to WebKit.
+extension Devices {
+    func matchesPhone(_ id: String, key: String, useDefault: Bool) -> Bool {
+        guard !key.isEmpty, let phone = peer(id), phone.phoneAvailable, phone.pullKey == key else { return false }
+        return !useDefault || defaultPull == id
+    }
+
+    func defaultPullCommand(_ id: String, request: Command, session: UInt64) -> Command? {
+        guard let expected = request["expectedPull"] as? String, expected == defaultPull, id != expected,
+              let key = request["pullKey"] as? String,
+              id.isEmpty ? key.isEmpty : (peer(id)?.canDefaultPull == true && matchesPhone(id, key: key, useDefault: false)) else { return nil }
+        return ["op": "defaultPull", "id": id, "pullKey": key, "expectedPull": expected, "session": session]
+    }
+}
+
 struct PhonePull {
     let id, target: String
     let session, epoch: UInt64
     let revision: Int
+    let key: String
+    let useDefault: Bool
+
+    func matches(_ devices: Devices) -> Bool {
+        devices.matchesPhone(target, key: key, useDefault: useDefault)
+    }
 }
 
 extension AppDelegate {
@@ -13,10 +33,14 @@ extension AppDelegate {
         guard !exiting, state != nil, let network = networkInfo,
               let session = network.session, let epoch = network.groupEpoch, epoch == core.groupEpoch,
               request["session"] as? String == String(session), request["groupEpoch"] as? String == String(epoch),
-              target != network.deviceID, devices.peer(target)?.phoneAvailable == true else { return nil }
+              target != network.deviceID, let key = request["pullKey"] as? String,
+              let useDefault = request["useDefault"] as? Bool,
+              devices.matchesPhone(target, key: key, useDefault: useDefault) else { return nil }
         let id = UUID().uuidString
-        phonePull = PhonePull(id: id, target: target, session: session, epoch: epoch, revision: board.changeCount)
-        return ["op": "pullPhone", "id": id, "target": target, "session": session]
+        phonePull = PhonePull(id: id, target: target, session: session, epoch: epoch, revision: board.changeCount,
+                              key: key, useDefault: useDefault)
+        return ["op": "pullPhone", "id": id, "target": target, "session": session,
+                "pullKey": key, "useDefault": useDefault]
     }
 
     func invalidatePhonePull(silently: Bool = false) {
@@ -33,7 +57,7 @@ extension AppDelegate {
         guard !exiting, state != nil, event.target == pull.target, event.session == pull.session,
               event.groupEpoch == pull.epoch, core.groupEpoch == pull.epoch,
               networkInfo?.session == pull.session, networkInfo?.groupEpoch == pull.epoch,
-              devices.peer(pull.target)?.phoneAvailable == true else {
+              pull.matches(devices) else {
             report("设备或连接已变化，未写入剪贴板。", error: true, notify: false)
             return
         }

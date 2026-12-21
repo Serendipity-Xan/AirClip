@@ -25,36 +25,58 @@ func (a *engine) cancelPhone(id string) {
 
 // Resolve only the clicked ID, never a default, saved name or platform guessed
 // from the ID. A discovered phone may also have a live relay registration.
-func (a *engine) phoneLocked(c config.Config, id string) (protocol.DeviceInfo, bool) {
-	if !otherDevice(&c, id) || c.Hidden(id) || c.Token == "" || c.Routes[id].Conflict != 0 {
-		return protocol.DeviceInfo{}, false
+func (a *engine) pullSourceLocked(c config.Config, id string) pullSource {
+	var source pullSource
+	if !otherDevice(&c, id) || c.Hidden(id) || c.MacRemovedDeviceIDs[id] || c.Token == "" {
+		return source
 	}
 	local, found := a.discovered[id]
 	found = found && !a.expiredLocked(id)
 	remote := a.netState.devices[id]
 	online := a.netState.connected && remote.Online
+	saved := id == c.DefaultPullID
+	route := c.Routes[id]
+	if saved && route.Fingerprint != "" && !strings.EqualFold(route.Fingerprint, c.PullFingerprint) {
+		source.changed = true
+		return source
+	}
+	if !found && !online {
+		return source
+	}
 	android := func(p protocol.DeviceInfo) bool {
 		return p.DeviceID == id && strings.EqualFold(p.Platform, "android")
 	}
 	// Manual probes authenticate the pin and ID but supply no platform.
-	// Only a live registration for this ID can fill that missing field.
 	if found && local.Platform == "" && online && android(remote) {
 		local.Platform = remote.Platform
 	}
-	if (found && !android(local)) || (online && !android(remote)) {
-		return protocol.DeviceInfo{}, false
+	if found && !android(local) || online && !android(remote) ||
+		found && online && remote.LANCertFP != "" && !strings.EqualFold(local.LANCertFP, remote.LANCertFP) {
+		source.changed = saved
+		return source
 	}
 	allowed := c.Allowed(id)
-	relay := online && allowed&config.Relay != 0
-	if found && allowed&config.Local != 0 {
-		local.LANOnly = !relay
-		return local, true
+	// A pinless registration must not inherit the identity of a pinned LAN
+	// peer. It can still serve an explicit relay-only choice on its own.
+	relay := online && allowed&config.Relay != 0 && (remote.LANCertFP != "" || !found && route.Fingerprint == "")
+	lan := allowed&config.Local != 0 && (found || route.Address != "" || len(remote.LANAddrs) > 0 && remote.LANCertFP != "")
+	source.available = lan || relay
+	phone := remote
+	if found {
+		phone = local
+	} else if phone.LANCertFP == "" && lan && route.Address != "" {
+		// This is a pinned manual LAN probe, never an unpinned relay read.
+		phone.LANCertFP = route.Fingerprint
 	}
-	if online && allowed&config.Local != 0 && (c.Routes[id].Address != "" || (len(remote.LANAddrs) > 0 && remote.LANCertFP != "")) {
-		remote.LANOnly = !relay
-		return remote, true
-	}
-	return remote, relay
+	phone.LANOnly = !relay
+	source.phone = phone
+	fp := phone.LANCertFP
+	binding, pin := c.PullBinding, c.PullFingerprint
+	c.SetPullSource(id, fp)
+	source.changed = saved && (c.DefaultPullID != id || binding != c.PullBinding || pin == "" || !strings.EqualFold(pin, fp))
+	source.available = source.available && !source.changed && c.DefaultPullID == id && route.Conflict == 0
+	source.identity = pullIdentity{binding: c.PullBinding, fingerprint: strings.ToLower(fp), generation: c.GroupGeneration, session: a.netState.session, epoch: a.groupEpoch}
+	return source
 }
 
 func (a *engine) pullPhone(req command) {
@@ -70,7 +92,7 @@ func (a *engine) pullPhone(req command) {
 	}
 	reply := event{"event": "phoneClipboard", "id": req.ID, "target": req.Target, "session": req.Session, "groupEpoch": req.GroupEpoch, "kind": "error"}
 	auth := a.store.Network()
-	phone, ok := a.phoneLocked(auth, req.Target)
+	phone, ok := a.selectedPhoneLocked(auth, req.Target, req.PullKey, req.UseDefault)
 	if !ok {
 		reply["message"] = "请选择在线且通道可用的 Android 手机，并保持手机 AirClip 在前台。"
 		_ = a.emit(reply)
@@ -81,7 +103,19 @@ func (a *engine) pullPhone(req command) {
 	a.phonePull = pending
 	a.workers.Go(func() {
 		defer cancel()
-		result, err := phoneclip.Pull(ctx, a.store.Network, auth, phone)
+		// Pull checks this snapshot again between a LAN probe and the
+		// actual read. Never let a stale choice proceed to the relay.
+		currentConfig := func() config.Config {
+			a.peerMu.Lock()
+			defer a.peerMu.Unlock()
+			c := a.store.Network()
+			peer, ok := a.selectedPhoneLocked(c, req.Target, req.PullKey, req.UseDefault)
+			if a.phonePull != pending || !ok || !phone.LANOnly && peer.LANOnly {
+				return config.Config{}
+			}
+			return c
+		}
+		result, err := phoneclip.Pull(ctx, currentConfig, auth, phone)
 		a.peerMu.Lock()
 		defer a.peerMu.Unlock()
 		if a.phonePull != pending {
@@ -94,7 +128,7 @@ func (a *engine) pullPhone(req command) {
 		a.store.GroupLock.RLock()
 		defer a.store.GroupLock.RUnlock()
 		current := a.store.Network()
-		peer, live := a.phoneLocked(current, req.Target)
+		peer, live := a.selectedPhoneLocked(current, req.Target, req.PullKey, req.UseDefault)
 		switch {
 		case err == context.DeadlineExceeded:
 			reply["message"] = "拉取超时，请保持手机 AirClip 在前台后重试。"

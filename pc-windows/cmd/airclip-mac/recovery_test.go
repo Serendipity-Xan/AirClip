@@ -55,6 +55,23 @@ func TestRecoveryWithoutUDPDeliversOnce(t *testing.T) {
 	if m := q.phases(); m["success"] != 1 || len(q.bodies) != 0 || len(a.recovery) != 0 || a.waiting != nil {
 		t.Fatalf("expected exactly one delivery, got %v", m)
 	}
+
+	// UDP resumes after HTTPS recovery. The same ID should update the row,
+	// not requeue the completed drop or create a second device.
+	returned := q.p
+	returned.Name = "back on UDP"
+	a.acceptDiscoveryLocked(a.discoveryEpoch, a.store.Network().Token, []protocol.DeviceInfo{returned})
+	rows := q.out.next(t, "devices")["devices"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows after UDP resumed, want one", len(rows))
+	}
+	row := rows[0].(map[string]any)
+	if row["id"] != returned.DeviceID || row["name"] != returned.Name || row["lanOnline"] != true {
+		t.Fatal("UDP did not refresh the recovered peer")
+	}
+	if m := q.phases(); len(m) != 0 || len(q.bodies) != 0 || a.waiting != nil {
+		t.Fatalf("UDP return replayed the completed drop: %v", m)
+	}
 }
 
 func TestRecoveryRejectsStaleResults(t *testing.T) {
