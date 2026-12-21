@@ -14,6 +14,7 @@ struct Record: Codable {
     // group generation. Never infer a batch from filenames, peers or dates.
     let batch: String?
     let index, total: Int?
+    let lanResume: String?
     var clipboardFailed, clipboardPreserved, unconfirmed, partial, saveFailed: Bool?
     var state, note: String
 
@@ -40,6 +41,7 @@ struct Record: Codable {
             total = nil
         }
         unconfirmed = e.unconfirmed
+        lanResume = e.lanResume
         route = e.route == "" ? nil : e.route
         state = e.phase ?? "failed"
         note = e.message ?? ""
@@ -57,7 +59,9 @@ struct Record: Codable {
     }
 
     func canRetry(group: String) -> Bool {
-        sending && unconfirmed != true && (state == "failed" || state == "cancelled") && group == self.group && !target.isEmpty && !path.isEmpty
+        guard sending, group == self.group, !target.isEmpty, !path.isEmpty else { return false }
+        if lanResume != nil { return state == "failed" }
+        return unconfirmed != true && (state == "failed" || state == "cancelled")
     }
 
     var hasFile: Bool {
@@ -92,7 +96,7 @@ struct Record: Codable {
                 "ClipboardFailed": clipboardFailed == true, "ClipboardPreserved": clipboardPreserved == true,
                 "Unconfirmed": unconfirmed == true, "Kind": kind, "CanOpen": file,
                 "CanCopy": canCopy,
-                "CanRetry": canRetry(group: group)]
+                "CanRetry": canRetry(group: group), "CanResume": lanResume != nil]
     }
 }
 
@@ -100,6 +104,9 @@ struct Journal {
     private(set) var records: [Record] = []
     private(set) var active: [String: CoreEvent] = [:]
     private(set) var revision: UInt64 = 0
+    // Disk-only shadows protect active, unconfirmed LAN sends across app death.
+    // History clearing must not erase them. No progress writes or session IDs.
+    private var lanPending: [String: Record] = [:]
     private var recentText: [String: String] = [:]
     // Publication may precede transfer completion (single item), or follow it
     // (atomic batch). Only local IDs and outcomes survive between these events.
@@ -189,12 +196,20 @@ struct Journal {
                (event.done ?? 0) == 0, let value = boardRevision() {
                 receiveRevisions[id] = value
             }
+            if active[id] == nil, event.direction == "send", event.lanResume != nil {
+                var pending = Record(event, group: group)
+                pending.state = "failed"
+                pending.unconfirmed = true
+                pending.note = "局域网传输中断，请核对回执并续传"
+                lanPending[id] = pending
+            }
             active[id] = event
             // Keep the completed slot while a possible retry is being verified.
             // The active row shadows it until the receiver reports the result.
             return nil
         case "success", "failed", "cancelled", "duplicate", "responded":
             settle(id)
+            lanPending.removeValue(forKey: id)
             let started = active.removeValue(forKey: id) != nil
             let copied = earlyCopies.removeValue(forKey: id)
             defer { if waitingForCopy[id] == nil { receiveRevisions.removeValue(forKey: id) } }
@@ -318,12 +333,13 @@ struct Journal {
         for (id, task) in active {
             settle(id)
             var record = Record(task, group: group)
-            if task.phase == "stored" { record.unconfirmed = true }
+            if task.phase == "stored" || task.lanResume != nil { record.unconfirmed = true }
             record.state = "failed"
             record.note = "服务中断，请先检查对方是否已收到"
             records.insert(record, at: 0)
         }
         active.removeAll()
+        lanPending.removeAll()
         records = Array(records.prefix(200))
         let retained = Set(records.map(\.id))
         recentText = recentText.filter { retained.contains($0.key) }
@@ -396,7 +412,8 @@ struct Journal {
         guard revision == review.revision, review.ids.isDisjoint(with: retrying) else { return false }
         let kept = records.filter { !review.ids.contains($0.id) }
         guard records.count - kept.count == review.ids.count else { return false }
-        try queue.sync { try Self.write(kept, to: file) }
+        let snapshot = Array(lanPending.values) + kept
+        try queue.sync { try Self.write(snapshot, to: file) }
         records = kept
         for id in review.ids { recentText.removeValue(forKey: id) }
         // Live tasks, progress slots, replay guards and pending delivery survive.
@@ -412,13 +429,20 @@ struct Journal {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
-    private mutating func save() {
+    mutating func checkpointLAN(_ id: String, completion: @escaping (Bool) -> Void) {
+        guard lanPending[id] != nil else { completion(false); return }
+        save(completion: completion)
+    }
+
+    private mutating func save(completion: ((Bool) -> Void)? = nil) {
         revision &+= 1
-        queue.async { [records, file, onFailure] in
+        let snapshot = Array(lanPending.values) + records
+        queue.async { [file, onFailure] in
             do {
-                try Self.write(records, to: file)
+                try Self.write(snapshot, to: file)
+                if let completion { DispatchQueue.main.async { completion(true) } }
             } catch {
-                DispatchQueue.main.async { onFailure?() }
+                DispatchQueue.main.async { onFailure?(); completion?(false) }
             }
         }
     }

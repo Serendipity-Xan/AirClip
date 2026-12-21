@@ -55,6 +55,12 @@ extension AppDelegate {
             waitID = event.id ?? ""
             waitTarget = event.target ?? ""
             waitPanel.show(event, name: devices.peer(waitTarget)?.name ?? "设备")
+        case "checkpointLAN":
+            guard let id = event.id else { return }
+            journal.checkpointLAN(id) { [weak core] saved in
+                core?.send(["op": "checkpointLAN", "id": id, "saved": saved])
+            }
+            return
         case "retried", "retryRejected":
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
         case "pairQR", "pairURI": handlePairing(event, board: board); return
@@ -248,12 +254,13 @@ extension AppDelegate {
 
     func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
-    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, dropped: Bool = false) {
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, lanResume: String? = nil, dropped: Bool = false) {
         guard state != nil, devices.peer(id) != nil else { offline(); return }
         // File inspection and folder streaming run in the helper, off AppKit's main thread.
         guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
         if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
         var command: Command = ["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths]
+        if let lanResume { command["lanResume"] = lanResume }
         if dropped { command["startedAtMs"] = Int64(Date().timeIntervalSince1970 * 1000) }
         core.send(command)
     }
@@ -324,8 +331,13 @@ extension AppDelegate {
             panel.informativeText = type == .typeDirectory
                 ? "将重新打包文件夹「\(url.lastPathComponent)」中的全部当前内容，包括上次发送后新增或修改的文件。请确认这些内容均可发送，且对方未收到完整文件。"
                 : "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
+            if row.lanResume != nil {
+                guard type == .typeRegular else { report("请重新选择原文件。", error: true); return }
+                panel.messageText = "核对并续传至 \(peer.name) · \(peer.id.suffix(6))？"
+                panel.informativeText = "仅在局域网核对原文件、设备和回执。若已交付则不再发送；否则只补对方确认缺少的分片。若会话过期，请确认对方未收到后重新选择文件发送。"
+            }
             panel.addButton(withTitle: "取消")
-            panel.addButton(withTitle: "重新发送")
+            panel.addButton(withTitle: row.lanResume == nil ? "重新发送" : "核对并续传")
             let epoch = core.groupEpoch
             panel.beginSheetModal(for: window) { [weak self] result in
                 guard result == .alertSecondButtonReturn, let self = self, self.state != nil,
@@ -335,7 +347,7 @@ extension AppDelegate {
                 guard current?[.type] as? FileAttributeType == type else {
                     self.report("源文件类型已变化，请重新选择。", error: true); return
                 }
-                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory)
+                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory, lanResume: row.lanResume)
             }
         case "openFile":
             if !NSWorkspace.shared.open(url) { report("无法打开文件。", error: true) }

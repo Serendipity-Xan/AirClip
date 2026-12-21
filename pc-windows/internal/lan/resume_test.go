@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -13,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
+	"airclip/pc-windows/internal/receiver"
 	"airclip/pc-windows/internal/transfer"
 )
 
@@ -256,4 +260,79 @@ func TestResumeGuards(t *testing.T) {
 	}
 	receiptCall(t, restarted, resumeReq(id), 409)
 	receiptCall(t, restarted, receiptReq("multipart/init", ""), 409)
+}
+
+type resumeObserver struct {
+	*digestProbe
+	incoming []string
+}
+
+func (o *resumeObserver) OnIncoming(m protocol.TransferMeta, group string) *transfer.Task {
+	if group != "synthetic-group" {
+		return nil
+	}
+	o.incoming = append(o.incoming, m.TransferID)
+	return transfer.Incoming(m)
+}
+func (*resumeObserver) OnClipboardSent(string, string, int, error) {}
+
+func TestResumeObserverAndStaging(t *testing.T) {
+	for _, mode := range []string{"healthy", "changed", "truncated"} {
+		t.Run(mode, func(t *testing.T) {
+			cache, err := receiver.NewCacheManager(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir, ledger := t.TempDir(), t.TempDir()
+			get := func() config.Config {
+				return config.Config{DeviceID: "desk", Token: "synthetic-group", ReceiveDir: dir}
+			}
+			o := &resumeObserver{digestProbe: &digestProbe{}}
+			var published []string
+			o.Aggregator = receiver.NewAggregator(receiver.AggregatorOptions{
+				GetConfig: get, Cache: cache, Clipboard: o, EchoGuard: clipboard.NewEchoGuard(0),
+				OnPublished: func(m protocol.TransferMeta, path, text string) {
+					published = append(published, m.TransferID)
+				},
+			})
+			defer o.Close()
+			s, mux := newReceiptServerMux(t, get, o, ledger)
+			id := receiptCall(t, mux, receiptReq("multipart/init", ""), 200)["transfer_id"].(string)
+			receiptCall(t, mux, receiptReq("multipart/"+id+"/0", "abc"), 200)
+			staging := s.mpSessions[id].file
+			if mode == "truncated" {
+				if err := staging.Truncate(2); err != nil {
+					t.Fatal(err)
+				}
+				receiptCall(t, mux, resumeReq(id), 409)
+				if receiptCall(t, mux, receiptReq("receipt", ""), 200)["state"] != "unknown" {
+					t.Fatal("truncated file was advertised for recovery")
+				}
+				return
+			}
+			rotated := receiptCall(t, mux, resumeReq(id), 200)["transfer_id"].(string)
+			if len(o.incoming) != 1 || o.incoming[0] != id || id == rotated {
+				t.Fatal("lost the original observer task or reused a wire ID")
+			}
+			want, state, count := 200, "delivered", 1
+			if mode == "changed" {
+				if _, err := staging.WriteAt([]byte("x"), 0); err != nil {
+					t.Fatal(err)
+				}
+				want, state, count = 409, "unknown", 0
+			}
+			receiptCall(t, mux, receiptReq("multipart/"+rotated+"/complete", ""), want)
+			if len(published) != count || count == 1 && published[0] != id {
+				t.Fatal("unexpected publication", published)
+			}
+			if files, err := os.ReadDir(dir); err != nil || len(files) != count {
+				t.Fatal(files, err)
+			}
+			reopened := newReceiptMux(t, get, o, ledger)
+			if receiptCall(t, reopened, receiptReq("receipt", ""), 200)["state"] != state {
+				t.Fatal("bad receipt after restart")
+			}
+			receiptCall(t, reopened, receiptReq("multipart/init", ""), 409)
+		})
+	}
 }

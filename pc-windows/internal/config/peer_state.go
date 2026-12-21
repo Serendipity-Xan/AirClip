@@ -1,6 +1,7 @@
 package config
 
 import (
+	"maps"
 	"runtime"
 	"slices"
 )
@@ -17,6 +18,16 @@ type PeerState struct {
 	Platform    string `json:"platform,omitempty"`
 }
 
+// LANPeerVersion fences work across identity and visibility changes, not IP
+// changes. Presentation-only removal invalidates old work without blocking
+// a new authenticated incoming transfer.
+func (c Config) LANPeerVersion(id string) uint64 {
+	if runtime.GOOS == "darwin" {
+		return c.MacLANPeerVersions[id]
+	}
+	return c.WindowsPeerVersion(id)
+}
+
 func (c Config) WindowsPeerVersion(id string) uint64 {
 	if runtime.GOOS != "windows" {
 		return 0
@@ -27,7 +38,7 @@ func (c Config) WindowsRemoved(id string) bool {
 	return runtime.GOOS == "windows" && c.WindowsPeers[id].Removed
 }
 
-// Called under the Windows store lock, before saving. Changes are durable in
+// Called under the desktop store lock, before saving. Changes are durable in
 // the same commit as the preferences, even if send-peers.json lags or fails.
 func (c *Config) updatePeerVersions(old Config) {
 	changed := map[string]bool{}
@@ -45,6 +56,26 @@ func (c *Config) updatePeerVersions(old Config) {
 		if r.Fingerprint != "" && r.Fingerprint != c.Routes[id].Fingerprint {
 			changed[id] = true
 		}
+	}
+	if runtime.GOOS == "darwin" {
+		for id, removed := range c.MacRemovedDeviceIDs {
+			if removed && !old.MacRemovedDeviceIDs[id] {
+				changed[id] = true
+			}
+		}
+		for id, removed := range old.MacRemovedDeviceIDs {
+			if removed && !c.MacRemovedDeviceIDs[id] {
+				changed[id] = true
+			}
+		}
+		c.MacLANPeerVersions = maps.Clone(old.MacLANPeerVersions)
+		if len(changed) != 0 && c.MacLANPeerVersions == nil {
+			c.MacLANPeerVersions = make(map[string]uint64)
+		}
+		for id := range changed {
+			c.MacLANPeerVersions[id]++
+		}
+		return
 	}
 	for id, state := range c.WindowsPeers {
 		if state.Removed != old.WindowsRemoved(id) || state.Added != old.WindowsPeers[id].Added {

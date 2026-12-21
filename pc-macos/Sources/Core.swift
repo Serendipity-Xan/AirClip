@@ -61,6 +61,7 @@ struct CoreEvent: Decodable {
     let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
     let direction, device, target, phase, path: String?
     let storageOffer: String?
+    let lanResume: String? // private journal commitment, never sent to WebKit
     let body: Data? // Private phoneClipboard bytes, decoded off the main queue.
     let size, done, speed, deadlineMs: Int64?
     let paths, ids: [String]?

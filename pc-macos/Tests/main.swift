@@ -278,6 +278,7 @@ struct PasteboardTests {
         try verifyTaskEvents(folder: folder, message: message)
         try verifyJournal(folder: folder, message: message)
         try verifyHistoryScopes(folder: folder, message: message)
+        try verifyResumeDuringClear(folder: folder, message: message)
         try verifyAutomaticCopy(board: board, icon: icon, folder: folder, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
     }
@@ -340,6 +341,25 @@ struct PasteboardTests {
         precondition(restored.records.count == 2 && restored.records[1].id == "legacy")
         precondition(restored.records[1].clipboardPreserved == nil && restored.records[1].clipboardFailed == nil)
         try FileManager.default.removeItem(at: url)
+    }
+
+    @MainActor private static func verifyResumeDuringClear(folder: URL, message: (Command) throws -> CoreEvent) throws {
+        let dir = folder.appendingPathComponent("resume-clear")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        var history = Journal(folder: dir)
+        let running = try message(["event":"transfer", "id":"active", "phase":"running", "direction":"send",
+                                   "target":"peer", "path":"/fixture", "lanResume":"checkpoint", "kind":"file"])
+        history.update(running, group: "test")
+        history.update(try message(["event":"transfer", "id":"old", "phase":"failed", "direction":"send"]), group: "test")
+        let cleared = try history.clear(history.review(.all)!, retrying: [])
+        precondition(cleared && history.records.isEmpty && history.active.count == 1)
+        let restarted = Journal(folder: dir)
+        precondition(restarted.records.count == 1 && restarted.records[0].lanResume == "checkpoint")
+        precondition(restarted.records[0].canRetry(group: "test") && !restarted.records[0].canRetry(group: "other"))
+        history.update(try message(["event":"transfer", "id":"active", "phase":"success", "direction":"send"]), group: "test")
+        history.flush()
+        precondition(Journal(folder: dir).records.map(\.state) == ["success"])
+        print("Verified active LAN checkpoint survives scoped history clearing")
     }
 
     @MainActor private static func verifyHistoryScopes(folder: URL, message: (Command) throws -> CoreEvent) throws {

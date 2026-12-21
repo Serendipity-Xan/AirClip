@@ -196,6 +196,17 @@ func (a *engine) send(req command) {
 		a.notice("error", "发送忙碌，请等待当前发送完成或先取消等待")
 		return
 	}
+	// A continuation is not a new send. Never offer another route, even if
+	// the selected device is currently reachable only through the server.
+	if req.LANResume != "" {
+		p, ok := a.livePeerLocked(req.Target)
+		if !ok || req.ID == "" || req.Op != "send" || req.Kind != "files" || len(req.approved) != 1 || !req.approved[0].Mode().IsRegular() || req.RetryFolder {
+			a.rejected(req, req.Target, "请确认原设备在局域网在线并选择原文件")
+			return
+		}
+		a.startSendLocked(req, p)
+		return
+	}
 	// A cached LAN endpoint can outlive the phone's connection. Probe it
 	// before giving up the wait for P2P or an explicit storage choice.
 	if p, ok := a.livePeerLocked(req.Target); ok && !req.isDrop() && !canStore(c, req.Target) && !canWaitForDirect(c, req.Target) {

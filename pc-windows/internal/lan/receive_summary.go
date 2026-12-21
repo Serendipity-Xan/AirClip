@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -53,7 +55,7 @@ func (r *receiveBatch) recent(now time.Time) bool {
 }
 
 func receivePeer(c config.Config, id string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("receive-view1:%x:%d:%q:%q:%d", sha256.Sum256([]byte(c.Token)), c.ReceiptEpoch, c.DeviceID, id, c.WindowsPeerVersion(id)))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("receive-view1:%x:%d:%q:%q:%d", sha256.Sum256([]byte(c.Token)), c.ReceiptEpoch, c.DeviceID, id, c.LANPeerVersion(id)))))
 }
 
 func receiveBatchID(path string) string { return strings.TrimPrefix(filepath.Base(path), "cancel-") }

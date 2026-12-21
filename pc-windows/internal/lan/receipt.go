@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +23,6 @@ import (
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/transfer"
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -43,7 +45,7 @@ func StartReceiptServer(preferredPort int, cert *CertBundle, getConfig func() co
 	return s.start(preferredPort, cert, getConfig, ingestor, stores...)
 }
 
-// EnableLANReceipts opts this Windows receiver into v1. dir must outlive the
+// EnableLANReceipts opts this desktop receiver into v1. dir must outlive the
 // receive cache. No filenames, credentials, device IDs or contents are stored.
 func (s *Server) EnableLANReceipts(dir string) error {
 	if strings.TrimSpace(dir) == "" {
@@ -101,12 +103,18 @@ type lanReceipt struct {
 func (b *receiptBook) item(c config.Config, m protocol.TransferMeta, digest string) *lanReceipt {
 	group := sha256.Sum256([]byte(c.Token))
 	key := sha256.Sum256([]byte(fmt.Sprintf("lan1:%x:%d:%q:%q:%q:%d", group, c.ReceiptEpoch, m.FromDeviceID, m.ToDeviceID, m.BatchID, m.BatchIndex)))
+	// Keep the claim path stable across identity changes (no replay), but
+	// never report an old Mac peer's claim as this incarnation's receipt.
+	// Existing Windows receipts use the original fingerprint unchanged.
 	identity := sha256.Sum256([]byte(fmt.Sprintf("%x:%d:%d:%s", key, m.BatchTotal, m.Size, digest)))
+	if runtime.GOOS == "darwin" {
+		identity = sha256.Sum256([]byte(fmt.Sprintf("%x:%d", identity, c.LANPeerVersion(m.FromDeviceID))))
+	}
 	return &lanReceipt{
 		receiptBook: b, path: filepath.Join(b.dir, hex.EncodeToString(key[:])),
 		fingerprint: hex.EncodeToString(identity[:]), digest: digest, cancelPath: b.cancelPath(c, m),
 		group: group, epoch: c.ReceiptEpoch, generation: c.GroupGeneration,
-		from: m.FromDeviceID, to: m.ToDeviceID, version: c.WindowsPeerVersion(m.FromDeviceID),
+		from: m.FromDeviceID, to: m.ToDeviceID, version: c.LANPeerVersion(m.FromDeviceID),
 	}
 }
 
@@ -120,7 +128,7 @@ func (e *lanReceipt) check() error {
 
 func (e *lanReceipt) checkRoute() error {
 	c := e.s.getConfig()
-	if c.GroupGeneration != e.generation || c.ReceiptEpoch != e.epoch || sha256.Sum256([]byte(c.Token)) != e.group || c.DeviceID != e.to || c.WindowsPeerVersion(e.from) != e.version || c.Hidden(e.from) || c.Routes[e.from].Conflict != 0 || c.Allowed(e.from)&config.Local == 0 {
+	if c.GroupGeneration != e.generation || c.ReceiptEpoch != e.epoch || sha256.Sum256([]byte(c.Token)) != e.group || c.DeviceID != e.to || c.LANPeerVersion(e.from) != e.version || c.Hidden(e.from) || c.Routes[e.from].Conflict != 0 || c.Allowed(e.from)&config.Local == 0 {
 		return errReceiptRoute
 	}
 	return nil
@@ -265,17 +273,9 @@ func (e *lanReceipt) confirm() error {
 	if err = syncRecord(f, prefix+e.fingerprint); err != nil {
 		return err
 	}
-	src, err := windows.UTF16PtrFromString(f.Name())
-	if err != nil {
-		return err
-	}
-	dst, err := windows.UTF16PtrFromString(e.path)
-	if err != nil {
-		return err
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	err = windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	err = moveReceipt(f.Name(), e.path, true)
 	if err == nil && e.view != nil {
 		e.view.saved.Add(1)
 	}

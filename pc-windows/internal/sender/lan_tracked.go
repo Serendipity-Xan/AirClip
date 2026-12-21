@@ -1,9 +1,10 @@
+//go:build windows || darwin
+
 package sender
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -95,9 +96,10 @@ func (s *Sender) SendTrackedLAN(ctx context.Context, p protocol.DeviceInfo, batc
 }
 
 type LANBatchHooks struct {
-	RequireGap bool
-	Negotiated func() error
-	Stop       func(index int, whole bool) error
+	RequireResume bool
+	RequireGap    bool
+	Negotiated    func() error
+	Stop          func(index int, whole bool) error
 }
 
 // SendTrackedLANWithCancel binds explicit desktop actions to the exact ledger
@@ -120,6 +122,9 @@ func (s *Sender) SendTrackedLANWithCancel(ctx context.Context, p protocol.Device
 	ep, err := s.receiptPeer(ctx, p)
 	if err != nil {
 		return PushResult{}, err
+	}
+	if hooks.RequireResume && !ep.resumable {
+		return PushResult{}, ErrDeliveryUnconfirmed
 	}
 	if !ep.capable {
 		return PushResult{}, errors.New("对方不支持查询局域网回执，未发送")
@@ -311,28 +316,17 @@ func (ep *receiptEndpoint) sendTrackedItem(ctx context.Context, base *http.Clien
 	if err := wait(); err != nil {
 		return PushResult{}, err
 	}
-	// Hold a write/delete-denying handle from digest verification through
+	// Hold the selected handle from digest verification through
 	// commit. Use sections of that handle, never a second path lookup.
 	lease, err := ep.s.beginLANRecovery(ep.cfg, ep.peer, it)
 	if err != nil {
 		return PushResult{}, err
 	}
 	defer lease.close()
-	file := lease.(*windowsLANSession).file
-	h := sha256.New()
-	reader := io.NewSectionReader(file, 0, it.size)
-	for left := it.size; left > 0; {
-		if err := wait(); err != nil {
-			return PushResult{}, err
-		}
-		n, err := io.CopyN(h, reader, min(left, 4<<20))
-		if err != nil {
-			return PushResult{}, errSourceChanged
-		}
-		left -= n
-	}
-	if hex.EncodeToString(h.Sum(nil)) != digest {
-		return PushResult{}, errSourceChanged
+	file := lease.(*recoverySession).file
+	open, err := verifiedLANRanges(file, it, digest, wait)
+	if err != nil {
+		return PushResult{}, err
 	}
 	if err := wait(); err != nil {
 		return PushResult{}, err
@@ -355,9 +349,7 @@ func (ep *receiptEndpoint) sendTrackedItem(ctx context.Context, base *http.Clien
 			return PushResult{}, err
 		}
 	}
-	it.openRange = func(offset, length int64) (io.ReadCloser, error) {
-		return io.NopCloser(io.NewSectionReader(file, offset, length)), nil
-	}
+	it.openRange = open
 	it.openBody = func() (io.ReadCloser, error) { return it.openRange(0, it.size) }
 	// The outer lease already owns the handle. No second lease/reopen is
 	// needed by the shared multipart session, which reads via openRange.

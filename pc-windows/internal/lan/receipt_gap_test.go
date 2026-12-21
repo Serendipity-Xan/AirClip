@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -106,6 +108,7 @@ func TestReceiptGap(t *testing.T) {
 					poll("", false, 409)
 				case "remove":
 					c.WindowsPeers = map[string]config.PeerState{"phone": {Removed: true, Version: 2}}
+					c.MacLANPeerVersions = map[string]uint64{"phone": 2}
 					poll("", false, 409)
 				}
 				receiptCall(t, mux, next, 409)
