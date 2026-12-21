@@ -85,26 +85,47 @@ enum Clipboard {
         publish(kind: event.kind ?? "", paths: event.paths ?? [], text: event.text, board: board)
     }
 
+    enum AutoCopy: Equatable { case copied, preserved, failed }
+
+    @MainActor static func publishReceived(_ event: CoreEvent, journal: Journal,
+                                           board: NSPasteboard) -> AutoCopy {
+        guard let expected = journal.publicationRevision(ids: event.ids ?? []),
+              expected == board.changeCount else { return .preserved }
+        return write(kind: event.kind ?? "", paths: event.paths ?? [], text: event.text,
+                     board: board, expected: expected)
+    }
+
     @MainActor static func publish(kind: String, paths: [String], text: String? = nil,
                                    board: NSPasteboard = .general) -> Bool {
+        write(kind: kind, paths: paths, text: text, board: board, expected: nil) == .copied
+    }
+
+    @MainActor private static func write(kind: String, paths: [String], text: String?,
+                                         board: NSPasteboard, expected: Int?) -> AutoCopy {
+        // Check again after loading an image or preparing a large list of URLs.
+        func commit(_ objects: [NSPasteboardWriting]) -> AutoCopy {
+            if let expected, board.changeCount != expected { return .preserved }
+            board.clearContents()
+            return board.writeObjects(objects) ? .copied : .failed
+        }
         let objects: [NSPasteboardWriting]
         switch kind {
         case "text":
-            guard let text = text else { return false }
+            guard let text = text else { return .failed }
             objects = [text as NSString]
         case "image":
-            guard let path = paths.first else { return false }
+            guard let path = paths.first, FileManager.default.isReadableFile(atPath: path) else { return .failed }
             if let image = NSImage(contentsOfFile: path), image.isValid {
-                board.clearContents()
-                if board.writeObjects([image]) { return true }
+                let result = commit([image])
+                // Never clear a second time during automatic delivery.
+                if result != .failed || expected != nil { return result }
             }
             objects = [URL(fileURLWithPath: path) as NSURL]
         case "files":
-            guard !paths.isEmpty else { return false }
+            guard !paths.isEmpty, paths.allSatisfy(FileManager.default.isReadableFile(atPath:)) else { return .failed }
             objects = paths.map { URL(fileURLWithPath: $0) as NSURL }
-        default: return false
+        default: return .failed
         }
-        board.clearContents()
-        return board.writeObjects(objects)
+        return commit(objects)
     }
 }

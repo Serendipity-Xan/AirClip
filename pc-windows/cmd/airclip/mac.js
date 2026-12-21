@@ -116,6 +116,7 @@ function recordRow(r, mini = false) {
   const {time, peer} = recordDetails(r, !mini);
   const channel = r.Route ? route(r.Route) : r.State === 'success' ? '未知通道' : '未连接';
   const result = r.State === 'responded' ? '已响应拉取' : r.State === 'cancelled' && r.Route === 'offline' && r.Unconfirmed ? '已撤回' : r.Unconfirmed ? '<strong class="warn">交付未确认</strong>' :
+    r.ClipboardPreserved ? '已接收，保留本机剪贴板' :
     r.ClipboardFailed ? '<strong class="warn">已接收，复制失败</strong>' : r.State === 'failed' ? '<strong class="danger">失败</strong>' :
     r.State === 'cancelled' ? '已取消' : '已完成';
   const action = (op, label, key) => command(op, r.ID, label, mini ? key : '');
