@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -21,13 +23,7 @@ func (e *lanReceipt) partial(ctx context.Context, oldID string, result map[strin
 		}
 	}
 	s.mpMu.Unlock()
-	if sess == nil || !sess.canWrite() {
-		return false
-	}
-	// File.Stat is safe against concurrent Close; a missing, truncated or
-	// otherwise unusable staging file must not be advertised as recoverable.
-	info, err := sess.file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != sess.totalSize {
+	if sess == nil || !sess.canWrite() || !sess.stagingIntact() {
 		return false
 	}
 
@@ -40,7 +36,7 @@ func (e *lanReceipt) partial(ctx context.Context, oldID string, result map[strin
 	s.mpMu.Lock()
 	defer s.mpMu.Unlock()
 	id := sess.id
-	if s.mpSessions[id] != sess || (oldID != "" && oldID != id) || s.expired(sess) || !sess.canWrite() || e.check() != nil || ctx.Err() != nil {
+	if s.mpSessions[id] != sess || (oldID != "" && oldID != id) || s.expired(sess) || !sess.canWrite() || sess.receipt.check() != nil || e.check() != nil || ctx.Err() != nil {
 		return false
 	}
 	sess.mu.Lock()
@@ -55,8 +51,9 @@ func (e *lanReceipt) partial(ctx context.Context, oldID string, result map[strin
 			return false
 		}
 		delete(s.mpSessions, oldID)
+		// Rotate only the wire capability. The observer and publication must
+		// continue to identify the same locally admitted task.
 		sess.id = id
-		sess.meta.TransferID = id
 		sess.lastActivity = time.Now()
 		s.mpSessions[id] = sess
 	}

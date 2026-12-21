@@ -122,7 +122,7 @@ function recordRow(r, mini = false) {
   const controls = (r.CanOpen && !mini ? action('openFile', '打开文件') : '') +
     (r.CanOpen ? action('reveal', '在 Finder 中显示', 'folder') : '') +
     (r.CanCopy ? action('copy', '重新复制', 'copy') : '') +
-    (r.CanRetry && !mini ? action('retry', '重试') : '') +
+    (r.CanRetry && !mini ? action('retry', r.CanResume ? '核对并续传' : '重试') : '') +
     (r.State === 'failed' && !mini ? action('dismiss', '移除') : '');
   return `<article class="row record" ${!mini && highlighted === r.ID ? 'aria-current="true"' : ''}>${documentIcon(r.Name)}<div class="grow">
     <h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)}</h3><p class="cut">${peer} · ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p>
@@ -237,7 +237,7 @@ function failedTasks() {
   return heading(`需要处理 · ${failed.length}`) + `<div class="list task-failures">${failed.map(r =>
     `<article class="row"><div class="grow"><h3 class="cut" title="${esc(r.Name)}">${esc(r.Name)} · ${esc(r.Peer)}</h3>
      <p class="warn">${esc(r.Note || '传输中断')}</p><p>${bytes(r.Bytes || 0)} / ${r.Size < 0 ? '大小未知' : bytes(r.Size)}</p></div>
-     <div class="actions">${command('dismiss', r.ID, '移除')}${r.CanRetry ? command('retry', r.ID, '重试') : ''}</div></article>`).join('')}</div>`;
+     <div class="actions">${command('dismiss', r.ID, '移除')}${r.CanRetry ? command('retry', r.ID, r.CanResume ? '核对并续传' : '重试') : ''}</div></article>`).join('')}</div>`;
 }
 const relayConnected = () => s.ready && s.network?.connected && !s.network.disconnected;
 function inviteGroups() {

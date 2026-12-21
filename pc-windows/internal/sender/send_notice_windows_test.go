@@ -31,7 +31,7 @@ func TestSendNoticeLANRetry(t *testing.T) {
 				item := uploadItem{task: task, size: 1, openRange: func(int64, int64) (io.ReadCloser, error) {
 					return io.NopCloser(strings.NewReader("x")), nil
 				}}
-				u := windowsLANSession{item: item, s: ep.s, cfg: ep.cfg, peer: ep.peer.DeviceID}
+				u := recoverySession{item: item, s: ep.s, cfg: ep.cfg, peer: ep.peer.DeviceID}
 				puts := 0
 				tr := trackedTransport{endpoint: ep, next: relayTransportFunc(func(r *http.Request) (*http.Response, error) {
 					puts++
@@ -69,7 +69,7 @@ func TestSendNoticeLANRetry(t *testing.T) {
 
 func TestSendNoticeLANOverlappingRetries(t *testing.T) {
 	task, got := noticeTask(t)
-	u := windowsLANSession{item: uploadItem{task: task}}
+	u := recoverySession{item: uploadItem{task: task}}
 	u.beginRetry()
 	u.beginRetry()
 	u.endRetry(true)

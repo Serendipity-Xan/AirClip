@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -14,7 +16,6 @@ import (
 	"airclip/pc-windows/internal/config"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/transfer"
-	"golang.org/x/sys/windows"
 )
 
 const cancelPrefix = "cancelled:v1:"
@@ -114,15 +115,7 @@ func writeBatchRecord(path, prefix string, total int) error {
 	if err = syncRecord(f, prefix+strconv.Itoa(total)); err != nil {
 		return err
 	}
-	src, err := windows.UTF16PtrFromString(f.Name())
-	if err != nil {
-		return err
-	}
-	dst, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	return windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH)
+	return moveReceipt(f.Name(), path, false)
 }
 
 // An explicitly negotiated file can own a batch only when admitted alone.

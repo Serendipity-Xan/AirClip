@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package sender
 
 import (
@@ -364,4 +366,10 @@ func (ep receiptEndpoint) inspectGap(ctx context.Context, client *http.Client, i
 	}
 	partial, err := parseLANPartial(fields, size, old)
 	return false, partial, err
+}
+
+// SupportsLANResume requires both versions, on a fresh identity-bound ping.
+func (s *Sender) SupportsLANResume(ctx context.Context, p protocol.DeviceInfo) (bool, error) {
+	ep, err := s.receiptPeer(ctx, p)
+	return ep.resumable, err
 }
