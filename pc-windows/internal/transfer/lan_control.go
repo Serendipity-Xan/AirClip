@@ -58,7 +58,7 @@ type lanReply struct {
 // EnableLANControl is opt-in before Sync. The optional policy check must
 // be a nonblocking config snapshot, never call back into transfer.
 func (t *Task) EnableLANControl(check ...func() error) {
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
 		return
 	}
 	registry.Lock()

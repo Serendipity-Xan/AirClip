@@ -230,7 +230,7 @@ struct PasteboardTests {
         precondition(history.tasks.isEmpty)
         let textID = reloaded.records[0].id
         precondition(history.text(textID) == "private-body")
-        precondition(history.clear(ifUnchanged: history.revision)) // A receiving batch can have a gap between files.
+        precondition(try! history.clear(history.review(.all)!, retrying: [])) // A receiving batch can have a gap between files.
         precondition(history.text(textID) == nil && history.records.isEmpty)
         history.update(try job("three", 2, "paused", remote: true), group: peers.group)
         history.update(try job("two", 1, "running"), group: peers.group)
@@ -239,7 +239,7 @@ struct PasteboardTests {
         precondition(history.tasks[0]["path"] == nil && history.tasks[0]["Path"] == nil)
         history.update(transfer, group: peers.group)
         precondition(history.tasks.compactMap { $0["Bytes"] as? Int64 } == [100, 30, 30])
-        precondition(history.clear(ifUnchanged: history.revision))
+        precondition(history.review(.all) == nil) // A replay did not restore the cleared record.
         history.flush()
         precondition(history.records.isEmpty && Journal(folder: folder).records.isEmpty)
         precondition(history.tasks.compactMap { $0["ID"] as? String } == ["one", "two", "three"])
@@ -250,12 +250,14 @@ struct PasteboardTests {
         precondition(history.control("cancel", id: "", value: selectedJobs)?["ids"] as? [String] == ["three", "two"])
         precondition(history.control("pause", id: "two", value: selectedJobs) == nil)
         precondition(history.control("resume", id: "three", value: "") == nil)
-        let both = try message(["event":"transfer", "id":"three", "phase":"paused", "pausable":true,
+        let both = try message(["event":"transfer", "id":"three", "batch":"batch", "target":"phone",
+                                   "direction":"send", "index":2, "total":3, "phase":"paused", "pausable":true,
                                 "remotePaused":true, "localPaused":true])
         history.update(both, group: peers.group)
         precondition(history.control("resume", id: "three", value: "")?["id"] as? String == "three")
         precondition(history.control("resume", id: "", value: selectedJobs)?["ids"] as? [String] == ["three"])
-        let carrier = try message(["event":"transfer", "id":"three", "phase":"running", "pausable":true,
+        let carrier = try message(["event":"transfer", "id":"three", "batch":"batch", "target":"phone",
+                                   "direction":"send", "index":2, "total":3, "phase":"running", "pausable":true,
                                    "wholePaused":true, "localPaused":false])
         history.update(carrier, group: peers.group)
         precondition(history.control("resume", id: "three", value: "") == nil)
@@ -270,13 +272,15 @@ struct PasteboardTests {
         precondition(history.active.count == 1 && FileManager.default.fileExists(atPath: icon))
         history.interrupt(group: peers.group)
         precondition(history.tasks.isEmpty && history.records[0].state == "failed")
-        precondition(history.clear(ifUnchanged: history.revision))
+        precondition(try! history.clear(history.review(.all)!, retrying: []))
         history.flush()
         precondition(Journal(folder: folder).records.isEmpty && FileManager.default.fileExists(atPath: icon))
         try verifyLegacyHistory(folder: folder, icon: icon, message: message)
         try verifyTaskEvents(folder: folder, message: message)
         try verifyJournal(folder: folder, message: message)
-        try verifyAutomaticCopy(board: board, icon: icon, message: message)
+        try verifyHistoryScopes(folder: folder, message: message)
+        try verifyResumeDuringClear(folder: folder, message: message)
+        try verifyAutomaticCopy(board: board, icon: icon, folder: folder, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
     }
 
@@ -369,6 +373,7 @@ struct PasteboardTests {
         let url = folder.appendingPathComponent("history.json")
         try JSONSerialization.data(withJSONObject: [old]).write(to: url)
         var history = Journal(folder: folder)
+        precondition(history.review(.batch, id: "legacy") == nil && history.review(.one, id: "legacy")?.ids == ["legacy"])
         precondition(history.records.first?.id == "legacy" && history.records[0].hasFile)
         history.update(try message(["event": "transfer", "id": "later", "direction": "send", "phase": "failed"]), group: "A")
         history.flush()
@@ -376,6 +381,105 @@ struct PasteboardTests {
         precondition(restored.records.count == 2 && restored.records[1].id == "legacy")
         precondition(restored.records[1].clipboardPreserved == nil && restored.records[1].clipboardFailed == nil)
         try FileManager.default.removeItem(at: url)
+    }
+
+    @MainActor private static func verifyResumeDuringClear(folder: URL, message: (Command) throws -> CoreEvent) throws {
+        let dir = folder.appendingPathComponent("resume-clear")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        var history = Journal(folder: dir)
+        let running = try message(["event":"transfer", "id":"active", "phase":"running", "direction":"send",
+                                   "target":"peer", "path":"/fixture", "lanResume":"checkpoint", "kind":"file"])
+        history.update(running, group: "test")
+        history.update(try message(["event":"transfer", "id":"old", "phase":"failed", "direction":"send"]), group: "test")
+        let cleared = try history.clear(history.review(.all)!, retrying: [])
+        precondition(cleared && history.records.isEmpty && history.active.count == 1)
+        let restarted = Journal(folder: dir)
+        precondition(restarted.records.count == 1 && restarted.records[0].lanResume == "checkpoint")
+        precondition(restarted.records[0].canRetry(group: "test") && !restarted.records[0].canRetry(group: "other"))
+        history.update(try message(["event":"transfer", "id":"active", "phase":"success", "direction":"send"]), group: "test")
+        history.flush()
+        precondition(Journal(folder: dir).records.map(\.state) == ["success"])
+        print("Verified active LAN checkpoint survives scoped history clearing")
+    }
+
+    @MainActor private static func verifyHistoryScopes(folder: URL, message: (Command) throws -> CoreEvent) throws {
+        let path = folder.appendingPathComponent("same-name.bin")
+        let payload = Data([1, 3, 5])
+        try payload.write(to: path)
+        var journal = Journal(folder: folder)
+        func event(_ id: String, _ batch: String, _ index: Int, _ phase: String,
+                   _ direction: String = "send", _ peer: String = "peer") throws -> CoreEvent {
+            try message(["event":"transfer", "id":id, "batch":batch, "index":index, "total":4,
+                         "direction":direction, "target":peer, "name":"same-name.bin", "phase":phase,
+                         "path":path.path, "pausable":true, "cancellable":true])
+        }
+        let a = try event("a", "first", 0, "running")
+        journal.update(a, group: "G")
+        journal.update(try event("b", "second", 0, "paused"), group: "G")
+        journal.update(try event("q", "second", 1, "queued"), group: "G")
+        journal.update(try event("s", "first", 1, "stored"), group: "G")
+        journal.update(try event("a", "second", 0, "failed"), group: "G")
+        precondition(journal.active["a"]?.batch == "first" && journal.records.isEmpty)
+        for op in ["pause", "resume", "cancel"] {
+            precondition(journal.control(op, id: "", value: #"{"ids":["a","b"],"whole":true}"#) == nil)
+            let id = op == "resume" ? "b" : "a"
+            precondition(journal.control(op, id: id, value: "")?["id"] as? String == id)
+        }
+        let failed = journal.update(try event("f", "first", 2, "failed"), group: "G")!
+        let done = journal.update(try event("d", "first", 3, "success"), group: "G")!
+        let other = journal.update(try event("o", "second", 2, "failed"), group: "G")!
+        let received = journal.update(try event("r", "first", 2, "success", "receive"), group: "G")!
+        let peer = journal.update(try event("p", "first", 2, "cancelled", "send", "elsewhere"), group: "G")!
+        let old = journal.update(try event("old", "first", 2, "failed"), group: "old")!
+        let batch = journal.review(.batch, id: failed.id)!
+        precondition(batch.ids == [failed.id, done.id] && batch.title.contains("批次"))
+        precondition(journal.review(.failed)?.ids == [failed.id, other.id, old.id])
+        precondition(journal.review(.received)?.ids == [received.id])
+        precondition(journal.review(.sent)?.ids == [old.id, peer.id, done.id, failed.id, other.id])
+        precondition(journal.review(.all, id: failed.id) == nil && journal.review(.one) == nil)
+        precondition(journal.review(.batch, id: "first") == nil && journal.review(.batch, id: "a") == nil)
+        precondition(try! !journal.clear(batch, retrying: [failed.id]))
+        journal.flush()
+        let restored = Journal(folder: folder)
+        precondition(restored.review(.batch, id: done.id)?.ids == batch.ids && restored.active.isEmpty)
+        precondition(restored.revision == 0 && !restored.canPublish(ids: ["r"]))
+        let rows = restored.rows(group: "G")
+        precondition(rows.filter { $0["Batch"] as? String == done.id }.count == 2)
+        let json = try JSONSerialization.data(withJSONObject: rows)
+        precondition(!String(decoding: json, as: UTF8.self).contains("elsewhere"))
+        precondition(rows.allSatisfy { $0["Path"] == nil && $0["target"] == nil })
+        // Accepting a retry consumes only the original failed record, not its namesake.
+        journal.removeFailure(other.id, retried: true)
+        precondition(try! !journal.clear(batch, retrying: []))
+        precondition(journal.review(.one, id: other.id) == nil && journal.review(.one, id: failed.id) != nil)
+        let tasks = journal.tasks.compactMap { $0["ID"] as? String }
+        precondition(try! journal.clear(journal.review(.batch, id: done.id)!, retrying: []))
+        precondition(journal.records.map(\.id) == [old.id, peer.id, received.id])
+        precondition(journal.tasks.compactMap { $0["ID"] as? String } == tasks && journal.active.count == 4)
+        precondition(journal.review(.batch, id: done.id) == nil)
+        let text = try message(["event":"transfer", "id":"txt", "direction":"receive", "kind":"text",
+                                "phase":"success", "text":"memory only"])
+        let textID = journal.update(text, group: "G")!.id
+        precondition(try! journal.clear(journal.review(.one, id: received.id)!, retrying: []))
+        precondition(journal.text(textID) == "memory only")
+        precondition(try! journal.clear(journal.review(.received)!, retrying: []))
+        precondition(journal.text(textID) == nil && journal.update(text, group: "G") == nil)
+        precondition(try! journal.clear(journal.review(.failed)!, retrying: []))
+        precondition(Journal(folder: folder).records.map(\.id) == [peer.id])
+        precondition(try! journal.clear(journal.review(.sent)!, retrying: []))
+        precondition(Journal(folder: folder).records.isEmpty && journal.active.count == 4)
+        let current = try Data(contentsOf: path)
+        precondition(current == payload)
+        var broken = Journal(folder: path) // Not a directory: the atomic write must fail.
+        let retained = broken.update(text, group: "G")!.id
+        let review = broken.review(.all)!
+        do {
+            _ = try broken.clear(review, retrying: [])
+            preconditionFailure("Reported a failed clear as successful")
+        } catch {
+            precondition(broken.revision == review.revision && broken.text(retained) == "memory only")
+        }
+        print("Verified scoped history, persistence failure, batch control and retry isolation")
     }
 
     @MainActor private static func verifyTaskEvents(folder: URL, message: (Command) throws -> CoreEvent) throws {
@@ -411,14 +515,15 @@ struct PasteboardTests {
         history.update(try event("stored", "interrupted"), group: "A")
         history.interrupt(group: "A")
         precondition(!history.records[0].canRetry(group: "A"))
-        precondition(history.clear(ifUnchanged: history.revision))
+        precondition(try! history.clear(history.review(.all)!, retrying: []))
         precondition(history.update(done, group: "B") == nil && history.records.isEmpty)
         history.flush()
     }
 
-    @MainActor private static func verifyAutomaticCopy(board: NSPasteboard, icon: String,
+    @MainActor private static func verifyAutomaticCopy(board: NSPasteboard, icon: String, folder: URL,
                                                        message: (Command) throws -> CoreEvent) throws {
-        var journal = Journal(folder: nil)
+        var journal = Journal(folder: folder)
+        defer { journal.flush() }
         var captures = 0
         func receive(_ id: String, _ phase: String, kind: String = "text") throws -> Record? {
             var fields: Command = ["event": "transfer", "direction": "receive", "phase": phase, "id": id,
@@ -514,7 +619,7 @@ struct PasteboardTests {
         try publish(["no-start"], "text", .preserved)
         _ = try receive("partial", "running", kind: "file")
         _ = try receive("partial", "success", kind: "file")
-        precondition(journal.clear(ifUnchanged: journal.revision))
+        precondition(try! journal.clear(journal.review(.all)!, retrying: []))
         try publish(["partial"], "files", .copied)
         _ = try receive("disabled", "running")
         _ = journal.published(ids: ["disabled"], result: .copied)
@@ -590,7 +695,7 @@ struct PasteboardTests {
                                    "target": "offline", "id": "timeout", "path": file.path, "route": ""])
         let failed = history.update(timeout, group: "test")!
         precondition(row(history, failed.id)["Route"] as? String == "" && failed.canRetry(group: "test"))
-        let preview = history.revision
+        let preview = history.review(.all)!
         // J24: interleave two writes before their respective transfers finish.
         let limit = "private-body" + String(repeating: "é", count: 32762)
         precondition(limit.utf8.count == 65536)
@@ -637,11 +742,11 @@ struct PasteboardTests {
         precondition(history.update(first, group: "test") == nil)
         let fileID = history.records[0].id
         history.update(try receive("second", "running"), group: "test")
-        let beforePublish = history.revision
+        let beforePublish = history.review(.all)!
         precondition(history.published(ids: ["first", "second", "unknown"], result: .failed).isEmpty)
-        precondition(history.revision == beforePublish)
+        precondition(history.revision == beforePublish.revision)
         let finished = history.published(ids: ["first", "second"], result: .failed)
-        precondition(finished.map(\.id) == [fileID] && !history.clear(ifUnchanged: beforePublish))
+        precondition(finished.map(\.id) == [fileID] && !(try! history.clear(beforePublish, retrying: [])))
         checkFailure(history, fileID, canCopy: true)
         let second = try receive("second", "success", ["kind": "file", "path": file.path])
         precondition(history.update(second, group: "test") == nil) // atomic delivery already announced
@@ -661,7 +766,7 @@ struct PasteboardTests {
             precondition(resolved.count == 1 && (resolved[0].clipboardFailed == true) == !automatic)
         }
         // J18: protect the newly completed records, then confirm against a fresh version.
-        precondition(!history.clear(ifUnchanged: preview))
+        precondition(!(try! history.clear(preview, retrying: [])))
         history.flush()
         let restored = Journal(folder: folder)
         precondition(restored.records.map(\.id) == history.records.map(\.id))
@@ -670,7 +775,7 @@ struct PasteboardTests {
         checkFailure(restored, fileID, canCopy: true)
         let disk = try String(contentsOf: folder.appendingPathComponent("history.json"), encoding: .utf8)
         precondition(!disk.contains("private-body") && !disk.contains("token=example"))
-        precondition(history.clear(ifUnchanged: history.revision))
+        precondition(try! history.clear(history.review(.all)!, retrying: []))
         history.flush()
         let contents = try Data(contentsOf: file)
         precondition(Journal(folder: folder).records.isEmpty && contents == payload)
@@ -691,9 +796,9 @@ struct PasteboardTests {
         precondition(pending.published(ids: ids, result: .failed).isEmpty)
         precondition(!pending.canPublish(ids: ids) && pending.revision == revision)
         for changeGroup in [true, false] {
-            var cleared = Journal(folder: nil)
+            var cleared = Journal(folder: folder)
             cleared.update(partial, group: "test")
-            precondition(cleared.clear(ifUnchanged: cleared.revision) && cleared.canPublish(ids: ids))
+            precondition((try! cleared.clear(cleared.review(.all)!, retrying: [])) && cleared.canPublish(ids: ids))
             if changeGroup { cleared.forgetText() } else { cleared.interrupt(group: "test") }
             precondition(!cleared.canPublish(ids: ids) && cleared.records.isEmpty)
         }

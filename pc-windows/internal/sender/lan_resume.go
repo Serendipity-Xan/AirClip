@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package sender
 
 import (
@@ -105,7 +107,7 @@ func (ep receiptEndpoint) resumeItem(ctx context.Context, client *http.Client, i
 		defer stopControl()
 		it.task.SetBytes(latest.ReceivedBytes)
 		endpoint := base + "multipart/" + latest.transferID + "/"
-		session := &windowsLANSession{s: ep.s, cfg: ep.cfg, peer: ep.peer.DeviceID, item: it}
+		session := &recoverySession{s: ep.s, cfg: ep.cfg, peer: ep.peer.DeviceID, item: it}
 		if err := latest.putMissing(ctx, session, client, endpoint); err != nil {
 			return PushResult{}, err
 		}
@@ -123,7 +125,7 @@ func (ep receiptEndpoint) resumeItem(ctx context.Context, client *http.Client, i
 
 // PUTs retain Windows' bounded same-offset retries. No POST is retried and
 // the leased source stays open until even the cancelled workers have exited.
-func (p *LANPartial) putMissing(ctx context.Context, u *windowsLANSession, client *http.Client, endpoint string) error {
+func (p *LANPartial) putMissing(ctx context.Context, u *recoverySession, client *http.Client, endpoint string) error {
 	if p.ReceivedBytes == u.item.size {
 		return nil
 	}

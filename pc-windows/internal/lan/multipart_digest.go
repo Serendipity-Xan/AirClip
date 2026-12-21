@@ -48,3 +48,14 @@ func (s *lanMultipartSession) hashReady(ctx context.Context, index int, data []b
 	}
 	return s.task.Wait(ctx)
 }
+
+// An open handle can outlive a deleted or replaced staging path on macOS.
+// Publication uses the path, so checking the handle alone is not sufficient.
+func (s *lanMultipartSession) stagingIntact() bool {
+	info, err := s.file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != s.totalSize {
+		return false
+	}
+	path, err := os.Lstat(s.filePath)
+	return err == nil && os.SameFile(info, path)
+}

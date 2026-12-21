@@ -53,10 +53,10 @@ const b = {...a, id:'android-654321', alias:'Tablet', pullKey:'opaque-b'};
 const update = (devices, defaultPull = '', extra = {}) => context.window.airclipUpdate({
   ready:true, lanReady:true, network, target:pc.id, defaultTarget:pc.id, defaultPull, devices:[pc, ...devices], ...extra});
 const home = () => $('section').innerHTML;
-const button = (html, action, id) => {
+const button = (html, action, id, value) => {
   const tags = html.match(/<button\b[^>]*>/g).map(tag =>
     Object.fromEntries([...tag.matchAll(/data-(\w+)="([^"]*)"/g)].map(([, k, v]) => [k, v])));
-  const data = tags.find(d => d.action === action && (id === undefined || d.id === id));
+  const data = tags.find(d => d.action === action && (id === undefined || d.id === id) && (value === undefined || d.value === value));
   assert.ok(data, `Missing ${action} button`);
   return () => run(`action(${JSON.stringify(data)})`);
 };
@@ -157,3 +157,45 @@ assert.equal(requests.length, 0);
 button(home(), 'cancelPhone', 'request-two')();
 assert.deepEqual(requests.splice(0), [{op:'cancelPhone', id:'request-two', value:'', session:network.session, groupEpoch:network.groupEpoch}]);
 console.log('Verified LAN-only desktop choices and request-specific cancellation');
+
+// Test the actual rendered scope, including a delayed click after a new snapshot.
+const item = {Name:'<file>', Peer:'phone', Sending:true, State:'failed', CanRetry:true,
+  At:'2026-01-01T00:00:00Z', Batch:'a', Index:0, Total:3, ID:'a'};
+const records = [item, {...item, ID:'b', Batch:'b'}, {...item, ID:'c', Index:1, CanRetry:false, State:'success'},
+  {...item, Sending:false, CanRetry:false, Batch:'', ID:'old'}];
+const task = {State:'running', Cancellable:true, Pausable:true, ID:'live-a', Batch:'A', Total:2, Name:'file'};
+const tasks = [task, {...task, ID:'live-b', Batch:'B'}];
+const refresh = historyRevision => update([], '', {records, tasks, historyRevision});
+refresh('9007199254740993');
+run('navigate(1)');
+const review = (value, id = '') => {
+  const submit = button(home(), 'clear', id, value);
+  return () => {
+    submit();
+    assert.deepEqual(requests.splice(0), [{op:'clear', value, id, historyRevision:'9007199254740993', groupEpoch:'8'}]);
+  };
+};
+review('all')(); review('failed')(); review('one','b')();
+button(home(), 'tab1')();
+assert.match(home(), /清除发送记录 \(3\)/);
+assert.equal(home().match(/清除此批记录/g).length, 2);
+assert.doesNotMatch(home(), /<file>|data-value="all"|data-id="old"/);
+review('batch','a')(); review('one','c')(); review('sent')();
+button(home(), 'retry', 'b')();
+assert.deepEqual(requests.splice(0), [{op:'retry',id:'b',value:'',groupEpoch:'8'}]);
+button(home(), 'tab2')();
+assert.match(home(), /清除接收记录 \(1\)/);
+assert.doesNotMatch(home(), /清除此批记录|data-action="retry"/);
+const delayed = review('received');
+refresh('9007199254740994');
+delayed();
+button(home(), 'tab0')();
+run("selected.add('A'); bulkControl('pause')");
+assert.deepEqual(requests.map(r => JSON.parse(r.value)), [{ids:['live-a'],whole:true}]);
+requests.length = 0;
+run("selected.add('A'); selected.add('B'); bulkControl('pause')");
+assert.deepEqual(requests.map(r => JSON.parse(r.value)), [{ids:['live-a'],whole:true},{ids:['live-b'],whole:true}]);
+requests.length = 0;
+run("detail = 'B'; selected.add('live-b'); bulkControl('pause')");
+assert.deepEqual(requests.map(r => JSON.parse(r.value)), [{ids:['live-b'],whole:false}]);
+console.log('Verified Mac history scopes, rendered revisions, retry and batch selection isolation');

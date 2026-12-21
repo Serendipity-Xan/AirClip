@@ -37,7 +37,7 @@
     status:'已连接', connected:true, disconnected:false, sendLANOnly:true, relayMaxThreads:6, session:'101', groupEpoch:'8'};
   const model = {
     network,
-    ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
+    historyRevision:'42', ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
     name: '我的 MacBook', dir: '~/Downloads/AirClip', theme: 'light', version: '1.0',
     auto: true, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
     devices: [device, {...device, id: 'two', name: '平板'}], tasks: [task],
@@ -441,8 +441,7 @@
     click('cancel'); click('close'); assert(!requests.length, 'cancel without confirmation');
     click('cancel'); click('confirmCancel'); expect('cancel', 'job');
     click('retry'); expect('retry', 'sent');
-    click('dismiss'); click('close'); assert(!requests.length, 'dismiss without confirmation');
-    click('dismiss'); click('confirmDismiss'); expect('dismiss', 'sent');
+    click('clear','[data-value=one]'); assert(requests[0].historyRevision === '42', 'missing native review revision'); expect('clear', 'sent', 'one');
     const finished = {...task, ID:'done', Batch:'set', Total:3, State:'done', Size:100, Bytes:100, Speed:0};
     const first = {...task, ID:'first', Batch:'set', Total:3, Size:100, Bytes:20};
     const second = {...first, ID:'second', Bytes:30};
@@ -477,13 +476,13 @@
     update({tasks:[{...both, Bytes:1}]});
     assert(find('.task').innerText.includes('双方已暂停'), 'pause state lost on progress tick');
     click('resume'); expect('resume','remote');
-    click('bulkResume'); expect('resume','',JSON.stringify({ids:['remote'],whole:true}));
+    click('all'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['remote'],whole:true}));
     update({tasks:[remote]}); click('bulkResume');
     assert(!requests.length && !button('resume'), 'remote pause released locally');
     const carrier = {...first, Sending:false, WholePaused:true};
     update({tasks:[carrier]}); click('detail'); click('bulkResume');
     assert(!requests.length, 'detail released whole batch');
-    click('back'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['first'],whole:true}));
+    click('back'); click('all'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['first'],whole:true}));
     const batch = [finished, first, second, remote];
     const expectGroup = (op, ids, whole) => expect(op, '', JSON.stringify({ids, whole}));
     update({tasks:batch});
@@ -494,17 +493,20 @@
     assert(find('[data-task=set]').checked && find('.track').getAttribute('aria-valuenow') === '60', 'batch tick lost selection');
     click('bulkPause'); expectGroup('pause', ['first','second'], true);
     update({tasks:[finished, {...first, State:'paused'}, second, remote]});
-    click('bulkResume'); expectGroup('resume', ['first'], true);
+    click('bulkResume'); assert(!requests.length, 'empty selection resumed other batches');
+    find('[data-task=set]').click(); click('bulkResume'); expectGroup('resume', ['first'], true);
     click('detail');
     assert(document.querySelectorAll('.task').length === 3 && find('[data-task=done]').disabled, 'detail includes wrong rows');
     find('[data-task=second]').click(); click('bulkPause'); expectGroup('pause', ['second'], false);
     click('all'); click('bulkCancel'); click('close'); assert(!requests.length, 'bulk cancel without confirmation');
-    click('bulkCancel'); update({tasks:[remote]}); click('confirmBulkCancel'); expectGroup('cancel', ['first','second'], false);
+    click('bulkCancel'); update({tasks:[remote]}); click('confirmBulkCancel'); assert(!requests.length, 'stale cancellation accepted');
     assert(!button('back') && !button('resume') && !find('[data-task=remote]').checked, 'stale detail or remote control');
     update({tasks:batch}); click('detail'); click('back'); click('all'); click('bulkCancel'); click('confirmBulkCancel');
-    expectGroup('cancel', ['first','second','remote'], true);
+    const cancelled = requests.shift();
+    assert(cancelled?.op === 'cancel' && cancelled.value === JSON.stringify({ids:['first','second'],whole:true}), 'mixed batch selection');
+    expectGroup('cancel', ['remote'], true);
     update({tasks:[], records:[{...records[0], State:'failed', Note:'<b id="unsafe">failed</b>'}]});
-    assert(!button('retry') && button('dismiss') && !find('#unsafe'), 'unsafe receive failure');
+    assert(!button('retry') && find('[data-action=clear][data-value=one]') && !find('#unsafe'), 'unsafe receive failure');
     update({page:'record:received1'});
     assert(button('tab2').ariaPressed === 'true' && find('.record[aria-current]').innerText.includes(records[1].Name), 'notification receipt');
     update({page:'record:sent'});
@@ -521,7 +523,7 @@
     click('tab2');
     assert(document.querySelectorAll('.record').length === 3 && !button('retry'), 'wrong record filter');
     for (const action of ['copy','openFile','reveal']) { click(action); expect(action, 'received0'); }
-    click('clear'); expect('clear');
+    click('clear'); expect('clear', '', 'received');
     click('nav2'); click('import'); expect('import');
     click('rename');
     for (const value of ['  ', '名'.repeat(49)]) {

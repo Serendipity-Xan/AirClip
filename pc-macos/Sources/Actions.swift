@@ -55,6 +55,12 @@ extension AppDelegate {
             waitID = event.id ?? ""
             waitTarget = event.target ?? ""
             waitPanel.show(event, name: devices.peer(waitTarget)?.name ?? "设备")
+        case "checkpointLAN":
+            guard let id = event.id else { return }
+            journal.checkpointLAN(id) { [weak core] saved in
+                core?.send(["op": "checkpointLAN", "id": id, "saved": saved])
+            }
+            return
         case "retried", "retryRejected":
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
         case "pairQR", "pairURI": handlePairing(event, board: board); return
@@ -254,12 +260,13 @@ extension AppDelegate {
 
     func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
-    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, dropped: Bool = false) {
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, lanResume: String? = nil, dropped: Bool = false) {
         guard state != nil, devices.peer(id) != nil else { offline(); return }
         // File inspection and folder streaming run in the helper, off AppKit's main thread.
         guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
         if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
         var command: Command = ["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths]
+        if let lanResume { command["lanResume"] = lanResume }
         if dropped { command["startedAtMs"] = Int64(Date().timeIntervalSince1970 * 1000) }
         core.send(command)
     }
@@ -308,12 +315,6 @@ extension AppDelegate {
 
     func recordAction(_ op: String, _ id: String, board: NSPasteboard = .general) {
         guard let row = journal.records.first(where: { $0.id == id }) else { return }
-        if op == "dismiss" {
-            guard !retrying.contains(id), row.state == "failed" else { return }
-            journal.removeFailure(id)
-            render()
-            return
-        }
         if op == "retry" && (state == nil || retrying.contains(id) || !row.canRetry(group: devices.group)) { return }
         if op == "copy", let text = journal.text(id) {
             let ok = Clipboard.publish(kind: "text", paths: [], text: text, board: board)
@@ -336,16 +337,23 @@ extension AppDelegate {
             panel.informativeText = type == .typeDirectory
                 ? "将重新打包文件夹「\(url.lastPathComponent)」中的全部当前内容，包括上次发送后新增或修改的文件。请确认这些内容均可发送，且对方未收到完整文件。"
                 : "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
+            if row.lanResume != nil {
+                guard type == .typeRegular else { report("请重新选择原文件。", error: true); return }
+                panel.messageText = "核对并续传至 \(peer.name) · \(peer.id.suffix(6))？"
+                panel.informativeText = "仅在局域网核对原文件、设备和回执。若已交付则不再发送；否则只补对方确认缺少的分片。若会话过期，请确认对方未收到后重新选择文件发送。"
+            }
             panel.addButton(withTitle: "取消")
-            panel.addButton(withTitle: "重新发送")
+            panel.addButton(withTitle: row.lanResume == nil ? "重新发送" : "核对并续传")
+            let epoch = core.groupEpoch
             panel.beginSheetModal(for: window) { [weak self] result in
                 guard result == .alertSecondButtonReturn, let self = self, self.state != nil,
+                      self.core.groupEpoch == epoch,
                       self.journal.records.contains(where: { $0.id == id && $0.canRetry(group: self.devices.group) }) else { return }
                 let current = try? FileManager.default.attributesOfItem(atPath: row.path)
                 guard current?[.type] as? FileAttributeType == type else {
                     self.report("源文件类型已变化，请重新选择。", error: true); return
                 }
-                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory)
+                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory, lanResume: row.lanResume)
             }
         case "openFile":
             if !NSWorkspace.shared.open(url) { report("无法打开文件。", error: true) }
@@ -357,21 +365,30 @@ extension AppDelegate {
         }
     }
 
-    func clearHistory() {
-        guard let window = window, window.attachedSheet == nil else { return }
-        let revision = journal.revision
+    func clearHistory(_ scope: Journal.Scope, id: String, revision: String) {
+        guard let window, window.attachedSheet == nil else { return }
+        let stale = "传输记录或重试状态已变化，未清除。请查看最新记录后重新确认。"
+        guard revision == String(journal.revision), let review = journal.review(scope, id: id),
+              review.ids.isDisjoint(with: retrying) else {
+            report(stale, error: true, notify: false)
+            return
+        }
         let panel = NSAlert()
-        panel.messageText = "清空传输记录？"
-        panel.informativeText = "仅清除已结束任务的本机记录。原文件、已接收文件、进行中的任务和服务器暂存内容都会保留。"
+        panel.messageText = "清除\(review.title)？"
+        panel.informativeText = "仅清除本机已结束的 \(review.ids.count) 条记录，包括关联的临时文本和重试入口。不会删除发送原件或接收文件，不影响进行中、暂停、排队的任务及服务器暂存内容。"
         panel.addButton(withTitle: "取消")
-        panel.addButton(withTitle: "清空记录")
+        panel.addButton(withTitle: "清除 \(review.ids.count) 条记录")
         panel.beginSheetModal(for: window) { [weak self] result in
-            guard result == .alertSecondButtonReturn, let self = self else { return }
-            guard self.journal.clear(ifUnchanged: revision) else {
-                self.report("传输记录已变化，未清空。请查看最新记录后重新确认。", error: true, notify: false)
-                return
+            guard result == .alertSecondButtonReturn, let self else { return }
+            do {
+                guard try self.journal.clear(review, retrying: self.retrying) else {
+                    self.report(stale, error: true, notify: false)
+                    return
+                }
+                self.report("已清除 \(review.ids.count) 条记录，文件已保留。")
+            } catch {
+                self.report("无法保存清理结果，请检查本机存储。", error: true, notify: false)
             }
-            self.report("已清空记录，文件已保留。")
         }
     }
 

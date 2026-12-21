@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package lan
 
 import (
@@ -42,7 +44,7 @@ func noClaim(path string) bool {
 func (b *receiptBook) restartID(c config.Config, m protocol.TransferMeta, fingerprint string) string {
 	p := c.Routes[m.FromDeviceID]
 	mac := hmac.New(sha256.New, b.restartKey[:])
-	fmt.Fprintf(mac, "restart1:%s:%d:%d:%d:%d:%d:%d", fingerprint, m.BatchTotal, c.GroupGeneration, c.WindowsPeerVersion(m.FromDeviceID), p.A, p.B, p.Revision)
+	fmt.Fprintf(mac, "restart1:%s:%d:%d:%d:%d:%d:%d", fingerprint, m.BatchTotal, c.GroupGeneration, c.LANPeerVersion(m.FromDeviceID), p.A, p.B, p.Revision)
 	return hex.EncodeToString(mac.Sum(nil)[:16])
 }
 
