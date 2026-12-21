@@ -68,10 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var refreshWork: DispatchWorkItem?
     private let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     lazy var zone = DropZone(devices: { [weak self] in
-        guard let self = self else { return [] }
-        return self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
-    },
-                             onDrop: { [weak self] id, paths in self?.send(paths, to: id, dropped: true) })
+        guard let self, self.state != nil else { return .init(group: "", peers: []) }
+        let peers = self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
+        return .init(group: self.devices.group, peers: peers)
+    }, onDrop: { [weak self] id, paths in self?.send(paths, to: id, dropped: true) })
     var theme: String { defaults.string(forKey: "theme") ?? "system" }
     var dragKey: String { defaults.string(forKey: "dragKey") ?? "ctrl+shift" }
     var dragEnabled: Bool { defaults.object(forKey: "dragEnabled") as? Bool ?? true }
@@ -317,7 +317,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.orderFrontStandardAboutPanel(nil)
+        if let version = Bundle.main.object(forInfoDictionaryKey: "AirClipPreviewVersion") as? String {
+            NSApp.orderFrontStandardAboutPanel(options: [.applicationVersion: version])
+        } else {
+            NSApp.orderFrontStandardAboutPanel(nil)
+        }
     }
     @objc func quit() { NSApp.terminate(nil) }
     @objc private func showZone() { zone.show() }

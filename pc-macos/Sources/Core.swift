@@ -65,7 +65,7 @@ struct CoreEvent: Decodable {
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
     let allowFiles, groupChanged, localPaused, wholePaused, awaitDelivery: Bool?
-    let unconfirmed: Bool?
+    let unconfirmed, partial: Bool?
     let transferSequence: UInt64?
     let groupEpoch, session: UInt64?
     let op, deviceID, serverURL, status, token: String?

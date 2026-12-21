@@ -93,15 +93,20 @@ func rememberDevice(c *config.Config, p protocol.DeviceInfo) {
 	c.Routes[p.DeviceID] = r
 }
 
+func validLANPeer(c *config.Config, p protocol.DeviceInfo) bool {
+	if !otherDevice(c, p.DeviceID) || strings.TrimSpace(p.LANCertFP) == "" {
+		return false
+	}
+	r := c.Routes[p.DeviceID]
+	return r.Address == "" || (r.Fingerprint != "" && strings.EqualFold(r.Fingerprint, p.LANCertFP))
+}
+
 // Called under peerMu with a snapshot of recent authenticated LAN replies.
 func (a *engine) updatePeers(peers []protocol.DeviceInfo) {
 	c := a.store.Get()
 	a.discovered = make(map[string]protocol.DeviceInfo, len(peers))
 	for _, p := range peers {
-		if !otherDevice(&c, p.DeviceID) || strings.TrimSpace(p.LANCertFP) == "" {
-			continue
-		}
-		if r := c.Routes[p.DeviceID]; r.Address != "" && (r.Fingerprint == "" || !strings.EqualFold(r.Fingerprint, p.LANCertFP)) {
+		if !validLANPeer(&c, p) {
 			continue
 		}
 		p.LANOnly = true

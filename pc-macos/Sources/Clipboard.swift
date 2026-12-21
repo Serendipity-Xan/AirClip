@@ -85,14 +85,15 @@ enum Clipboard {
         publish(kind: event.kind ?? "", paths: event.paths ?? [], text: event.text, board: board)
     }
 
-    enum AutoCopy: Equatable { case copied, preserved, failed }
+    enum AutoCopy: Equatable { case copied, preserved, failed, saved, saveFailed }
 
     @MainActor static func publishReceived(_ event: CoreEvent, journal: Journal,
-                                           board: NSPasteboard) -> AutoCopy {
-        guard let expected = journal.publicationRevision(ids: event.ids ?? []),
-              expected == board.changeCount else { return .preserved }
+                                           board: NSPasteboard) -> AutoCopy? {
+        // Invalid/replayed frames must not settle a still-pending legitimate batch.
+        guard journal.acceptsPublication(event), let ids = event.ids else { return nil }
+        guard let expected = journal.publicationRevision(ids: ids), expected == board.changeCount else { return .preserved }
         return write(kind: event.kind ?? "", paths: event.paths ?? [], text: event.text,
-                     board: board, expected: expected)
+                     board: board, expected: expected, validate: { journal.unchangedFiles(ids: ids) })
     }
 
     @MainActor static func publish(kind: String, paths: [String], text: String? = nil,
@@ -101,11 +102,14 @@ enum Clipboard {
     }
 
     @MainActor private static func write(kind: String, paths: [String], text: String?,
-                                         board: NSPasteboard, expected: Int?) -> AutoCopy {
+                                         board: NSPasteboard, expected: Int?, validate: () -> Bool = { true }) -> AutoCopy {
         // Check again after loading an image or preparing a large list of URLs.
         func commit(_ objects: [NSPasteboardWriting]) -> AutoCopy {
+            guard validate() else { return .failed }
             if let expected, board.changeCount != expected { return .preserved }
-            board.clearContents()
+            let cleared = board.clearContents()
+            // Another owner may have claimed the board during clearContents().
+            if expected != nil, board.changeCount != cleared { return .preserved }
             return board.writeObjects(objects) ? .copied : .failed
         }
         let objects: [NSPasteboardWriting]

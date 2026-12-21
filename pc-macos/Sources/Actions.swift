@@ -71,11 +71,21 @@ extension AppDelegate {
             // The helper's delivery status only confirms the IPC write. For a
             // publish request, the local pasteboard result owns the message.
             if let ids = event.ids, !ids.isEmpty {
+                // Partial deliveries also carry an error frame after publish. Never
+                // replace the local result or notify twice for a consumed batch.
+                guard journal.canPublish(ids: ids) else { return }
+                let failed = event.event == "error" && event.partial != true
+                let result: Clipboard.AutoCopy
                 if event.auto == false {
-                    // No pasteboard write was requested for this delivery.
-                    guard journal.canPublish(ids: ids) else { return }
-                    if let record = journal.published(ids: ids, result: .copied).first { announce(record) }
-                } else if event.event == "status" { return }
+                    result = failed ? .saveFailed : .saved
+                } else {
+                    result = failed ? .failed : .preserved
+                }
+                let finished = journal.published(ids: ids, result: result, partial: event.partial == true)
+                if let record = finished.first { announce(record) }
+                if result != .saved { return }
+                report(event.message ?? "已收到内容。", notify: false)
+                return
             }
             report(event.message ?? "", error: event.event == "error")
             return
@@ -100,14 +110,13 @@ extension AppDelegate {
             return
         case "publish":
             let ids = event.ids ?? []
-            guard journal.canPublish(ids: ids) else { return }
-            let result = Clipboard.publishReceived(event, journal: journal, board: board ?? .general)
-            let finished = journal.published(ids: ids, result: result)
+            guard let result = Clipboard.publishReceived(event, journal: journal, board: board ?? .general) else { return }
+            let finished = journal.published(ids: ids, result: result, partial: event.partial == true)
             // One notification for an atomic delivery. Live items are handled
             // when their terminal transfer events provide the actual paths/text.
             if let record = finished.first { announce(record) }
             if result == .copied {
-                report(event.message ?? "已收到内容并写入剪贴板。")
+                report(event.partial == true ? "批次不完整，已将收到的内容写入剪贴板。" : (event.message ?? "已收到内容并写入剪贴板。"))
             } else if finished.isEmpty && !ids.contains(where: { journal.active[$0]?.direction == "receive" }) {
                 report(result == .preserved ? "已收到，已保留本机剪贴板。" : "已收到，但剪贴板写入失败。", error: result == .failed)
             }
@@ -134,6 +143,10 @@ extension AppDelegate {
     }
 
     private func announce(_ record: Record) {
+        if record.saveFailed == true {
+            report(record.note, error: true)
+            return
+        }
         let failed = record.clipboardFailed == true
         notifications.transfer(phase: record.state, direction: record.sending ? "send" : "receive",
             message: record.note, recordID: record.id, background: inBackground,
@@ -296,7 +309,7 @@ extension AppDelegate {
             report(ok ? "已复制文本" : "无法写入剪贴板", error: !ok)
             return
         }
-        guard !row.path.isEmpty, FileManager.default.isReadableFile(atPath: row.path) else {
+        guard row.hasFile, FileManager.default.isReadableFile(atPath: row.path) else {
             report("文件已移动、删除或不可读取。", error: true); return
         }
         let url = URL(fileURLWithPath: row.path)

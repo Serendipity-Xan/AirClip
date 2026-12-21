@@ -66,7 +66,11 @@ struct PasteboardTests {
         drop.destination = { destination }
         drop.onUnavailable = { warnings += 1 }
         drop.onHover = { highlights.append($0) }
-        drop.onDrop = { id, files in precondition(files == paths); delivered.append(id) }
+        drop.onDrop = { [weak drop] id, files in
+            precondition(files == paths)
+            delivered.append(id)
+            if delivered.count == 1 { precondition(drop?.performDrop(from: board, mask: .copy, at: point) == false) }
+        }
         precondition(drop.beginDrag(from: board, mask: .copy).isEmpty)
         precondition(drop.updateDrag(mask: .copy).isEmpty && warnings == 1 && highlights.isEmpty)
         destination = first
@@ -74,6 +78,8 @@ struct PasteboardTests {
         precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
         destination = FileDropView.Target(group: first.group, id: "tablet")
         precondition(drop.updateDrag(mask: .copy).isEmpty && highlights == [true, false])
+        destination = first // A stale entry cannot become valid again without re-entering.
+        precondition(drop.updateDrag(mask: .copy).isEmpty)
         precondition(!drop.performDrop(from: board, mask: .copy, at: point))
         destination = first
         precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
@@ -265,10 +271,29 @@ struct PasteboardTests {
         precondition(history.clear(ifUnchanged: history.revision))
         history.flush()
         precondition(Journal(folder: folder).records.isEmpty && FileManager.default.fileExists(atPath: icon))
+        try verifyLegacyHistory(folder: folder, icon: icon, message: message)
         try verifyTaskEvents(folder: folder, message: message)
         try verifyJournal(folder: folder, message: message)
         try verifyAutomaticCopy(board: board, icon: icon, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
+    }
+
+    @MainActor private static func verifyLegacyHistory(folder: URL, icon: String,
+                                                       message: (Command) throws -> CoreEvent) throws {
+        // v1.6.0 contains no clipboard outcomes. A later save must keep its rows.
+        let old: Command = ["id": "legacy", "name": "image.png", "peer": "phone", "target": "peer",
+                            "kind": "image", "path": icon, "group": "A", "at": "2025-01-01T00:00:00Z",
+                            "sending": false, "size": 1, "state": "success", "note": ""]
+        let url = folder.appendingPathComponent("history.json")
+        try JSONSerialization.data(withJSONObject: [old]).write(to: url)
+        var history = Journal(folder: folder)
+        precondition(history.records.first?.id == "legacy" && history.records[0].hasFile)
+        history.update(try message(["event": "transfer", "id": "later", "direction": "send", "phase": "failed"]), group: "A")
+        history.flush()
+        let restored = Journal(folder: folder)
+        precondition(restored.records.count == 2 && restored.records[1].id == "legacy")
+        precondition(restored.records[1].clipboardPreserved == nil && restored.records[1].clipboardFailed == nil)
+        try FileManager.default.removeItem(at: url)
     }
 
     @MainActor private static func verifyTaskEvents(folder: URL, message: (Command) throws -> CoreEvent) throws {
@@ -314,8 +339,14 @@ struct PasteboardTests {
         var journal = Journal(folder: nil)
         var captures = 0
         func receive(_ id: String, _ phase: String, kind: String = "text") throws -> Record? {
-            let evt = try message(["event": "transfer", "direction": "receive", "phase": phase, "id": id,
-                                   "kind": kind, "auto": true, "awaitDelivery": true, "text": "remote"])
+            var fields: Command = ["event": "transfer", "direction": "receive", "phase": phase, "id": id,
+                                   "kind": kind == "files" ? "file" : kind, "auto": true, "awaitDelivery": true]
+            if kind == "text" { fields["text"] = "remote" }
+            if id == "first" || id == "second" {
+                fields["batch"] = "pair"
+                fields["index"] = id == "first" ? 0 : 1
+            }
+            let evt = try message(fields)
             return journal.update(evt, group: "test", boardRevision: { captures += 1; return board.changeCount })
         }
         func localCopy() {
@@ -324,9 +355,13 @@ struct PasteboardTests {
         }
         func publish(_ ids: [String], _ kind: String, _ expected: Clipboard.AutoCopy) throws {
             let before = board.changeCount
-            let evt = try message(["event": "publish", "kind": kind, "text": "remote", "ids": ids,
-                                   "paths": ids.map { _ in icon }])
-            let result = Clipboard.publishReceived(evt, journal: journal, board: board)
+            var fields: Command = ["event": "publish", "kind": kind, "ids": ids]
+            if kind == "text" { fields["text"] = "remote" } else { fields["paths"] = ids.map { _ in icon } }
+            let evt = try message(fields)
+            guard let result = Clipboard.publishReceived(evt, journal: journal, board: board) else {
+                precondition(!journal.canPublish(ids: ids) && expected == .preserved && before == board.changeCount)
+                return
+            }
             precondition(result == expected)
             if result == .preserved { precondition(before == board.changeCount) }
             _ = journal.published(ids: ids, result: result)
@@ -350,7 +385,7 @@ struct PasteboardTests {
         _ = try receive("missing", "running", kind: "file")
         let revision = board.changeCount
         let missing = try message(["event": "publish", "kind": "files", "ids": ["missing"],
-                                   "paths": [icon, icon + ".missing"]])
+                                   "paths": [icon + ".missing"]])
         precondition(Clipboard.publishReceived(missing, journal: journal, board: board) == .failed)
         precondition(board.changeCount == revision && board.string(forType: .string) == "remote")
         _ = journal.published(ids: ["missing"], result: .failed)
@@ -372,7 +407,7 @@ struct PasteboardTests {
         _ = try receive("first", "success")
         localCopy()
         _ = try receive("second", "running")
-        try publish(["second", "first"], "files", .preserved)
+        try publish(["first", "second"], "files", .preserved)
         _ = try receive("second", "success")
         precondition(board.string(forType: .string) == "new-local")
         _ = try receive("old", "running")
@@ -392,10 +427,11 @@ struct PasteboardTests {
         _ = try receive("missed", "running")
         try publish(["missed"], "text", .preserved)
         _ = try receive("missed", "success")
-        _ = try receive("no-start", "success")
+        let orphan = try receive("no-start", "success")
+        precondition(orphan?.clipboardPreserved == true && !journal.canPublish(ids: ["no-start"]))
         try publish(["no-start"], "text", .preserved)
-        _ = try receive("partial", "running")
-        _ = try receive("partial", "success")
+        _ = try receive("partial", "running", kind: "file")
+        _ = try receive("partial", "success", kind: "file")
         precondition(journal.clear(ifUnchanged: journal.revision))
         try publish(["partial"], "files", .copied)
         _ = try receive("disabled", "running")
@@ -409,7 +445,42 @@ struct PasteboardTests {
         _ = try receive("restart", "running")
         journal.interrupt(group: "test")
         precondition(journal.publicationRevision(ids: ["restart"]) == nil)
+        try verifyPendingFiles(board: board, message: message)
         print("Passed automatic receive revision guards on private pasteboard")
+    }
+
+    @MainActor private static func verifyPendingFiles(board: NSPasteboard, message: (Command) throws -> CoreEvent) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var journal = Journal(folder: nil)
+        let before = board.changeCount
+        let paths = ["a", "b", "c"].map { dir.appendingPathComponent($0) }
+        for (i, url) in paths.enumerated() {
+            try Data([1]).write(to: url)
+            for phase in ["running", "success"] {
+                let event = try message(["event": "transfer", "phase": phase, "direction": "receive", "kind": "file",
+                                         "batch": i == 2 ? "other" : "pair", "index": i == 2 ? 0 : i,
+                                         "id": url.lastPathComponent, "path": phase == "success" ? url.path : "", "awaitDelivery": true])
+                journal.update(event, group: "test", boardRevision: { board.changeCount })
+            }
+        }
+        func files(_ ids: [String], _ indices: [Int]) throws -> CoreEvent {
+            try message(["event": "publish", "kind": "files", "ids": ids, "paths": indices.map { paths[$0].path }])
+        }
+        for bad in try [files(["a", "c"], [0, 2]), files(["a", "b"], [0]), files(["a", "b"], [1, 0]), files(["b", "a"], [1, 0])] {
+            precondition(Clipboard.publishReceived(bad, journal: journal, board: board) == nil && board.changeCount == before)
+        }
+        let valid = try files(["a", "b"], [0, 1])
+        precondition(journal.acceptsPublication(valid) && journal.unchangedFiles(ids: valid.ids!))
+        try Data([2]).write(to: paths[0], options: .atomic)
+        precondition(Clipboard.publishReceived(valid, journal: journal, board: board) == .failed && board.changeCount == before)
+        let partial = journal.published(ids: valid.ids!, result: .failed, partial: true)
+        precondition(partial.count == 2 && partial.allSatisfy { $0.clipboardNotice(canCopy: false).contains("批次不完整") })
+        precondition(journal.published(ids: valid.ids!, result: .copied).isEmpty)
+        let single = try files(["c"], [2])
+        precondition(Clipboard.publishReceived(single, journal: journal, board: board) == .copied)
+        precondition(Clipboard.read(allowFiles: true, board: board).payload["paths"] as? [String] == [paths[2].path])
     }
 
     @MainActor private static func verifyJournal(folder: URL, message: (Command) throws -> CoreEvent) throws {
@@ -455,6 +526,7 @@ struct PasteboardTests {
         let short = history.update(try receive("short", "success", ["text": limit]), group: "test")!
         checkFailure(history, short.id, canCopy: true)
         precondition(history.text(short.id) == limit)
+        history.update(try receive("delayed", "running"), group: "test")
         let delayed = try receive("delayed", "success", ["text": "small"])
         precondition(history.update(delayed, group: "test") == nil)
         let small = history.published(ids: ["delayed"], result: .failed)
@@ -466,6 +538,7 @@ struct PasteboardTests {
         let disabled = try receive("disabled", "success", ["auto": false, "path": file.path])
         precondition(history.update(disabled, group: "test") != nil)
         precondition(history.published(ids: ["delayed", "disabled"], result: .failed).isEmpty)
+        history.update(try receive("gone", "running"), group: "test")
         let noFile = try receive("gone", "success", ["kind": "file", "path": folder.appendingPathComponent("gone").path])
         precondition(history.update(noFile, group: "test") == nil)
         let gone = history.published(ids: ["gone"], result: .failed)
@@ -477,6 +550,7 @@ struct PasteboardTests {
             precondition(history.text(record.id) == nil)
         }
         // An atomic batch can be published after its first file has already finished.
+        history.update(try receive("first", "running"), group: "test")
         let first = try receive("first", "success", ["kind": "file", "path": file.path])
         precondition(history.update(first, group: "test") == nil)
         let fileID = history.records[0].id
@@ -498,6 +572,7 @@ struct PasteboardTests {
         precondition(history.active["retry"] == nil && history.records.count == originalCount)
         for automatic in [false, true] {
             let id = automatic ? "off-midway" : "on-midway"
+            history.update(try receive(id, "running"), group: "test")
             let held = try receive(id, "success", ["auto": automatic, "awaitDelivery": true, "path": file.path])
             precondition(history.update(held, group: "test") == nil)
             let resolved = history.published(ids: [id], result: automatic ? .copied : .failed)

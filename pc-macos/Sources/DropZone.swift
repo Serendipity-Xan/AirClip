@@ -99,7 +99,8 @@ final class FileDropView: NSView {
     func updateDrag(mask: NSDragOperation) -> NSDragOperation {
         // Finder can change the operation as modifiers change. A different
         // destination requires a fresh drag entry, even if the file is unchanged.
-        let allowed = target != nil && target == destination() && onDrop != nil && mask.contains(.copy)
+        if target != nil && target != destination() { target = nil }
+        let allowed = target != nil && onDrop != nil && mask.contains(.copy)
         highlight(allowed)
         return allowed ? .copy : []
     }
@@ -126,7 +127,9 @@ final class FileDropView: NSView {
         guard let target = target, let onDrop = onDrop, bounds.contains(point),
               !updateDrag(mask: mask).isEmpty else { return false }
         let paths = Self.paths(from: board)
-        guard !paths.isEmpty, target == destination() else { return false }
+        guard !paths.isEmpty, self.target == target, target == destination() else { return false }
+        // Consume before calling out: a handler can re-enter the drag run loop.
+        self.target = nil
         onDrop(target.id, paths)
         return true
     }
@@ -175,19 +178,30 @@ final class DropZone: NSObject {
     @discardableResult
     static func requestPermission() -> Bool { CGRequestListenEventAccess() }
 
-    private let devices: () -> [Device]
+    struct Destinations {
+        let group: String
+        let peers: [Device]
+
+        func resolve(_ id: String, in current: Destinations) -> FileDropView.Target? {
+            guard group == current.group, !id.isEmpty,
+                  peers.contains(where: { $0.id == id }),
+                  current.peers.contains(where: { $0.id == id && $0.hidden != true }) else { return nil }
+            return FileDropView.Target(group: group, id: id)
+        }
+    }
+
+    private let devices: () -> Destinations
     private let onDrop: (String, [String]) -> Void
     private let panel = DeliveryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
-    private var targets: [Device] = []
+    private var destinations: Destinations?
     private var monitors: [Any] = []
     private var timer: Timer?
     private var shortcut: NSEvent.ModifierFlags = [.control, .shift]
     private var trigger = DragTrigger()
     private var probe: Timer?
-    private var wasPressed = false
     private var permissionWatch: Timer?
-    var listening: Bool { probe != nil }
+    var listening: Bool { !monitors.isEmpty }
     var onStatusChange: (() -> Void)?
     private(set) var detectedShortcut = false
     private(set) var acceptedFiles = false
@@ -197,7 +211,7 @@ final class DropZone: NSObject {
     private var hideAt: TimeInterval = 0
     private var workArea = NSRect.zero
 
-    init(devices: @escaping () -> [Device], onDrop: @escaping (String, [String]) -> Void) {
+    init(devices: @escaping () -> Destinations, onDrop: @escaping (String, [String]) -> Void) {
         self.devices = devices
         self.onDrop = onDrop
         super.init()
@@ -230,62 +244,74 @@ final class DropZone: NSObject {
     }
 
     func configure(enabled: Bool, shortcut: String = "ctrl+shift") {
-        guard enabled, let flags = Self.modifiers(shortcut) else { stop(); return }
-        if self.shortcut == flags && listening && Self.hasPermission { return }
-        stop()
+        guard enabled, let flags = Self.modifiers(shortcut) else {
+            if permissionWatch != nil { stop() }
+            return
+        }
+        if self.shortcut != flags { stop() }
         self.shortcut = flags
-        guard Self.hasPermission else { waitForPermission(); return }
-        startListening()
-    }
-
-    // A grant made while System Settings is frontmost need not reactivate
-    // AirClip. Until permission is available, check only authorization status.
-    private func waitForPermission() {
-        guard permissionWatch == nil else { return }
-        let watch = Timer(timeInterval: 2, target: self, selector: #selector(recheckAccess(_:)), userInfo: nil, repeats: true)
-        RunLoop.main.add(watch, forMode: .common)
-        permissionWatch = watch
+        // A permission change in System Settings need not activate AirClip.
+        if permissionWatch == nil {
+            let watch = Timer(timeInterval: 2, target: self, selector: #selector(recheckAccess(_:)), userInfo: nil, repeats: true)
+            watch.tolerance = 0.4
+            RunLoop.main.add(watch, forMode: .common)
+            permissionWatch = watch
+        }
+        refreshAccess()
     }
 
     @objc private func recheckAccess(_ sender: Timer) {
-        guard sender === permissionWatch, Self.hasPermission else { return }
-        sender.invalidate()
-        permissionWatch = nil
-        startListening()
+        if sender === permissionWatch { refreshAccess() }
     }
 
-    private func startListening() {
+    private func refreshAccess() {
+        guard Self.hasPermission else { revokeAccess(); return }
+        guard !listening else { return }
         // Global monitors exclude events directed to AirClip. Neither handler
         // consumes events, reads typed characters, or changes Finder's shortcuts.
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
+        guard let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
             self?.observe(event)
-        }) { monitors.append(global) }
+        }) else { return }
+        monitors.append(global)
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
             self?.observe(event)
             return event
         }) { monitors.append(local) }
-        // Finder's drag tracking can consume mouse/flags events before NSEvent
-        // monitors see them. Sample motion and the chord independently.
+        onStatusChange?()
+    }
+
+    // Only sample while the button is held. Finder can consume subsequent
+    // motion or modifier events in its drag tracking loop.
+    private func startProbe() {
+        guard probe == nil else { return }
         let watch = Timer(timeInterval: 0.05, target: self, selector: #selector(probeDrag(_:)), userInfo: nil, repeats: true)
         RunLoop.main.add(watch, forMode: .common)
         probe = watch
+    }
+
+    private func endProbe() {
+        probe?.invalidate()
+        probe = nil
+        trigger.end()
+        cancelled = false
+    }
+
+    private func revokeAccess() {
+        guard listening else { return }
+        for monitor in monitors { NSEvent.removeMonitor(monitor) }
+        monitors.removeAll()
+        endProbe()
+        detectedShortcut = false
+        acceptedFiles = false
+        if openedByShortcut { hide() }
         onStatusChange?()
-        probeDrag(watch)
     }
 
     func stop() {
         permissionWatch?.invalidate()
         permissionWatch = nil
-        detectedShortcut = false
-        acceptedFiles = false
-        for monitor in monitors { NSEvent.removeMonitor(monitor) }
-        monitors.removeAll()
-        probe?.invalidate()
-        probe = nil
-        wasPressed = false
-        trigger.end()
-        cancelled = false
+        revokeAccess()
         hide()
     }
 
@@ -295,7 +321,7 @@ final class DropZone: NSObject {
 
     private func checkDrag(_ flags: NSEvent.ModifierFlags, dragged: Bool = false) {
         guard !cancelled, !dragging else { return }
-        wasPressed = true
+        startProbe()
         guard trigger.match(at: NSEvent.mouseLocation, dragged: dragged,
                             modifiers: flags.intersection(Self.supported) == shortcut) else { return }
         detectedShortcut = true
@@ -305,9 +331,7 @@ final class DropZone: NSObject {
     }
 
     private func release() {
-        wasPressed = false
-        trigger.end()
-        cancelled = false
+        endProbe()
         if dragging { finishDrag() }
     }
 
@@ -315,7 +339,7 @@ final class DropZone: NSObject {
         guard listening, Self.hasPermission else { return }
         switch event.type {
         case .leftMouseDown:
-            wasPressed = true
+            startProbe()
             cancelled = false
             trigger.begin(at: NSEvent.mouseLocation)
         case .leftMouseUp: release()
@@ -328,12 +352,9 @@ final class DropZone: NSObject {
 
     @objc private func probeDrag(_ sender: Timer) {
         guard sender === probe else { return }
-        guard Self.hasPermission else { stop(); waitForPermission(); onStatusChange?(); return }
-        guard Self.leftDown else {
-            if wasPressed { release() }
-            return
-        }
-        if !wasPressed { cancelled = false }
+        guard Self.hasPermission else { revokeAccess(); return }
+        guard Self.leftDown else { release(); return }
+        guard !cancelled, !dragging else { return }
         let flags = CGEventSource.flagsState(.combinedSessionState)
         checkDrag(.init(rawValue: UInt(flags.rawValue)))
     }
@@ -348,7 +369,7 @@ final class DropZone: NSObject {
         hideAt = ProcessInfo.processInfo.systemUptime + 12
         // Freeze card identity until dismissal. A discovery refresh must never
         // silently retarget an in-progress drop, even for identically named peers.
-        targets = devices().filter { !$0.id.isEmpty }
+        destinations = devices()
         positionPanel()
         panel.orderFrontRegardless()
         let watch = Timer(timeInterval: listening ? 0.05 : 0.5, target: self,
@@ -362,7 +383,8 @@ final class DropZone: NSObject {
         timer = nil
         panel.orderOut(nil)
         workArea = .zero
-        targets.removeAll()
+        destinations = nil
+        panel.contentView = nil
         dragging = false
     }
 
@@ -375,13 +397,14 @@ final class DropZone: NSObject {
     }
 
     @objc private func tick(_ sender: Timer) {
+        guard sender === timer else { return }
         // Without permission, the manual panel only responds to its own AppKit
         // drag destinations and timeout. Never poll global input in that mode.
         guard listening else {
             if !dragging && ProcessInfo.processInfo.systemUptime >= hideAt { hide() }
             return
         }
-        guard Self.hasPermission else { stop(); waitForPermission(); onStatusChange?(); return }
+        guard Self.hasPermission else { revokeAccess(); return }
         if CGEventSource.keyState(.combinedSessionState, key: 53) { // Escape
             cancelled = true
             hide()
@@ -396,6 +419,8 @@ final class DropZone: NSObject {
     }
 
     private func positionPanel() {
+        guard let destinations else { return }
+        let targets = destinations.peers
         let cursor = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main else { return }
         let frame = screen.visibleFrame
@@ -446,10 +471,12 @@ final class DropZone: NSObject {
                 self.cancelled = true
                 self.hide()
             }
-            card.destination = { FileDropView.Target(group: "", id: peer.id) }
+            card.destination = { [weak self, weak card] in
+                guard let self, let card, card.window === self.panel, self.panel.isVisible else { return nil }
+                return destinations.resolve(peer.id, in: self.devices())
+            }
             card.onDrop = { [weak self] id, paths in
                 guard let self = self else { return }
-                guard self.panel.isVisible, self.targets.contains(where: { $0.id == id }) else { return }
                 if self.openedByShortcut {
                     self.acceptedFiles = true
                     self.onStatusChange?()

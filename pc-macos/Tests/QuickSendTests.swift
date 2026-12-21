@@ -83,6 +83,17 @@ struct QuickSendTests {
         selection = .success(paths + [dir.path]); keys.hit("Ctrl+S")
         precondition(deliveries == 1 && pushes == 2)
 
+        let phone = Device(id: "A", name: "Phone", platform: "android")
+        let other = Device(id: "B", name: "Phone", platform: "android")
+        let frozen = DropZone.Destinations(group: "home", peers: [phone])
+        var hidden = phone
+        hidden.hidden = true
+        precondition(frozen.resolve("A", in: .init(group: "work", peers: [phone])) == nil)
+        precondition(frozen.resolve("A", in: .init(group: "home", peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(group: "home", peers: [hidden])) == nil)
+        precondition(frozen.resolve("B", in: .init(group: "home", peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(group: "home", peers: [other, phone]))?.id == "A")
+
         let start = NSPoint(x: 40, y: 40), near = NSPoint(x: 44.99, y: 40), moved = NSPoint(x: 40, y: 56)
         var threshold = DragTrigger()
         threshold.begin(at: start)

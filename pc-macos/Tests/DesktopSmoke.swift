@@ -207,15 +207,28 @@ struct DesktopSmoke {
         try feed(["event": "transfer", "phase": "success", "id": "partial", "direction": "receive",
                   "batch": "gap", "index": 0, "total": 2, "kind": "file", "path": file.path, "awaitDelivery": true])
         precondition(d.journal.clear(ifUnchanged: d.journal.revision))
-        let fields: Command = ["event": "publish", "ids": ["partial"], "kind": "files", "paths": [file.path]]
+        let fields: Command = ["event": "publish", "ids": ["partial"], "kind": "files", "paths": [file.path], "partial": true]
         let publish = try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: fields))
         d.handle(publish, board: partialBoard)
         precondition(Clipboard.read(allowFiles: true, board: partialBoard).payload["paths"] as? [String] == [file.path])
-        let written = partialBoard.changeCount
+        let written = partialBoard.changeCount, notices = d.notice
+        try feed(["event": "error", "ids": ["partial"], "partial": true, "auto": true, "message": "仅收到 1 项，批次不完整"])
+        precondition(d.notice == notices && d.message.contains("批次不完整"))
         d.handle(publish, board: partialBoard)
         precondition(partialBoard.changeCount == written && d.journal.records.isEmpty)
         d.journal.flush()
         precondition(Journal(folder: folder).records.isEmpty)
+        for automatic in [true, false] {
+            let id = automatic ? "publish-failed" : "save-failed"
+            try deliver(["event": "transfer", "phase": "running", "direction": "receive", "kind": "text", "id": id])
+            let before = local.changeCount, notice = d.notice
+            try deliver(["event": "error", "auto": automatic, "ids": [id]])
+            try deliver(["event": "transfer", "phase": "success", "direction": "receive", "kind": "text",
+                         "id": id, "awaitDelivery": true, "auto": automatic])
+            try deliver(["event": "publish", "ids": [id], "kind": "text", "text": "late"])
+            precondition(d.isError && d.message.contains(automatic ? "写入失败" : "保存失败"))
+            precondition(d.notice == notice + 1 && local.changeCount == before && !d.journal.canPublish(ids: [id]))
+        }
     }
 
     static func verifyLaunchAndCommands() {

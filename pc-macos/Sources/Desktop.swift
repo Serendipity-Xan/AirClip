@@ -23,9 +23,12 @@ final class DesktopView: WKWebView {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let allowed = !modal && target != nil && owner?.devices.group == targetGroup &&
-            owner?.devices.destination?.id == target &&
-            sender.draggingSourceOperationMask.contains(.copy) &&
+        guard !modal, let owner, owner.state != nil, let target,
+              owner.devices.group == targetGroup, owner.devices.destination?.id == target else {
+            draggingExited(sender)
+            return []
+        }
+        let allowed = sender.draggingSourceOperationMask.contains(.copy) &&
             FileDropView.hasFileType(sender.draggingPasteboard)
         highlight(allowed)
         return allowed ? .copy : []
@@ -44,8 +47,9 @@ final class DesktopView: WKWebView {
         defer { draggingExited(sender) }
         guard let id = target, prepareForDragOperation(sender) else { return false }
         let paths = FileDropView.paths(from: sender.draggingPasteboard)
-        guard !paths.isEmpty else { return false }
-        owner?.send(paths, to: id, dropped: true)
+        guard !paths.isEmpty, let owner, id == target, prepareForDragOperation(sender) else { return false }
+        target = nil
+        owner.send(paths, to: id, dropped: true)
         return true
     }
 }
