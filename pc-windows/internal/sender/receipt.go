@@ -73,13 +73,10 @@ func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, tr
 		mode = protocol.ModeOffline
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return PushResult{}, ErrDeliveryUnconfirmed
+	case !lan && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout):
+		return PushResult{}, relayGatewayError(resp, transferID != "")
 	default:
-		apiErr := parseAPIError(resp)
-		var api *APIError
-		if !lan && resp.StatusCode == http.StatusGatewayTimeout && errors.As(apiErr, &api) && api.Code == "DELIVERY_UNCONFIRMED" {
-			return PushResult{}, ErrDeliveryUnconfirmed
-		}
-		return PushResult{}, apiErr
+		return PushResult{}, parseAPIError(resp)
 	}
 
 	// Missing/null bytes must not silently confirm an empty file. Read one
@@ -100,4 +97,23 @@ func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, tr
 	}
 	return PushResult{Mode: mode, TransferID: receipt.TransferID, Bytes: *receipt.Bytes,
 		peerConfirmed: mode == protocol.ModeStream && receipt.Mode == protocol.ModeStream && receipt.Delivered}, nil
+}
+
+// A gateway may replace a successful push or multipart completion response
+// after the receiver committed or the server stored the file. Only the
+// service's explicit pre-commit failures are safe to report as ordinary errors.
+func relayGatewayError(resp *http.Response, multipart bool) error {
+	const limit = 4096
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var failure protocol.ErrorResponse
+	if err != nil || len(body) > limit || json.Unmarshal(body, &failure) != nil || !uniqueReceiptFields(body) || failure.OK {
+		return ErrDeliveryUnconfirmed
+	}
+	// Unlike a single push, multipart completion can also time out draining
+	// an already claimed stream (server/internal/api/multipart.go).
+	if (!multipart && resp.StatusCode == http.StatusGatewayTimeout && failure.Code == "RECEIVER_TIMEOUT") ||
+		(resp.StatusCode == http.StatusBadGateway && failure.Code == "STREAM_ABORTED") {
+		return &APIError{StatusCode: resp.StatusCode, Code: failure.Code, Message: failure.Error}
+	}
+	return ErrDeliveryUnconfirmed
 }

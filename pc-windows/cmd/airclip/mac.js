@@ -22,7 +22,7 @@ collapse(narrow.matches);
 let s, page = 0, tab = 0, lastNotice, toastTimer;
 function post(op, id = '', value = '', fields = {}) {
   const message = {op, id, value: String(value), ...fields};
-  if (fields.requestID || ['receiveRelay','ignoreRelay','refreshRelay','revokeRelay','pullPhone','defaultPull'].includes(op)) message.session = s.network.session;
+  if (fields.requestID || ['receiveRelay','ignoreRelay','refreshRelay','revokeRelay','pullPhone','defaultPull','cancelPhone'].includes(op)) message.session = s.network.session;
   if (s?.network?.groupEpoch) message.groupEpoch = s.network.groupEpoch;
   window.webkit.messageHandlers.airclip.postMessage(message);
 }
@@ -175,30 +175,31 @@ function connection(device) {
 // opaque identity stays in memory, never in markup or a button's dataset.
 let phoneRevision = 0;
 const canPull = d => d?.id && d.id !== s.network?.deviceID && !d.hidden && onlinePeer(d) &&
-  d.platform?.toLowerCase() === 'android' && d.canPull === true && !d.pullChanged &&
+  (d.platform?.toLowerCase() === 'android' || (['windows','macos'].includes(d.platform?.toLowerCase()) && onLAN(d) && d.mask !== 0)) &&
+  d.canPull === true && !d.pullChanged &&
   typeof d.pullKey === 'string' && d.pullKey.length > 0;
 const savedPhone = () => s.devices.find(d => d.id === s.defaultPull && !d.hidden);
 function pullHint(phone) {
-  if (!s.defaultPull) return '选择手机拉取一次';
-  if (phone?.pullChanged) return '默认手机身份已变化';
-  if (phone && !onlinePeer(phone)) return `默认手机已离线 · ${nameOf(phone)}`;
-  return canPull(phone) ? `默认 · ${nameOf(phone)}` : '默认手机不可用';
+  if (!s.defaultPull) return '选择来源设备';
+  if (phone?.pullChanged) return '默认设备身份已变化';
+  if (phone && !onlinePeer(phone)) return `默认设备已离线 · ${nameOf(phone)}`;
+  return canPull(phone) ? `默认 · ${nameOf(phone)}` : '默认设备不可用';
 }
 function phoneChoices() {
   const button = (op, id, label, cls = '') =>
     `<button class="${cls}" data-action="${op}" data-id="${esc(id)}" data-value="${phoneRevision}">${label}</button>`;
   const saved = savedPhone();
   const warning = s.defaultPull && !canPull(saved) ? `<p class="warn" role="status">${esc(pullHint(saved))}。${saved?.pullChanged ?
-    '如需继续使用这台手机，请清除默认来源，核对身份后再选择。' : '不会自动改用其他手机。可临时选择，或清除默认来源。'}</p>` : '';
-  const rows = s.devices.filter(canPull).map(d => `<div class="row peer">${tile('phone', 'accent')}
+    '如需继续使用这台设备，请清除默认来源，核对身份后再选择。' : '不会自动改用其他设备。可临时选择，或清除默认来源。'}</p>` : '';
+  const rows = s.devices.filter(canPull).map(d => `<div class="row peer">${tile(deviceIcon(d), 'accent')}
     <div class="grow"><h3 class="cut" title="${esc(nameOf(d))}">${esc(nameOf(d))}</h3>
     <p>${esc(d.id.slice(-6))} · ${peerStatus(d)}</p></div>
     <div class="actions">${d.id === s.defaultPull ? pill('默认来源', 'accent', 'check') :
-      d.canDefaultPull ? button('defaultPull', d.id, '设为默认来源') : '<small title="手机未提供可绑定的设备指纹">仅限单次</small>'}
+      d.canDefaultPull ? button('defaultPull', d.id, '设为默认来源') : '<small title="来源未提供可绑定的设备指纹">仅限单次</small>'}
       ${button('pullPhone', d.id, '拉取一次', 'primary')}</div></div>`);
-  return '<p>请让 Android 手机上的 AirClip 保持前台。「拉取一次」会将文本或图片写入本机剪贴板，不更改默认来源。</p>' +
+  return '<p>电脑仅通过局域网拉取。Android 请保持 AirClip 在前台并确认。拉取一次不会更改默认来源。</p><p>可拉取文本、图片或单个不超过 25 MiB 的文件。多文件或超限请在对方设备主动发送。</p>' +
     warning + heading('拉取来源', s.defaultPull ? button('defaultPull', '', '清除默认来源') : '') +
-    list(rows.join('') || empty('devices', '暂无可用手机，请检查手机网络和传输通道'));
+    list(rows.join('') || empty('devices', '暂无可用来源，请检查设备网络和传输通道'));
 }
 function home() {
   const liveCount = s.tasks.filter(isLive).length;
@@ -208,7 +209,8 @@ function home() {
   const status = s.ready && s.lanReady ? pill('接收已开启', 'good') : pill(s.ready ? '自动发现不可用' : s.error ? '接收已停止' : '正在启动', 'warn');
   const phone = savedPhone();
   const pullDisabled = !networkReady() || s.phonePullBusy ? 'disabled' : '';
-  const choose = `<button data-action="choosePhone" ${pullDisabled}>${s.defaultPull ? '临时选择手机' : '选择拉取来源'}${svg('down')}</button>`;
+  const choose = s.phonePullBusy && s.pullRequest ? command('cancelPhone', s.pullRequest, '取消拉取') :
+    `<button data-action="choosePhone" ${pullDisabled}>${s.defaultPull ? '临时选择设备' : '选择拉取来源'}${svg('down')}</button>`;
   const card = (action, icon, tone, title, hint) => {
     const transfer = action === 'picker' || action === 'push';
     const attrs = action === 'dropzone' ? 'id="drop" title="从 Finder 拖入，或点击打开投递浮窗"' :
@@ -222,7 +224,7 @@ function home() {
       <div class="grid">${card('picker', 'file', 'good', '选择文件', '多选文件或文件夹（ZIP）')}${card('dropzone', 'upload', 'blue', '拖到这里发送', '从 Finder 拖入')}</div>
       ${heading('剪贴板', choose)}
       <div class="grid">${card('push', 'clip', 'purple', '发送剪贴板', '发送当前剪贴板内容')}
-        ${card(canPull(phone) ? 'pullDefault' : 'choosePhone', 'download', 'accent', s.phonePullBusy ? '正在拉取…' : '拉取剪贴板', s.phonePullBusy ? '请保持手机 AirClip 在前台' : pullHint(phone))}</div>
+        ${card(canPull(phone) ? 'pullDefault' : 'choosePhone', 'download', 'accent', s.phonePullBusy ? '正在拉取…' : '拉取剪贴板', s.phonePullBusy ? '等待来源设备响应' : pullHint(phone))}</div>
     </div><div>
       ${heading('正在传输', btn('live', '查看全部' + (liveCount > 1 ? ` (${liveCount})` : '')))}
       <div id="live" class="list">${liveTasks()}</div>
@@ -860,6 +862,9 @@ function action({action: op, id, value}) {
       if (mode === 'hide' || mode === 'remove') post(mode, id);
       return;
     }
+    case 'cancelPhone':
+      if (networkReady() && s.phonePullBusy && id && id === s.pullRequest) post(op, id);
+      return;
     case 'choosePhone':
       if (!dialog.open && networkReady() && !s.phonePullBusy) {
         modal('拉取剪贴板', `<div id="phoneChoices">${phoneChoices()}</div>`, 'phone', btn('refresh', '重新探测', 'radar'));

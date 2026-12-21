@@ -21,8 +21,13 @@ struct Device: Codable, Equatable {
     var pullKey: String?
     var pullChanged, canDefaultPull: Bool?
     var phoneAvailable: Bool {
-        !id.isEmpty && hidden != true && online == true && platform.lowercased() == "android" &&
-            canPull == true && pullChanged != true && pullKey?.isEmpty == false
+        guard !id.isEmpty, hidden != true, online == true, canPull == true,
+              pullChanged != true, pullKey?.isEmpty == false else { return false }
+        switch platform.lowercased() {
+        case "android": return true
+        case "windows", "macos": return available
+        default: return false
+        }
     }
     var prefersP2P: Bool { !available && canDirect == true && serverOnline == true }
     var lan: Bool { lanOnline ?? (online == true && serverOnline != true) }

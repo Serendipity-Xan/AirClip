@@ -83,6 +83,9 @@ func TestCompleteReceipt(t *testing.T) {
 		{"false", true, 200, `{"ok":false,"bytes":6,"transfer_id":"id"}`, ""},
 		{"short", true, 200, `{"ok":true,"bytes":2,"transfer_id":"id"}`, ""},
 		{"wrongID", true, 200, `{"ok":true,"bytes":6,"transfer_id":"other"}`, ""},
+		{"gateway", false, 502, "Bad Gateway", ""},
+		{"proxy-timeout", false, 504, "", ""},
+		{"drain-timeout", false, 504, `{"ok":false,"code":"RECEIVER_TIMEOUT"}`, ""},
 		{"missingID", false, 200, `{"ok":true,"bytes":6}`, ""},
 		{"overshoot", false, 202, `{"ok":true,"bytes":7,"transfer_id":"id"}`, ""},
 	} {

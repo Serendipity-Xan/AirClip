@@ -23,6 +23,27 @@ struct PhonePull {
     let key: String
     let useDefault: Bool
 
+    // The helper publishes only a fully validated file. Never expose paths to the page.
+    static func receivedFile(_ paths: [String]?, directory: String?) -> URL? {
+        guard let paths, paths.count == 1, let path = paths.first, path.hasPrefix("/"), !path.contains("\0"),
+              let directory, directory.hasPrefix("/"), !directory.contains("\0") else { return nil }
+        let file = URL(fileURLWithPath: path)
+        let inbox = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
+        guard file.deletingLastPathComponent().resolvingSymlinksInPath().path == inbox.path,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = attributes[.size] as? NSNumber, bytes.int64Value <= 25 * 1024 * 1024,
+              FileManager.default.isReadableFile(atPath: path) else { return nil }
+        return file
+    }
+
+    @MainActor func write(_ item: NSPasteboardWriting, to board: NSPasteboard) -> Clipboard.AutoCopy {
+        guard board.changeCount == revision else { return .preserved }
+        let cleared = board.prepareForNewContents(with: .currentHostOnly)
+        guard board.changeCount == cleared else { return .preserved }
+        return board.writeObjects([item]) ? .copied : .failed
+    }
+
     func matches(_ devices: Devices) -> Bool {
         devices.matchesPhone(target, key: key, useDefault: useDefault)
     }
@@ -62,21 +83,35 @@ extension AppDelegate {
             return
         }
         if event.kind == "error" {
-            report(event.message ?? "拉取失败，请保持手机 AirClip 在前台。", error: true, notify: false)
+            report(event.message ?? "拉取失败，请检查来源设备。", error: true, notify: false)
             return
         }
-        guard let data = event.body, !data.isEmpty, let item = phoneItem(event.kind, data) else {
-            report("手机剪贴板内容无效。", error: true, notify: false)
+        if event.kind == "queued" {
+            report("对方将单独发送文件，请在传输记录中查看接收结果。")
             return
+        }
+        let item: NSPasteboardWriting
+        let file = event.kind == "files"
+        if file {
+            guard let url = PhonePull.receivedFile(event.paths, directory: state?.dir) else {
+                report("拉取的文件不可用，请检查接收文件夹。", error: true, notify: false)
+                return
+            }
+            item = url as NSURL
+        } else {
+            guard let data = event.body, !data.isEmpty, let content = phoneItem(event.kind, data) else {
+                report("来源设备的剪贴板内容无效。", error: true, notify: false)
+                return
+            }
+            item = content
         }
         let pasteboard = board ?? .general
-        guard pasteboard.changeCount == pull.revision else {
-            report("本机剪贴板已有新内容，未覆盖。", error: true, notify: false)
-            return
+        let prefix = file ? "文件已保存到接收文件夹。" : ""
+        switch pull.write(item, to: pasteboard) {
+        case .preserved: report(prefix + "本机剪贴板已有新内容，未覆盖。", notify: false)
+        case .copied: report(prefix + "已写入本机剪贴板。", notify: false)
+        default: report(prefix + "无法写入本机剪贴板。", error: true, notify: false)
         }
-        pasteboard.prepareForNewContents(with: .currentHostOnly)
-        let copied = pasteboard.writeObjects([item])
-        report(copied ? "已将手机剪贴板写入本机。" : "无法写入本机剪贴板。", error: !copied, notify: false)
     }
 
     private func phoneItem(_ kind: String?, _ data: Data) -> NSPasteboardItem? {

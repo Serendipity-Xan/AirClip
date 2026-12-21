@@ -210,6 +210,13 @@ func TestStorageV1Commit(t *testing.T) {
 		{"offline", 202, `{"ok":true,"mode":"offline","bytes":1,"delivered":true}`, false, false},
 		{"conflicting", 200, `{"ok":true,"mode":"stream","bytes":1,"delivered":false,"Delivered":true}`, false, true},
 		{"lost", 504, `{"code":"DELIVERY_UNCONFIRMED"}`, false, true},
+		{"gateway", 502, "", false, true},
+		{"unavailable", 503, "service unavailable", false, true},
+		{"proxy-timeout", 504, "<html>timeout</html>", false, true},
+		{"conflicting-error", 504, `{"code":"DELIVERY_UNCONFIRMED","Code":"RECEIVER_TIMEOUT"}`, false, true},
+		{"contradictory", 504, `{"ok":true,"code":"RECEIVER_TIMEOUT"}`, false, true},
+		{"wrong-status", 502, `{"code":"RECEIVER_TIMEOUT"}`, false, true},
+		{"aborted", 502, `{"ok":false,"code":"STREAM_ABORTED"}`, false, false},
 		{"unclaimed", 504, `{"code":"RECEIVER_TIMEOUT"}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
