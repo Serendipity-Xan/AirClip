@@ -23,10 +23,13 @@ final class DesktopView: WKWebView {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let allowed = !modal && target != nil && owner?.devices.group == targetGroup &&
-            owner?.devices.destination?.id == target &&
-            sender.draggingSourceOperationMask.contains(.copy) &&
-            sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
+        guard !modal, let owner, owner.state != nil, let target,
+              owner.devices.group == targetGroup, owner.devices.destination?.id == target else {
+            draggingExited(sender)
+            return []
+        }
+        let allowed = sender.draggingSourceOperationMask.contains(.copy) &&
+            FileDropView.hasFileType(sender.draggingPasteboard)
         highlight(allowed)
         return allowed ? .copy : []
     }
@@ -44,8 +47,9 @@ final class DesktopView: WKWebView {
         defer { draggingExited(sender) }
         guard let id = target, prepareForDragOperation(sender) else { return false }
         let paths = FileDropView.paths(from: sender.draggingPasteboard)
-        guard !paths.isEmpty else { return false }
-        owner?.send(paths, to: id, dropped: true)
+        guard !paths.isEmpty, let owner, id == target, prepareForDragOperation(sender) else { return false }
+        target = nil
+        owner.send(paths, to: id, dropped: true)
         return true
     }
 }
@@ -140,13 +144,15 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             return URL(fileURLWithPath: path).lastPathComponent
         } ?? ""
         let lan = state?.lanReady == true
-        let version = state?.version ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        let version = state?.version ?? (Bundle.main.object(forInfoDictionaryKey: "AirClipPreviewVersion") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
         return ["name": state?.name ?? "AirClip", "version": version,
                 "platform": "macOS", "server": networkInfo?.connected == true, "network": networkSnapshot(),
                 "ready": state != nil, "online": lan, "lanReady": lan, "qrReady": qrReady,
                 "joined": state?.joined == true, "auto": state?.auto == true, "dir": folder,
                 "theme": theme, "accent": airClipAccentKey(),
-                "devices": devices.rows, "defaultTarget": devices.preferred, "phonePullBusy": phonePull != nil,
+                "devices": devices.rows, "defaultTarget": devices.preferred,
+                "defaultPull": devices.defaultPull, "phonePullBusy": phonePull != nil,
                 "relayInvites": relayInvites.map(\.row),
                 "relayOutgoing": (relayOutgoing ?? []).map(\.row), "outgoingLoaded": relayOutgoing != nil,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
@@ -156,6 +162,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "singleImageMode": state?.singleImageMode ?? "bitmap", "batchMode": state?.batchMode ?? "atomic",
                 "target": devices.selected, "tasks": journal.tasks, "records": journal.rows(group: devices.group),
                 "dragEnabled": dragEnabled, "dragKey": dragKey, "permission": DropZone.hasPermission,
+                "dragListening": zone.listening, "dragDetected": zone.detectedShortcut, "dragAccepted": zone.acceptedFiles,
                 "autostart": login == .enabled, "approval": login == .requiresApproval,
                 "message": message, "error": isError, "notice": notice, "page": page]
     }
@@ -268,6 +275,16 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
         case "server", "disconnect", "reconnect", "lanOnly", "threads", "route", "resolve", "address", "limits", "rename", "alias",
              "showToken", "generateToken", "vpsGet", "vpsSet":
             networkAction(op, id, value, request)
+        case "defaultPull":
+            guard loaded, state != nil, phonePull == nil, let info = networkInfo,
+                  let session = info.session, info.groupEpoch == core.groupEpoch,
+                  request["session"] as? String == String(session),
+                  request["groupEpoch"] as? String == String(core.groupEpoch),
+                  let command = devices.defaultPullCommand(id, request: request, session: session) else {
+                report("手机或连接已变化，请重新选择拉取来源。", error: true, notify: false)
+                return
+            }
+            core.send(command)
         case "pullPhone":
             guard loaded, phonePull == nil else { return }
             guard let command = phoneCommand(id, request: request, board: .general) else {

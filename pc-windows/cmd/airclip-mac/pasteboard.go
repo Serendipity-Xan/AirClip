@@ -66,6 +66,9 @@ func (a deliveryWriter) publish(kind string, paths []string, text string) error 
 		return nil
 	}
 	msg := event{"event": "publish", "kind": kind, "ids": a.delivery.TransferIDs, "message": receivedMessage(a.delivery)}
+	if a.delivery.Partial {
+		msg["partial"] = true
+	}
 	if kind == "text" {
 		msg["text"] = text
 	} else {
@@ -82,6 +85,7 @@ func (a *engine) delivered(ev receiver.DeliveryEvent) {
 	case ev.Err != nil:
 		status["event"], status["message"] = "error", "接收处理失败，请检查接收文件夹和剪贴板权限"
 	case ev.Partial:
+		status["partial"] = true
 		status["event"], status["message"] = "error", fmt.Sprintf("仅收到 %d 项，批次不完整", ev.Count)
 	case ev.Kind == protocol.KindText && !auto:
 		status["message"] = "文本已保存到接收文件夹"
