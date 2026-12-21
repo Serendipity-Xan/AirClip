@@ -72,11 +72,12 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 		a.recent = make(map[string]seenPeer)
 	}
 	c := a.store.Get()
-	self := c.DeviceID
 	for _, p := range fresh {
-		if p.DeviceID != "" && p.DeviceID != self && p.LANCertFP != "" {
+		// A rejected reply must not displace a verified peer before its TTL.
+		if validLANPeer(&c, p) {
 			delete(a.recovery, p.DeviceID)
 			a.recent[p.DeviceID] = seenPeer{p, now}
+			a.observations.observe(p.DeviceID, now.Unix(), now)
 		}
 	}
 	list := make([]protocol.DeviceInfo, 0, len(a.recent))
@@ -193,6 +194,17 @@ func (a *engine) send(req command) {
 			_ = a.emit(event{"event": "retryRejected", "id": req.ID})
 		}
 		a.notice("error", "发送忙碌，请等待当前发送完成或先取消等待")
+		return
+	}
+	// A continuation is not a new send. Never offer another route, even if
+	// the selected device is currently reachable only through the server.
+	if req.LANResume != "" {
+		p, ok := a.livePeerLocked(req.Target)
+		if !ok || req.ID == "" || req.Op != "send" || req.Kind != "files" || len(req.approved) != 1 || !req.approved[0].Mode().IsRegular() || req.RetryFolder {
+			a.rejected(req, req.Target, "请确认原设备在局域网在线并选择原文件")
+			return
+		}
+		a.startSendLocked(req, p)
 		return
 	}
 	// A cached LAN endpoint can outlive the phone's connection. Probe it

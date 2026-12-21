@@ -37,7 +37,7 @@
     status:'已连接', connected:true, disconnected:false, sendLANOnly:true, relayMaxThreads:6, session:'101', groupEpoch:'8'};
   const model = {
     network,
-    ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
+    historyRevision:'42', ready: true, qrReady: true, lanReady: true, defaultTarget: device.id, target: device.id,
     name: '我的 MacBook', dir: '~/Downloads/AirClip', theme: 'light', version: '1.0',
     auto: true, autostart: false, dragEnabled: true, dragKey: 'ctrl+shift', permission: false,
     devices: [device, {...device, id: 'two', name: '平板'}], tasks: [task],
@@ -346,9 +346,10 @@
     assert(modals.map(m => m.value).join() === 'true,false', 'modal drag protection');
     click('target'); click('default', '[data-id=two]'); expect('default', 'two');
     click('default', '[data-id=""]'); expect('default'); click('close');
-    const phones = [{...device,canPull:true}, {...device,id:'and-other',canPull:true,available:false,serverOnline:true},
-      {...device,id:'hidden',canPull:true,hidden:true}, {...device,id:'blocked',canPull:false},
-      {...device,id:'and-pc',platform:'windows',canPull:true}, {...device,id:'away',available:false,keep:true,canPull:true}];
+    const phone = {...device,canPull:true,canDefaultPull:true,pullKey:'opaque-a'};
+    const phones = [phone, {...phone,id:'and-other',pullKey:'opaque-b',available:false,serverOnline:true},
+      {...phone,id:'hidden',hidden:true}, {...phone,id:'blocked',canPull:false},
+      {...phone,id:'and-pc',platform:'windows'}, {...phone,id:'away',available:false,keep:true}];
     update({devices:phones,target:''});
     click('choosePhone');
     assert(!requests.length && find('dialog').innerText.includes('前台') &&
@@ -357,10 +358,29 @@
     assert(!find('dialog [data-id=and-other]') && !requests.length, 'stale phone still available');
     update({devices:phones,target:''});
     click('pullPhone','[data-id=and-other]');
-    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch, 'unbound phone request');
+    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch &&
+      requests[0].pullKey === 'opaque-b' && requests[0].useDefault === false, 'unbound phone request');
     expect('pullPhone','and-other');
-    update({devices:phones,phonePullBusy:true});
-    assert(button('choosePhone').disabled, 'duplicate pull enabled');
+    const saved = {devices:phones,target:'and-pc',defaultTarget:'and-pc',defaultPull:phone.id};
+    update(saved);
+    click('pullDefault');
+    assert(requests[0]?.useDefault === true && requests[0].pullKey === phone.pullKey, 'wrong default identity');
+    expect('pullPhone',phone.id);
+    click('choosePhone');
+    assert(!find('dialog').innerHTML.includes('opaque-'), 'phone key in markup');
+    click('defaultPull','[data-id=and-other]');
+    assert(requests[0]?.expectedPull === phone.id && requests[0].pullKey === 'opaque-b', 'wrong old or new binding');
+    expect('defaultPull','and-other');
+    click('choosePhone');
+    update({...saved,devices:[{...phone,pullChanged:true},phones[1]]});
+    assert(!find('dialog').open && !button('pullDefault') && !requests.length, 'changed identity still active');
+    click('choosePhone');
+    assert(find('dialog').innerText.includes('身份已变化') && !find('dialog [data-id=phone]'), 'identity mismatch not explained');
+    click('defaultPull','[data-id=""]');
+    assert(requests[0]?.expectedPull === phone.id, 'unbound clear');
+    expect('defaultPull');
+    update({...saved,phonePullBusy:true});
+    assert(button('choosePhone').disabled && button('pullDefault').disabled, 'duplicate pull enabled');
     update({devices:phones}); click('choosePhone');
     update({devices:phones,network:{...network,session:'102'}});
     assert(!find('dialog').open && !requests.length, 'phone chooser survived a different session');
@@ -421,8 +441,7 @@
     click('cancel'); click('close'); assert(!requests.length, 'cancel without confirmation');
     click('cancel'); click('confirmCancel'); expect('cancel', 'job');
     click('retry'); expect('retry', 'sent');
-    click('dismiss'); click('close'); assert(!requests.length, 'dismiss without confirmation');
-    click('dismiss'); click('confirmDismiss'); expect('dismiss', 'sent');
+    click('clear','[data-value=one]'); assert(requests[0].historyRevision === '42', 'missing native review revision'); expect('clear', 'sent', 'one');
     const finished = {...task, ID:'done', Batch:'set', Total:3, State:'done', Size:100, Bytes:100, Speed:0};
     const first = {...task, ID:'first', Batch:'set', Total:3, Size:100, Bytes:20};
     const second = {...first, ID:'second', Bytes:30};
@@ -457,13 +476,13 @@
     update({tasks:[{...both, Bytes:1}]});
     assert(find('.task').innerText.includes('双方已暂停'), 'pause state lost on progress tick');
     click('resume'); expect('resume','remote');
-    click('bulkResume'); expect('resume','',JSON.stringify({ids:['remote'],whole:true}));
+    click('all'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['remote'],whole:true}));
     update({tasks:[remote]}); click('bulkResume');
     assert(!requests.length && !button('resume'), 'remote pause released locally');
     const carrier = {...first, Sending:false, WholePaused:true};
     update({tasks:[carrier]}); click('detail'); click('bulkResume');
     assert(!requests.length, 'detail released whole batch');
-    click('back'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['first'],whole:true}));
+    click('back'); click('all'); click('bulkResume'); expect('resume','',JSON.stringify({ids:['first'],whole:true}));
     const batch = [finished, first, second, remote];
     const expectGroup = (op, ids, whole) => expect(op, '', JSON.stringify({ids, whole}));
     update({tasks:batch});
@@ -474,17 +493,20 @@
     assert(find('[data-task=set]').checked && find('.track').getAttribute('aria-valuenow') === '60', 'batch tick lost selection');
     click('bulkPause'); expectGroup('pause', ['first','second'], true);
     update({tasks:[finished, {...first, State:'paused'}, second, remote]});
-    click('bulkResume'); expectGroup('resume', ['first'], true);
+    click('bulkResume'); assert(!requests.length, 'empty selection resumed other batches');
+    find('[data-task=set]').click(); click('bulkResume'); expectGroup('resume', ['first'], true);
     click('detail');
     assert(document.querySelectorAll('.task').length === 3 && find('[data-task=done]').disabled, 'detail includes wrong rows');
     find('[data-task=second]').click(); click('bulkPause'); expectGroup('pause', ['second'], false);
     click('all'); click('bulkCancel'); click('close'); assert(!requests.length, 'bulk cancel without confirmation');
-    click('bulkCancel'); update({tasks:[remote]}); click('confirmBulkCancel'); expectGroup('cancel', ['first','second'], false);
+    click('bulkCancel'); update({tasks:[remote]}); click('confirmBulkCancel'); assert(!requests.length, 'stale cancellation accepted');
     assert(!button('back') && !button('resume') && !find('[data-task=remote]').checked, 'stale detail or remote control');
     update({tasks:batch}); click('detail'); click('back'); click('all'); click('bulkCancel'); click('confirmBulkCancel');
-    expectGroup('cancel', ['first','second','remote'], true);
+    const cancelled = requests.shift();
+    assert(cancelled?.op === 'cancel' && cancelled.value === JSON.stringify({ids:['first','second'],whole:true}), 'mixed batch selection');
+    expectGroup('cancel', ['remote'], true);
     update({tasks:[], records:[{...records[0], State:'failed', Note:'<b id="unsafe">failed</b>'}]});
-    assert(!button('retry') && button('dismiss') && !find('#unsafe'), 'unsafe receive failure');
+    assert(!button('retry') && find('[data-action=clear][data-value=one]') && !find('#unsafe'), 'unsafe receive failure');
     update({page:'record:received1'});
     assert(button('tab2').ariaPressed === 'true' && find('.record[aria-current]').innerText.includes(records[1].Name), 'notification receipt');
     update({page:'record:sent'});
@@ -501,7 +523,7 @@
     click('tab2');
     assert(document.querySelectorAll('.record').length === 3 && !button('retry'), 'wrong record filter');
     for (const action of ['copy','openFile','reveal']) { click(action); expect(action, 'received0'); }
-    click('clear'); expect('clear');
+    click('clear'); expect('clear', '', 'received');
     click('nav2'); click('import'); expect('import');
     click('rename');
     for (const value of ['  ', '名'.repeat(49)]) {
@@ -525,10 +547,12 @@
     assert(!document.body.innerText.includes('airclip://'), 'pairing secret on page');
     const offline = {...device, available: false, presence: '离线', alias: '我的手机'};
     const other = {...device, id: 'two'}, hidden = {...device, id: 'hidden', hidden: true};
-    const stale = {...offline, id: 'stale', alias: ''};
+    const stale = {...offline, id: 'stale', alias: '', lastSeen:1700000000};
     update({devices: [offline, other, hidden, stale]});
     assert(!find('section [data-id=hidden]') && !find('section [data-id=stale]') && !find('section [data-id=phone]'), 'old devices clutter list');
     click('showArchived');
+    assert(find('section [data-id=stale]').closest('.peer').innerText.includes('最后在线：2023') &&
+      find('section [data-id=phone]').closest('.peer').innerText.includes('最后在线：未知'), 'offline history missing');
     click('manageDevice', '[data-id=phone]');
     assert(find('#deviceName').value === offline.alias, 'alias not editable');
     saveName('alias','phone','');
@@ -621,6 +645,18 @@
     }
     await request('resize', {width:1040,height:700,zoom:1 / initial});
     await pause(180);
+    update({permission: true, dragEnabled: false, dragListening: false, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 拖拽快捷键已关闭') && !button('permission'), 'disabled drag status');
+    update({permission: true, dragEnabled: true, dragListening: false, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 等待监听启动'), 'waiting drag status');
+    update({permission: true, dragEnabled: true, dragListening: true, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 正在监听拖拽快捷键'), 'listening drag status');
+    update({permission: true, dragEnabled: true, dragListening: true, dragDetected: true});
+    assert(find('main').innerText.includes('输入监控已授权 · 本次启动已识别拖拽快捷键'), 'detected drag status');
+    update({dragAccepted: true});
+    assert(find('main').innerText.includes('投递浮窗已接收文件，发送结果请看记录'), 'accepted drop status');
+    update({permission: false, dragEnabled: true, dragListening: false, dragDetected: false, dragAccepted: false});
+    assert(button('permission') && !find('main').innerText.includes('输入监控已授权 ·'), 'permission status fallback');
     update({approval: true, permission: true}); click('loginSettings'); expect('loginSettings');
     assert(!button('permission'), 'stale permission');
     click('nav0');

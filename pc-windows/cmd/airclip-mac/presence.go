@@ -81,6 +81,7 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 	n.connected, n.failed = st.Connected, st.LastError != ""
 	n.devices = make(map[string]protocol.DeviceInfo)
 	if st.Connected {
+		now := time.Now()
 		for _, p := range st.Devices {
 			if !otherDevice(&c, p.DeviceID) || containsPairLink(p.Name) {
 				continue
@@ -91,6 +92,8 @@ func (a *engine) acceptStatus(ctx context.Context, st relay.Status) {
 				continue
 			}
 			n.devices[p.DeviceID] = p
+			// Never substitute the time of this roster refresh for a missing observation.
+			a.observations.observe(p.DeviceID, p.LastSeen, now)
 		}
 		// Persist names only. A server registration never becomes a live LAN target.
 		for id, p := range n.devices {
@@ -158,13 +161,15 @@ func (a *engine) renewPresenceLocked(epoch uint64, cfg config.Config, confirmed 
 	for _, p := range confirmed {
 		id := p.DeviceID
 		entry, ok := a.recent[id]
-		if !ok || current.Hidden(id) || !current.SameRoutePeer(cfg, id) ||
+		if !ok || now.Sub(entry.seen) >= presenceTTL || current.MacRemovedDeviceIDs[id] ||
+			current.Hidden(id) || !current.SameRoutePeer(cfg, id) ||
 			entry.peer.LANCertFP != p.LANCertFP || len(p.LANAddrs) != 1 ||
 			!slices.Contains(entry.peer.LANAddrs, p.LANAddrs[0]) {
 			continue
 		}
 		entry.seen = now
 		a.recent[id] = entry
+		a.observations.observe(id, now.Unix(), now)
 	}
 }
 
@@ -191,7 +196,7 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 		a.peerMu.Unlock()
 
 		// A virtual LAN may not support broadcast. Only promote a manual endpoint
-		// after HTTPS ping checks the saved certificate and any reported peer ID.
+		// after HTTPS ping proves both the saved certificate and the exact ID.
 		s := sender.New(func() config.Config { return c }, a.store)
 		local, stop := context.WithTimeout(ctx, 2*time.Second)
 		// A slow expired endpoint must not consume the live peers' sync budget.
@@ -214,7 +219,7 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 			pending++
 			go func() {
 				p := manualPeer(id, r)
-				if !s.LANReachable(local, p) {
+				if s.RecheckLAN(local, p) == "" {
 					p = protocol.DeviceInfo{}
 				}
 				results <- p
@@ -230,7 +235,11 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 		}
 		if len(found) > 0 {
 			a.peerMu.Lock()
-			if ctx.Err() == nil && epoch == a.discoveryEpoch {
+			if local.Err() == nil && epoch == a.discoveryEpoch {
+				current := a.store.Network()
+				found = slices.DeleteFunc(found, func(p protocol.DeviceInfo) bool {
+					return !current.SameRoutePeer(c, p.DeviceID) || current.MacRemovedDeviceIDs[p.DeviceID]
+				})
 				a.acceptDiscoveryLocked(epoch, c.Token, found)
 			}
 			a.peerMu.Unlock()
@@ -238,7 +247,7 @@ func (a *engine) syncLoop(ctx context.Context, wake <-chan struct{}) {
 		confirmed := s.SyncLANRoutes(local, peers)
 		if len(confirmed) > 0 {
 			a.peerMu.Lock()
-			if ctx.Err() == nil {
+			if local.Err() == nil {
 				a.renewPresenceLocked(epoch, c, confirmed)
 			}
 			a.peerMu.Unlock()
