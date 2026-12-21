@@ -346,21 +346,41 @@
     assert(modals.map(m => m.value).join() === 'true,false', 'modal drag protection');
     click('target'); click('default', '[data-id=two]'); expect('default', 'two');
     click('default', '[data-id=""]'); expect('default'); click('close');
-    const phones = [{...device,canPull:true}, {...device,id:'and-other',canPull:true,available:false,serverOnline:true},
-      {...device,id:'hidden',canPull:true,hidden:true}, {...device,id:'blocked',canPull:false},
-      {...device,id:'and-pc',platform:'windows',canPull:true}, {...device,id:'away',available:false,keep:true,canPull:true}];
+    const phone = {...device,canPull:true,canDefaultPull:true,pullKey:'opaque-a'};
+    const phones = [phone, {...phone,id:'and-other',pullKey:'opaque-b',available:false,serverOnline:true},
+      {...phone,id:'hidden',hidden:true}, {...phone,id:'blocked',canPull:false},
+      {...phone,id:'and-pc',platform:'windows',pullKey:'opaque-pc'}, {...phone,id:'away',available:false,keep:true}];
     update({devices:phones,target:''});
     click('choosePhone');
     assert(!requests.length && find('dialog').innerText.includes('前台') &&
-      document.querySelectorAll('dialog [data-action=pullPhone]').length === 2, 'pull must require an explicit visible Android');
+      document.querySelectorAll('dialog [data-action=pullPhone]').length === 3, 'pull must include a visible LAN desktop');
     update({devices:phones.filter(d => d.id !== 'and-other'),target:''});
     assert(!find('dialog [data-id=and-other]') && !requests.length, 'stale phone still available');
     update({devices:phones,target:''});
     click('pullPhone','[data-id=and-other]');
-    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch, 'unbound phone request');
+    assert(requests[0]?.session === network.session && requests[0]?.groupEpoch === network.groupEpoch &&
+      requests[0].pullKey === 'opaque-b' && requests[0].useDefault === false, 'unbound phone request');
     expect('pullPhone','and-other');
-    update({devices:phones,phonePullBusy:true});
-    assert(button('choosePhone').disabled, 'duplicate pull enabled');
+    const saved = {devices:phones,target:'and-pc',defaultTarget:'and-pc',defaultPull:phone.id};
+    update(saved);
+    click('pullDefault');
+    assert(requests[0]?.useDefault === true && requests[0].pullKey === phone.pullKey, 'wrong default identity');
+    expect('pullPhone',phone.id);
+    click('choosePhone');
+    assert(!find('dialog').innerHTML.includes('opaque-'), 'phone key in markup');
+    click('defaultPull','[data-id=and-other]');
+    assert(requests[0]?.expectedPull === phone.id && requests[0].pullKey === 'opaque-b', 'wrong old or new binding');
+    expect('defaultPull','and-other');
+    click('choosePhone');
+    update({...saved,devices:[{...phone,pullChanged:true},phones[1]]});
+    assert(!find('dialog').open && !button('pullDefault') && !requests.length, 'changed identity still active');
+    click('choosePhone');
+    assert(find('dialog').innerText.includes('身份已变化') && !find('dialog [data-id=phone]'), 'identity mismatch not explained');
+    click('defaultPull','[data-id=""]');
+    assert(requests[0]?.expectedPull === phone.id, 'unbound clear');
+    expect('defaultPull');
+    update({...saved,phonePullBusy:true});
+    assert(button('choosePhone').disabled && button('pullDefault').disabled, 'duplicate pull enabled');
     update({devices:phones}); click('choosePhone');
     update({devices:phones,network:{...network,session:'102'}});
     assert(!find('dialog').open && !requests.length, 'phone chooser survived a different session');
@@ -525,10 +545,12 @@
     assert(!document.body.innerText.includes('airclip://'), 'pairing secret on page');
     const offline = {...device, available: false, presence: '离线', alias: '我的手机'};
     const other = {...device, id: 'two'}, hidden = {...device, id: 'hidden', hidden: true};
-    const stale = {...offline, id: 'stale', alias: ''};
+    const stale = {...offline, id: 'stale', alias: '', lastSeen:1700000000};
     update({devices: [offline, other, hidden, stale]});
     assert(!find('section [data-id=hidden]') && !find('section [data-id=stale]') && !find('section [data-id=phone]'), 'old devices clutter list');
     click('showArchived');
+    assert(find('section [data-id=stale]').closest('.peer').innerText.includes('最后在线：2023') &&
+      find('section [data-id=phone]').closest('.peer').innerText.includes('最后在线：未知'), 'offline history missing');
     click('manageDevice', '[data-id=phone]');
     assert(find('#deviceName').value === offline.alias, 'alias not editable');
     saveName('alias','phone','');
@@ -621,6 +643,18 @@
     }
     await request('resize', {width:1040,height:700,zoom:1 / initial});
     await pause(180);
+    update({permission: true, dragEnabled: false, dragListening: false, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 拖拽快捷键已关闭') && !button('permission'), 'disabled drag status');
+    update({permission: true, dragEnabled: true, dragListening: false, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 等待监听启动'), 'waiting drag status');
+    update({permission: true, dragEnabled: true, dragListening: true, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 正在监听拖拽快捷键'), 'listening drag status');
+    update({permission: true, dragEnabled: true, dragListening: true, dragDetected: true});
+    assert(find('main').innerText.includes('输入监控已授权 · 本次启动已识别拖拽快捷键'), 'detected drag status');
+    update({dragAccepted: true});
+    assert(find('main').innerText.includes('投递浮窗已接收文件，发送结果请看记录'), 'accepted drop status');
+    update({permission: false, dragEnabled: true, dragListening: false, dragDetected: false, dragAccepted: false});
+    assert(button('permission') && !find('main').innerText.includes('输入监控已授权 ·'), 'permission status fallback');
     update({approval: true, permission: true}); click('loginSettings'); expect('loginSettings');
     assert(!button('permission'), 'stale permission');
     click('nav0');

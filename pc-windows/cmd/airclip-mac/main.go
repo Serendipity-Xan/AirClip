@@ -28,9 +28,12 @@ import (
 	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0"
+// Preview builds inject the same revision as the signed app and disk image.
+var version = "1.8.0-preview"
 
 type command struct {
+	ExpectedPull, PullKey                string
+	UseDefault                           bool
 	StorageOffer                         string
 	Session                              uint64
 	ServerURL, Token                     string
@@ -133,6 +136,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		}
 		migrateLegacyDevices(c, init)
 		initializeNetwork(c)
+		validateMacPullSource(c)
 	}); err != nil {
 		return errors.New("无法保存本机配置")
 	}
@@ -148,6 +152,7 @@ func run(home string, input io.Reader, b *bridge) error {
 	defer cancel()
 	app := &engine{bridge: b, store: store, ctx: ctx, refresh: make(chan struct{}, 1), pending: make(map[string]chan command)}
 	app.stage = cache.Root()
+	app.openObservations(store.Get())
 	defer cache.Close()
 	agg := app.newReceiver(cache.CacheManager)
 	defer agg.Close()
@@ -156,7 +161,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		return errors.New("局域网接收服务启动失败")
 	}
 	app.server = srv
-	srv.SetAuthenticatedClipboardProvider(app.authenticatedSnapshot)
+	srv.SetLiveClipboardProvider(app.liveSnapshot)
 	responder, err := lan.StartDiscoveryResponder(fmt.Sprintf(":%d", lan.DefaultDiscoveryPort), store.Get, srv.Port, cert.Fingerprint)
 	app.state()
 	app.startNetwork()
@@ -165,6 +170,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		cancel() // unblock pending clipboard reads before closing HTTP
 		app.peerMu.Lock()
 		app.cancelWaitLocked("")
+		app.observations.flush()
 		app.clearInvitesLocked()
 		app.peerMu.Unlock()
 		if responder != nil {
@@ -217,9 +223,9 @@ func run(home string, input io.Reader, b *bridge) error {
 		case "limits", "clean":
 			app.storage(req, cache)
 			app.state()
-		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "pairURI", "pairQR":
+		case "rename", "alias", "hide", "restore", "remove", "pin", "unpin", "default", "defaultPull", "pairURI", "pairQR":
 			if err := app.deviceCommand(req); err != nil {
-				if req.Op == "pairURI" || req.Op == "pairQR" || req.Session != 0 {
+				if req.Op == "defaultPull" || req.Op == "pairURI" || req.Op == "pairQR" || req.Session != 0 {
 					app.networkError(req, err)
 				} else {
 					b.notice("error", err.Error())
@@ -262,6 +268,7 @@ type engine struct {
 	peerMu            sync.Mutex
 	peers, discovered map[string]protocol.DeviceInfo
 	recent            map[string]seenPeer
+	observations      observationBook
 	recovery          map[string]seenPeer // expired LAN hints, never live destinations
 	discoveryEpoch    uint64
 	refreshHints      []protocol.DeviceInfo
@@ -269,7 +276,8 @@ type engine struct {
 	stage             string
 	workers           sync.WaitGroup
 	waiting           *pendingSend
-	phonePull         *phoneRequest // protected by peerMu
+	pullChoices       map[string]pullChoice // last published choices, protected by peerMu
+	phonePull         *phoneRequest         // protected by peerMu
 	sending           bool
 	taskMu            sync.Mutex
 	active            map[string]*tracking

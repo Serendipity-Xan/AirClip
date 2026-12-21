@@ -72,11 +72,12 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 		a.recent = make(map[string]seenPeer)
 	}
 	c := a.store.Get()
-	self := c.DeviceID
 	for _, p := range fresh {
-		if p.DeviceID != "" && p.DeviceID != self && p.LANCertFP != "" {
+		// A rejected reply must not displace a verified peer before its TTL.
+		if validLANPeer(&c, p) {
 			delete(a.recovery, p.DeviceID)
 			a.recent[p.DeviceID] = seenPeer{p, now}
+			a.observations.observe(p.DeviceID, now.Unix(), now)
 		}
 	}
 	list := make([]protocol.DeviceInfo, 0, len(a.recent))

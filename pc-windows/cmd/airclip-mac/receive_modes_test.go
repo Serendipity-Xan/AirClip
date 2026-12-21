@@ -155,7 +155,8 @@ func TestClipboardPausedBatchAndPartialFailure(t *testing.T) {
 		a.control(command{ID: handle, Op: "cancel"})
 		out.phase(t, "cancelled")
 		time.Sleep(16 * time.Second)
-		if len(out.next(t, "publish")["paths"].([]any)) != 1 || !strings.Contains(out.next(t, "error")["message"].(string), "不完整") {
+		pub, status := out.next(t, "publish"), out.next(t, "error")
+		if len(pub["paths"].([]any)) != 1 || pub["partial"] != true || status["partial"] != true || !strings.Contains(status["message"].(string), "不完整") {
 			t.Fatal("missing partial batch alert")
 		}
 	})

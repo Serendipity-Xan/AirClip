@@ -34,7 +34,9 @@ func phoneFixture(t *testing.T, server string) (*engine, events, command) {
 		"and-pc":      {DeviceID: "and-pc", Platform: "windows", Online: true},
 		"and-away":    {DeviceID: "and-away", Platform: "android"},
 	}
-	return a, ch, command{Op: "pullPhone", ID: "first", Target: "and-chosen", Session: 7}
+	a.publishDevices(a.store.Get())
+	ch.next(t, "devices")
+	return a, ch, command{Op: "pullPhone", ID: "first", Target: "and-chosen", PullKey: a.pullChoices["and-chosen"].key, Session: 7}
 }
 
 func phoneText(w http.ResponseWriter, text string) {
@@ -78,12 +80,12 @@ func TestMacPhoneManualIdentity(t *testing.T) {
 	id := req.Target
 	c.Routes = map[string]config.Route{id: {Address: "127.0.0.1:1", Fingerprint: "pin", Mask: config.Local}}
 	a.discovered = map[string]protocol.DeviceInfo{id: manualPeer(id, c.Routes[id])}
-	phone, ok := a.phoneLocked(c, id)
-	if !ok || phone.Platform != "android" || !phone.LANOnly || phone.LANCertFP != "pin" {
+	source := a.pullSourceLocked(c, id)
+	if !source.available || source.phone.Platform != "android" || !source.phone.LANOnly || source.phone.LANCertFP != "pin" {
 		t.Fatal("lost the verified manual endpoint or live platform")
 	}
 	delete(a.netState.devices, id)
-	if _, ok := a.phoneLocked(c, id); ok {
+	if a.pullSourceLocked(c, id).available {
 		t.Fatal("inferred platform from a device ID prefix")
 	}
 }
@@ -119,6 +121,7 @@ func TestMacPhonePinnedLANImage(t *testing.T) {
 	a.netState.devices = nil
 	a.updatePeers([]protocol.DeviceInfo{{DeviceID: req.Target, Platform: "android", LANCertFP: lan.CertFingerprintDER(srv.Certificate().Raw), LANAddrs: []string{strings.TrimPrefix(srv.URL, "https://")}}})
 	rows := ch.next(t, "devices")["devices"].([]any)
+	req.PullKey = rows[0].(map[string]any)["pullKey"].(string)
 	if rows[0].(map[string]any)["canPull"] != true {
 		t.Fatal("missing LAN pull permission")
 	}
@@ -137,7 +140,7 @@ func TestMacPhonePinnedLANImage(t *testing.T) {
 }
 
 func TestMacPhoneLateResult(t *testing.T) {
-	for _, change := range []string{"new", "cancel", "session", "epoch", "hide", "route"} {
+	for _, change := range []string{"new", "cancel", "session", "epoch", "hide", "route", "pin", "conflict", "clear", "group"} {
 		t.Run(change, func(t *testing.T) {
 			started, resume := make(chan struct{}), make(chan struct{})
 			var calls atomic.Int32
@@ -152,6 +155,13 @@ func TestMacPhoneLateResult(t *testing.T) {
 			}))
 			defer srv.Close()
 			a, ch, req := phoneFixture(t, srv.URL)
+			peer := a.netState.devices[req.Target]
+			peer.LANCertFP = "before"
+			a.netState.devices[req.Target] = peer
+			a.publishDevices(a.store.Get())
+			ch.next(t, "devices")
+			setPull(t, a, ch, req.Target, "")
+			req.PullKey, req.UseDefault = a.pullChoices[req.Target].key, true
 			a.pullPhone(req)
 			select {
 			case <-started:
@@ -166,6 +176,16 @@ func TestMacPhoneLateResult(t *testing.T) {
 				req.ID = "second"
 				a.pullPhone(req)
 				a.cancelPhone("first")
+			case "pin", "conflict":
+				// Change presence directly, without first refreshing the UI key.
+				a.peerMu.Lock()
+				peer.LANCertFP = "after"
+				if change == "pin" {
+					a.netState.devices[req.Target] = peer
+				} else {
+					a.discovered = map[string]protocol.DeviceInfo{req.Target: peer}
+				}
+				a.peerMu.Unlock()
 			case "session", "epoch":
 				a.peerMu.Lock()
 				if change == "session" {
@@ -176,9 +196,14 @@ func TestMacPhoneLateResult(t *testing.T) {
 				a.peerMu.Unlock()
 			default:
 				if _, err := a.store.Update(func(c *config.Config) {
-					if change == "hide" {
+					switch change {
+					case "hide":
 						c.HiddenDeviceIDs = []string{req.Target}
-					} else {
+					case "group":
+						c.Token = config.GenerateToken()
+					case "clear":
+						c.SetPullSource("", "")
+					default:
 						c.Routes = map[string]config.Route{req.Target: {Mask: config.Direct}}
 					}
 				}); err != nil {

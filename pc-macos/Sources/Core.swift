@@ -17,8 +17,17 @@ struct Device: Codable, Equatable {
 
     // Keep availability LAN-only. Direct is permission to attempt P2P, not a live connection.
     var canStore, canDirect, canPull: Bool?
+    var lastSeen: Int64?
+    var pullKey: String?
+    var pullChanged, canDefaultPull: Bool?
     var phoneAvailable: Bool {
-        !id.isEmpty && hidden != true && online == true && platform.lowercased() == "android" && canPull == true
+        guard !id.isEmpty, hidden != true, online == true, canPull == true,
+              pullChanged != true, pullKey?.isEmpty == false else { return false }
+        switch platform.lowercased() {
+        case "android": return true
+        case "windows", "macos": return available
+        default: return false
+        }
     }
     var prefersP2P: Bool { !available && canDirect == true && serverOnline == true }
     var lan: Bool { lanOnline ?? (online == true && serverOnline != true) }
@@ -61,11 +70,12 @@ struct CoreEvent: Decodable {
     let size, done, speed, deadlineMs: Int64?
     let paths, ids: [String]?
     let devices: [Device]?
+    let defaultPull: String?
     let items, outgoing: [RelayItem]?
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
     let allowFiles, groupChanged, localPaused, wholePaused, awaitDelivery: Bool?
-    let unconfirmed: Bool?
+    let unconfirmed, partial: Bool?
     let transferSequence: UInt64?
     let groupEpoch, session: UInt64?
     let op, deviceID, serverURL, status, token: String?
