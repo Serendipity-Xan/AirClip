@@ -83,15 +83,45 @@ struct QuickSendTests {
         selection = .success(paths + [dir.path]); keys.hit("Ctrl+S")
         precondition(deliveries == 1 && pushes == 2)
 
+        let phone = Device(id: "A", name: "Phone", platform: "android")
+        let other = Device(id: "B", name: "Phone", platform: "android")
+        let frozen = DropZone.Destinations(group: "home", peers: [phone])
+        var hidden = phone
+        hidden.hidden = true
+        precondition(frozen.resolve("A", in: .init(group: "work", peers: [phone])) == nil)
+        precondition(frozen.resolve("A", in: .init(group: "home", peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(group: "home", peers: [hidden])) == nil)
+        precondition(frozen.resolve("B", in: .init(group: "home", peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(group: "home", peers: [other, phone]))?.id == "A")
+
+        let start = NSPoint(x: 40, y: 40), near = NSPoint(x: 44.99, y: 40), moved = NSPoint(x: 40, y: 56)
+        var threshold = DragTrigger()
+        threshold.begin(at: start)
+        precondition(!threshold.match(at: near, dragged: false, modifiers: true))
+        precondition(threshold.match(at: NSPoint(x: 45, y: 40), dragged: false, modifiers: true))
+        precondition(!threshold.match(at: moved, dragged: false, modifiers: true))
+        threshold.end()
+        precondition(threshold.match(at: moved, dragged: true, modifiers: true))
+        var delayed = DragTrigger()
+        delayed.begin(at: start)
+        precondition(!delayed.match(at: start, dragged: false, modifiers: true))
+        precondition(!delayed.match(at: moved, dragged: true, modifiers: false))
+        precondition(delayed.match(at: moved, dragged: false, modifiers: true))
+        delayed.end()
+        precondition(delayed.match(at: moved, dragged: true, modifiers: true))
         for keyFirst in [true, false] {
             var trigger = DragTrigger()
-            trigger.begin(count: 9)
-            precondition(!trigger.match(count: 9, file: true, modifiers: keyFirst))
-            precondition(!trigger.match(count: 10, file: false, modifiers: true))
-            if !keyFirst { precondition(!trigger.match(count: 10, file: true, modifiers: false)) }
-            precondition(trigger.match(count: 10, file: true, modifiers: true))
-            precondition(!trigger.match(count: 10, file: true, modifiers: true))
-            trigger.end(); precondition(!trigger.match(count: 11, file: true, modifiers: true))
+            trigger.begin(at: start)
+            precondition(!trigger.match(at: start, dragged: false, modifiers: keyFirst))
+            if !keyFirst { precondition(!trigger.match(at: moved, dragged: false, modifiers: false)) }
+            // No pasteboard revision, file type or subsequent motion is needed.
+            precondition(trigger.match(at: moved, dragged: false, modifiers: true))
+            precondition(!trigger.match(at: moved, dragged: true, modifiers: true))
+            trigger.end()
+            precondition(!trigger.match(at: start, dragged: false, modifiers: true))
+            precondition(!trigger.match(at: moved, dragged: false, modifiers: false))
+            trigger.end()
+            precondition(trigger.match(at: moved, dragged: true, modifiers: true))
         }
         print("Verified independent shortcuts, Finder selection, permission errors and drag ordering")
     }

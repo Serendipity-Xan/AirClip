@@ -28,7 +28,8 @@ import (
 	"airclip/pc-windows/internal/transfer"
 )
 
-const version = "1.6.0"
+// Preview builds inject the same revision as the signed app and disk image.
+var version = "1.8.0-preview"
 
 type command struct {
 	StorageOffer                         string

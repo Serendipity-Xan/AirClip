@@ -154,10 +154,35 @@ struct DesktopSmoke {
             try feed(["event": "publish", "kind": "text", "text": "replay", "ids": [id]])
             try feed(end)
             precondition(board.changeCount == previous && d.journal.records.count == count)
-            precondition(d.isError && d.message.contains(id == "short" ? "重新复制" : "重发"))
+            precondition(d.isError && d.message.contains("写入失败") && !d.message.contains("重发"))
+            precondition(d.message.contains("重新复制") == (id == "short"))
         }
         try await wait("Delivery outcomes") { !d.rendering }
-        try await check(d, "document.querySelector('[data-action=nav1]').click(); document.querySelector('[data-action=tab2]').click(); document.querySelectorAll('.record [data-action=copy]').length === 1 && document.querySelector('.record').innerText.includes('重发')")
+        try await check(d, "document.querySelector('[data-action=nav1]').click(); document.querySelector('[data-action=tab2]').click(); document.querySelectorAll('.record [data-action=copy]').length === 1 && document.querySelector('.record').innerText.includes('写入失败')")
+        let local = NSPasteboard.withUniqueName()
+        defer { local.releaseGlobally() }
+        func deliver(_ fields: Command) throws {
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            d.handle(try JSONDecoder().decode(CoreEvent.self, from: data), board: local)
+        }
+        try deliver(["event": "transfer", "id": "safe", "direction": "receive", "phase": "running", "kind": "text"])
+        local.clearContents()
+        precondition(local.setString("LOCAL-NEW", forType: .string))
+        let changed = local.changeCount, notice = d.notice
+        try deliver(["event": "transfer", "id": "safe", "direction": "receive", "phase": "success", "kind": "text",
+                     "awaitDelivery": true, "text": "REMOTE"])
+        for _ in 0..<2 {
+            try deliver(["event": "publish", "kind": "text", "ids": ["safe"], "text": "REMOTE"])
+            try deliver(["event": "status", "ids": ["safe"], "auto": true, "message": "已收到"])
+        }
+        precondition(local.changeCount == changed && local.string(forType: .string) == "LOCAL-NEW")
+        precondition(d.notice == notice + 1 && !d.isError && d.message.contains("已收到，已保留本机剪贴板"))
+        precondition(d.journal.records.count == 3 && d.journal.records[0].state == "success")
+        try await wait("Preserved delivery") { !d.rendering }
+        try await check(d, "document.querySelector('.record').innerText.includes('已保留本机剪贴板') && !document.querySelector('.record').innerText.includes('失败') && !!document.querySelector('.record [data-action=copy]')")
+        d.recordAction("copy", d.journal.records[0].id, board: local)
+        precondition(local.string(forType: .string) == "REMOTE" && d.journal.records.count == 3)
+        try await wait("Manual copy") { !d.rendering }
         try await check(d, "document.querySelector('[data-action=clear]').click(); true")
         try await wait("History confirmation") { d.window?.attachedSheet != nil }
         guard let window = d.window, let sheet = window.attachedSheet else { preconditionFailure("Missing history sheet") }
@@ -165,7 +190,9 @@ struct DesktopSmoke {
         window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
         try await wait("Stale clear refused") { window.attachedSheet == nil && d.message.contains("未清空") && !d.rendering }
         d.journal.flush()
-        precondition(Journal(folder: folder).records.count == 3)
+        let restored = Journal(folder: folder)
+        precondition(restored.records.count == 4 && restored.records[1].clipboardPreserved == true)
+        precondition(restored.text(restored.records[1].id) == nil)
         try await check(d, "document.querySelector('[data-action=nav0]').click(); true")
 
         // Simulate the helper's partial timeout on a separate board, preserving the caller's marker.
@@ -173,18 +200,35 @@ struct DesktopSmoke {
         defer { partialBoard.releaseGlobally() }
         let file = folder.appendingPathComponent("partial.bin")
         try Data([1]).write(to: file)
+        // The real helper always announces a receive before completion.
+        let start: Command = ["event": "transfer", "phase": "running", "id": "partial", "direction": "receive",
+                              "batch": "gap", "index": 0, "total": 2, "kind": "file"]
+        d.handle(try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: start)), board: partialBoard)
         try feed(["event": "transfer", "phase": "success", "id": "partial", "direction": "receive",
                   "batch": "gap", "index": 0, "total": 2, "kind": "file", "path": file.path, "awaitDelivery": true])
         precondition(d.journal.clear(ifUnchanged: d.journal.revision))
-        let fields: Command = ["event": "publish", "ids": ["partial"], "kind": "files", "paths": [file.path]]
+        let fields: Command = ["event": "publish", "ids": ["partial"], "kind": "files", "paths": [file.path], "partial": true]
         let publish = try JSONDecoder().decode(CoreEvent.self, from: JSONSerialization.data(withJSONObject: fields))
         d.handle(publish, board: partialBoard)
         precondition(Clipboard.read(allowFiles: true, board: partialBoard).payload["paths"] as? [String] == [file.path])
-        let written = partialBoard.changeCount
+        let written = partialBoard.changeCount, notices = d.notice
+        try feed(["event": "error", "ids": ["partial"], "partial": true, "auto": true, "message": "仅收到 1 项，批次不完整"])
+        precondition(d.notice == notices && d.message.contains("批次不完整"))
         d.handle(publish, board: partialBoard)
         precondition(partialBoard.changeCount == written && d.journal.records.isEmpty)
         d.journal.flush()
         precondition(Journal(folder: folder).records.isEmpty)
+        for automatic in [true, false] {
+            let id = automatic ? "publish-failed" : "save-failed"
+            try deliver(["event": "transfer", "phase": "running", "direction": "receive", "kind": "text", "id": id])
+            let before = local.changeCount, notice = d.notice
+            try deliver(["event": "error", "auto": automatic, "ids": [id]])
+            try deliver(["event": "transfer", "phase": "success", "direction": "receive", "kind": "text",
+                         "id": id, "awaitDelivery": true, "auto": automatic])
+            try deliver(["event": "publish", "ids": [id], "kind": "text", "text": "late"])
+            precondition(d.isError && d.message.contains(automatic ? "写入失败" : "保存失败"))
+            precondition(d.notice == notice + 1 && local.changeCount == before && !d.journal.canPublish(ids: [id]))
+        }
     }
 
     static func verifyLaunchAndCommands() {
