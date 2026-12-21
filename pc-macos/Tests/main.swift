@@ -386,6 +386,12 @@ struct PasteboardTests {
             _ = try receive(phase, phase)
             precondition(journal.publicationRevision(ids: [phase]) == nil)
         }
+        let progress = try message(["event": "transfer", "id": "missed", "direction": "receive",
+                                    "phase": "running", "done": 5])
+        journal.update(progress, group: "test", boardRevision: { board.changeCount })
+        _ = try receive("missed", "running")
+        try publish(["missed"], "text", .preserved)
+        _ = try receive("missed", "success")
         _ = try receive("no-start", "success")
         try publish(["no-start"], "text", .preserved)
         _ = try receive("partial", "running")

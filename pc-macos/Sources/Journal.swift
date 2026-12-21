@@ -129,7 +129,8 @@ struct Journal {
                 lastBatch = event.batch
             }
             // Do not re-arm on progress, resume or a late terminal event.
-            if active[id] == nil, event.direction == "receive", let value = boardRevision() {
+            if active[id] == nil, event.direction == "receive", phase == "running",
+               (event.done ?? 0) == 0, let value = boardRevision() {
                 receiveRevisions[id] = value
             }
             active[id] = event
