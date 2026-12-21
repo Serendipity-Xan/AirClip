@@ -73,6 +73,7 @@ func clearGroupDevices(c *config.Config) {
 	c.Routes, c.Aliases, c.Pinned, c.HiddenDeviceIDs = nil, nil, nil, nil
 	c.MacRemovedDeviceIDs = nil
 	c.DefaultTargetID = ""
+	c.SetPullSource("", "")
 }
 
 func otherDevice(c *config.Config, id string) bool {
@@ -311,6 +312,9 @@ func (a *engine) deviceCommand(req command) error {
 					delete(next.Routes, id)
 				} else {
 					next.Routes[id] = r
+				}
+				if next.DefaultPullID == id {
+					next.SetPullSource("", "")
 				}
 				if next.DefaultTargetID == id {
 					next.DefaultTargetID = ""
