@@ -4,6 +4,10 @@ import ServiceManagement
 extension AppDelegate {
     func handle(_ event: CoreEvent, board: NSPasteboard? = nil) {
         switch event.event {
+        case "error" where event.op == "defaultPull":
+            guard event.groupEpoch == core.groupEpoch, event.session == networkInfo?.session else { return }
+            report(event.message ?? "无法保存默认拉取来源。", error: true, notify: false)
+            return
         case "error" where event.session != nil, "network", "secret", "vps":
             handleNetwork(event)
             return
@@ -22,9 +26,10 @@ extension AppDelegate {
             let list = event.devices ?? []
             let first = !receivedDevices
             receivedDevices = true
-            let changed = first || devices.known != list || devices.preferred != event.target
-            devices.update(list, preferred: event.target)
-            if let pull = phonePull, devices.peer(pull.target)?.phoneAvailable != true { invalidatePhonePull() }
+            let source = event.defaultPull ?? ""
+            let changed = first || devices.known != list || devices.preferred != event.target || devices.defaultPull != source
+            devices.update(list, preferred: event.target, defaultPull: source)
+            if let pull = phonePull, !pull.matches(devices) { invalidatePhonePull() }
             if message == "正在探测局域网设备…" { report("探测完成 · \(devices.online.count) 台在线") }
             if let paths = launchFiles {
                 launchFiles = nil
@@ -71,16 +76,28 @@ extension AppDelegate {
             // The helper's delivery status only confirms the IPC write. For a
             // publish request, the local pasteboard result owns the message.
             if let ids = event.ids, !ids.isEmpty {
+                // Partial deliveries also carry an error frame after publish. Never
+                // replace the local result or notify twice for a consumed batch.
+                guard journal.canPublish(ids: ids) else { return }
+                let failed = event.event == "error" && event.partial != true
+                let result: Clipboard.AutoCopy
                 if event.auto == false {
-                    // No pasteboard write was requested for this delivery.
-                    guard journal.canPublish(ids: ids) else { return }
-                    if let record = journal.published(ids: ids, success: true).first { announce(record) }
-                } else if event.event == "status" { return }
+                    result = failed ? .saveFailed : .saved
+                } else {
+                    result = failed ? .failed : .preserved
+                }
+                let finished = journal.published(ids: ids, result: result, partial: event.partial == true)
+                if let record = finished.first { announce(record) }
+                if result != .saved { return }
+                report(event.message ?? "已收到内容。", notify: false)
+                return
             }
             report(event.message ?? "", error: event.event == "error")
             return
         case "transfer":
-            if let record = journal.update(event, group: devices.group) {
+            if let record = journal.update(event, group: devices.group, boardRevision: {
+                (board ?? .general).changeCount
+            }) {
                 announce(record)
             }
         case "phoneClipboard":
@@ -98,16 +115,15 @@ extension AppDelegate {
             return
         case "publish":
             let ids = event.ids ?? []
-            guard ids.isEmpty || journal.canPublish(ids: ids) else { return }
-            let copied = Clipboard.publish(event, board: board ?? .general)
-            let finished = journal.published(ids: ids, success: copied)
+            guard let result = Clipboard.publishReceived(event, journal: journal, board: board ?? .general) else { return }
+            let finished = journal.published(ids: ids, result: result, partial: event.partial == true)
             // One notification for an atomic delivery. Live items are handled
             // when their terminal transfer events provide the actual paths/text.
             if let record = finished.first { announce(record) }
-            if copied {
-                report(event.message ?? "已收到内容并写入剪贴板。")
+            if result == .copied {
+                report(event.partial == true ? "批次不完整，已将收到的内容写入剪贴板。" : (event.message ?? "已收到内容并写入剪贴板。"))
             } else if finished.isEmpty && !ids.contains(where: { journal.active[$0]?.direction == "receive" }) {
-                report("剪贴板写入失败，请检查接收文件夹或请对方重发。", error: true)
+                report(result == .preserved ? "已收到，已保留本机剪贴板。" : "已收到，但剪贴板写入失败。", error: result == .failed)
             }
             return
         default: return
@@ -132,12 +148,17 @@ extension AppDelegate {
     }
 
     private func announce(_ record: Record) {
+        if record.saveFailed == true {
+            report(record.note, error: true)
+            return
+        }
         let failed = record.clipboardFailed == true
         notifications.transfer(phase: record.state, direction: record.sending ? "send" : "receive",
-            message: record.note, recordID: record.id, background: inBackground, clipboardFailed: failed)
-        if failed {
+            message: record.note, recordID: record.id, background: inBackground,
+            clipboardFailed: failed, clipboardPreserved: record.clipboardPreserved == true)
+        if failed || record.clipboardPreserved == true {
             let canCopy = journal.text(record.id) != nil || record.hasFile
-            report(Record.copyWarning(canCopy: canCopy), error: true, notify: false)
+            report(record.clipboardNotice(canCopy: canCopy), error: failed, notify: false)
         }
     }
 
@@ -279,7 +300,7 @@ extension AppDelegate {
         if accepted { journal.removeFailure(id, retried: true) }
     }
 
-    func recordAction(_ op: String, _ id: String) {
+    func recordAction(_ op: String, _ id: String, board: NSPasteboard = .general) {
         guard let row = journal.records.first(where: { $0.id == id }) else { return }
         if op == "dismiss" {
             guard !retrying.contains(id), row.state == "failed" else { return }
@@ -289,11 +310,11 @@ extension AppDelegate {
         }
         if op == "retry" && (state == nil || retrying.contains(id) || !row.canRetry(group: devices.group)) { return }
         if op == "copy", let text = journal.text(id) {
-            let ok = Clipboard.publish(kind: "text", paths: [], text: text)
+            let ok = Clipboard.publish(kind: "text", paths: [], text: text, board: board)
             report(ok ? "已复制文本" : "无法写入剪贴板", error: !ok)
             return
         }
-        guard !row.path.isEmpty, FileManager.default.isReadableFile(atPath: row.path) else {
+        guard row.hasFile, FileManager.default.isReadableFile(atPath: row.path) else {
             report("文件已移动、删除或不可读取。", error: true); return
         }
         let url = URL(fileURLWithPath: row.path)
@@ -324,7 +345,7 @@ extension AppDelegate {
             if !NSWorkspace.shared.open(url) { report("无法打开文件。", error: true) }
         case "reveal": NSWorkspace.shared.activateFileViewerSelecting([url])
         case "copy":
-            let ok = Clipboard.publish(kind: row.kind == "image" ? "image" : "files", paths: [row.path])
+            let ok = Clipboard.publish(kind: row.kind == "image" ? "image" : "files", paths: [row.path], board: board)
             report(ok ? "已复制到剪贴板" : "无法写入剪贴板", error: !ok)
         default: break
         }

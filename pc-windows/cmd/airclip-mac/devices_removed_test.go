@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"reflect"
 	"testing"
 
 	"airclip/pc-windows/internal/config"
@@ -115,18 +117,32 @@ func TestDeviceRemovalCommitAndLANReturn(t *testing.T) {
 		r := policy
 		r.Name, r.Address, r.Fingerprint = "old", "192.0.2.1:1234", "pin"
 		c.Routes = map[string]config.Route{id: r}
+		c.DefaultTargetID = id
+		c.Aliases = map[string]string{id: "alias"}
+		c.Pinned = map[string]bool{id: true}
 		c.MacRemovedDeviceIDs = map[string]bool{"other": true}
 	}); err != nil {
 		t.Fatal(err)
 	}
 	a.recovery = map[string]seenPeer{id: {}, "keep": {}}
 	a.refreshHints = []protocol.DeviceInfo{{DeviceID: id}, {DeviceID: "keep"}, {DeviceID: id}}
+	before := a.store.Get()
+	disk, err := os.ReadFile(a.store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
 	blocked := a.store.Path() + ".tmp"
 	if err := os.Mkdir(blocked, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.deviceCommand(command{Op: "remove", ID: id}); err == nil || a.store.Get().MacRemovedDeviceIDs[id] || len(a.refreshHints) != 3 || len(a.recovery) != 2 {
-		t.Fatal("failed save partially removed peer")
+	if err := a.deviceCommand(command{Op: "remove", ID: id}); err == nil {
+		t.Fatal("removal succeeded with a blocked config write")
+	}
+	if !reflect.DeepEqual(a.store.Get(), before) || len(a.refreshHints) != 3 || len(a.recovery) != 2 || len(out) != 0 {
+		t.Fatal("failed save partially removed peer or published a change")
+	}
+	if after, err := os.ReadFile(a.store.Path()); err != nil || !bytes.Equal(after, disk) {
+		t.Fatalf("failed removal changed the persisted config (read error: %v)", err)
 	}
 	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
@@ -134,6 +150,13 @@ func TestDeviceRemovalCommitAndLANReturn(t *testing.T) {
 	v := deviceEdit(t, a, out, "remove", id, "")
 	if _, ok := a.recovery[id]; ok || len(a.recovery) != 1 || len(a.refreshHints) != 1 || a.refreshHints[0].DeviceID != "keep" || len(v["devices"].([]any)) != 0 || a.store.Get().Routes[id] != policy {
 		t.Fatal("removal retained local metadata or damaged policy or other hints")
+	}
+	saved, err := config.LoadFromPath(a.store.Path(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !saved.MacRemovedDeviceIDs[id] || saved.DefaultTargetID != "" || saved.Pinned[id] || saved.Aliases[id] != "" || saved.Routes[id] != policy {
+		t.Fatal("retry did not persist removal and policy together")
 	}
 	p := protocol.DeviceInfo{DeviceID: id, Name: "returned"}
 	a.updatePeers([]protocol.DeviceInfo{p})
@@ -147,5 +170,36 @@ func TestDeviceRemovalCommitAndLANReturn(t *testing.T) {
 	policy.Name = p.Name
 	if c := a.store.Get(); len(out.next(t, "devices")["devices"].([]any)) != 1 || c.MacRemovedDeviceIDs[id] || !c.MacRemovedDeviceIDs["other"] || c.Routes[id] != policy {
 		t.Fatal("LAN return did not restore exactly the verified peer with its policy")
+	}
+}
+
+// The Mac UI currently exposes only the send default, but a saved config
+// can also carry an independent pull binding for the removed ID.
+func TestDeviceRemovalClearsOnlyMatchingPullBinding(t *testing.T) {
+	const removed = "and-old"
+	for _, source := range []string{removed, "and-keep"} {
+		t.Run(source, func(t *testing.T) {
+			a, out := testEngine(t)
+			before, err := a.store.Update(func(c *config.Config) {
+				c.Routes = map[string]config.Route{removed: {Name: "old"}, "and-keep": {Name: "keep"}}
+				c.SetPullSource(source, "pin")
+			})
+			if err != nil || before.DefaultPullID != source || before.PullBinding == "" {
+				t.Fatalf("could not seed pull source: %v", err)
+			}
+			deviceEdit(t, a, out, "remove", removed, "")
+			saved, err := config.LoadFromPath(a.store.Path(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if source == removed {
+				before.SetPullSource("", "")
+			}
+			for where, c := range map[string]config.Config{"memory": a.store.Get(), "disk": saved} {
+				if c.DefaultPullID != before.DefaultPullID || c.PullBinding != before.PullBinding || c.PullFingerprint != before.PullFingerprint {
+					t.Errorf("wrong pull binding in %s after removal: source=%q, want %q", where, c.DefaultPullID, before.DefaultPullID)
+				}
+			}
+		})
 	}
 }
