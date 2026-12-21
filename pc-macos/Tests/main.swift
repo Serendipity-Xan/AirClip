@@ -114,6 +114,7 @@ struct PasteboardTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         try verifyPullSources(defaults: defaults, message: message)
+        try verifyDesktopPull(board: board)
         var peers = Devices(defaults)
         var a = Device(id: "a", name: "同名手机", platform: "android")
         var b = Device(id: "b", name: "同名手机", platform: "android")
@@ -277,6 +278,45 @@ struct PasteboardTests {
         try verifyJournal(folder: folder, message: message)
         try verifyAutomaticCopy(board: board, icon: icon, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
+    }
+
+    @MainActor private static func verifyDesktopPull(board: NSPasteboard) throws {
+        for platform in ["windows", "macOS"] {
+            var peer = Device(id: "desk", name: "PC", platform: platform, online: true,
+                              lanOnline: true, canPull: true, pullKey: "fixture")
+            precondition(peer.phoneAvailable)
+            peer.lanOnline = false
+            peer.serverOnline = true
+            precondition(!peer.phoneAvailable)
+            peer.lanOnline = true
+            peer.mask = 0
+            precondition(!peer.phoneAvailable)
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("pull #1.txt"), link = dir.appendingPathComponent("link")
+        try Data("fixture".utf8).write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        for paths in [[], [file.path, file.path], [link.path], [dir.path], [file.path + ".gone"]] {
+            precondition(PhonePull.receivedFile(paths, directory: dir.path) == nil)
+        }
+        precondition(PhonePull.receivedFile([file.path], directory: dir.deletingLastPathComponent().path) == nil)
+        let valid = PhonePull.receivedFile([file.path], directory: dir.path)!
+        let pull = PhonePull(id: "read", target: "pc", session: 1, epoch: 2,
+                             revision: board.changeCount, key: "fixture", useDefault: false)
+        precondition(pull.write(valid as NSURL, to: board) == .copied)
+        precondition(Clipboard.read(allowFiles: true, board: board).payload["paths"] as? [String] == [file.path])
+        board.clearContents()
+        precondition(board.setString("local", forType: .string))
+        let changed = board.changeCount
+        precondition(pull.write(valid as NSURL, to: board) == .preserved && board.changeCount == changed)
+        precondition(board.string(forType: .string) == "local")
+        let stream = try FileHandle(forWritingTo: file)
+        try stream.truncate(atOffset: 25 * 1024 * 1024 + 1)
+        try stream.close()
+        precondition(PhonePull.receivedFile([file.path], directory: dir.path) == nil)
+        print("Verified desktop pull eligibility, inbox URL, file limit and pasteboard ownership")
     }
 
     @MainActor private static func verifyPullSources(defaults: UserDefaults, message: (Command) throws -> CoreEvent) throws {

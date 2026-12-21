@@ -349,11 +349,11 @@
     const phone = {...device,canPull:true,canDefaultPull:true,pullKey:'opaque-a'};
     const phones = [phone, {...phone,id:'and-other',pullKey:'opaque-b',available:false,serverOnline:true},
       {...phone,id:'hidden',hidden:true}, {...phone,id:'blocked',canPull:false},
-      {...phone,id:'and-pc',platform:'windows'}, {...phone,id:'away',available:false,keep:true}];
+      {...phone,id:'and-pc',platform:'windows',pullKey:'opaque-pc'}, {...phone,id:'away',available:false,keep:true}];
     update({devices:phones,target:''});
     click('choosePhone');
     assert(!requests.length && find('dialog').innerText.includes('前台') &&
-      document.querySelectorAll('dialog [data-action=pullPhone]').length === 2, 'pull must require an explicit visible Android');
+      document.querySelectorAll('dialog [data-action=pullPhone]').length === 3, 'pull must include a visible LAN desktop');
     update({devices:phones.filter(d => d.id !== 'and-other'),target:''});
     assert(!find('dialog [data-id=and-other]') && !requests.length, 'stale phone still available');
     update({devices:phones,target:''});

@@ -100,6 +100,12 @@ extension AppDelegate {
             }) {
                 announce(record)
             }
+        case "phoneProgress":
+            guard let pending = phonePull, pending.id == event.id, pending.target == event.target,
+                  pending.session == event.session, pending.epoch == event.groupEpoch, pending.matches(devices),
+                  let progress = event.message, !progress.isEmpty else { return }
+            report(progress, notify: false)
+            return
         case "phoneClipboard":
             handlePhoneClipboard(event, board: board)
             return

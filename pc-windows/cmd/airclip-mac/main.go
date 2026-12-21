@@ -161,7 +161,7 @@ func run(home string, input io.Reader, b *bridge) error {
 		return errors.New("局域网接收服务启动失败")
 	}
 	app.server = srv
-	srv.SetAuthenticatedClipboardProvider(app.authenticatedSnapshot)
+	srv.SetLiveClipboardProvider(app.liveSnapshot)
 	responder, err := lan.StartDiscoveryResponder(fmt.Sprintf(":%d", lan.DefaultDiscoveryPort), store.Get, srv.Port, cert.Fingerprint)
 	app.state()
 	app.startNetwork()

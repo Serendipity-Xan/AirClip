@@ -458,6 +458,13 @@ struct DesktopSmoke {
             d.handle(try JSONDecoder().decode(CoreEvent.self, from: data), board: board)
         }
         let before = board.changeCount
+        let cancelled = begin()
+        d.invalidatePhonePull(silently: true)
+        try deliver(cancelled)
+        precondition(board.changeCount == before && d.phonePull == nil)
+        let queued = begin()
+        try deliver(queued, kind: "queued")
+        precondition(board.changeCount == before && d.message.contains("单独发送"))
         var automatic = request
         automatic["useDefault"] = true
         precondition(d.phoneCommand(phone.id, request: automatic, board: board) == nil)

@@ -27,8 +27,10 @@ func validateMacPullSource(c *config.Config) {
 // Only the random key crosses the bridge. A row that disappears, becomes
 // ineligible or changes identity loses its key, even if it later returns.
 type pullIdentity struct {
-	binding, fingerprint       string
-	generation, session, epoch uint64
+	binding, fingerprint, platform, address, server string
+	channels                                        int
+	lanOnly                                         bool
+	generation, session, epoch                      uint64
 }
 
 type pullChoice struct {
@@ -73,7 +75,7 @@ func (a *engine) setDefaultPullLocked(c config.Config, req command) error {
 			return stale
 		}
 		if strings.TrimSpace(phone.LANCertFP) == "" {
-			return errors.New("手机未提供设备指纹，只能临时拉取")
+			return errors.New("来源设备未提供设备指纹，只能临时拉取")
 		}
 	}
 	// Route sync also writes the store. Recheck the published choice and

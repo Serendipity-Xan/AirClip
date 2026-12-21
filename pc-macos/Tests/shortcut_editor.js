@@ -135,3 +135,25 @@ assert.equal(list.match(/最后在线：未知/g).length, 2);
 assert.equal(run('deviceList(true)'), list);
 for (const t of [-1, 123, Date.now(), Math.floor(Date.now()/1000) + 3600]) assert.equal(run(`lastOnline(${t})`), '未知');
 console.log('Verified Mac pull defaults, one-off choices, stale actions, busy state and last online');
+
+for (const platform of ['Windows','macOS']) {
+  const desktop = {...a, platform, id:'desk', lanOnline:true, mask:1};
+  update([desktop]);
+  const chooser = choose();
+  assert.match(chooser, /25 MiB/);
+  button(chooser, 'pullPhone', desktop.id)();
+  expect('pullPhone', desktop, {useDefault:false});
+  for (const invalid of [{mask:0}, {lanOnline:false}, {hidden:true}, {platform:'unknown'}]) {
+    update([{...desktop, ...invalid}]);
+    assert.doesNotMatch(choose(), /data-action="pullPhone"/);
+    dialog.close();
+  }
+}
+update([a], a.id, {phonePullBusy:true, pullRequest:'request-one'});
+const staleCancel = button(home(), 'cancelPhone', 'request-one');
+update([a], a.id, {phonePullBusy:true, pullRequest:'request-two'});
+staleCancel();
+assert.equal(requests.length, 0);
+button(home(), 'cancelPhone', 'request-two')();
+assert.deepEqual(requests.splice(0), [{op:'cancelPhone', id:'request-two', value:'', session:network.session, groupEpoch:network.groupEpoch}]);
+console.log('Verified LAN-only desktop choices and request-specific cancellation');

@@ -153,6 +153,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "theme": theme, "accent": airClipAccentKey(),
                 "devices": devices.rows, "defaultTarget": devices.preferred,
                 "defaultPull": devices.defaultPull, "phonePullBusy": phonePull != nil,
+                "pullRequest": phonePull?.id ?? "",
                 "relayInvites": relayInvites.map(\.row),
                 "relayOutgoing": (relayOutgoing ?? []).map(\.row), "outgoingLoaded": relayOutgoing != nil,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
@@ -281,18 +282,25 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                   request["session"] as? String == String(session),
                   request["groupEpoch"] as? String == String(core.groupEpoch),
                   let command = devices.defaultPullCommand(id, request: request, session: session) else {
-                report("手机或连接已变化，请重新选择拉取来源。", error: true, notify: false)
+                report("设备或连接已变化，请重新选择拉取来源。", error: true, notify: false)
                 return
             }
             core.send(command)
+        case "cancelPhone":
+            guard let pending = phonePull, pending.id == id,
+                  request["session"] as? String == String(pending.session),
+                  request["groupEpoch"] as? String == String(pending.epoch) else { return }
+            invalidatePhonePull(silently: true)
+            report("已取消拉取，未写入剪贴板。")
         case "pullPhone":
             guard loaded, phonePull == nil else { return }
             guard let command = phoneCommand(id, request: request, board: .general) else {
-                report("手机或连接已变化，请重新选择。", error: true, notify: false)
+                report("设备或连接已变化，请重新选择。", error: true, notify: false)
                 return
             }
             core.send(command)
-            report("正在拉取剪贴板，请保持手机 AirClip 在前台。")
+            report(devices.peer(id)?.platform.lowercased() == "android"
+                ? "正在请求手机剪贴板，请在手机上确认。" : "正在通过局域网拉取剪贴板…")
         case "picker", "push":
             guard id == devices.destination?.id else { offline(); return }
             if op == "picker" { sendFiles() } else { sendClipboard() }
