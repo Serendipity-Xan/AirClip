@@ -111,7 +111,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSWorkspace.didWakeNotification, object: nil)
     }
 
-    func configureZone() { zone.configure(enabled: dragEnabled, shortcut: dragKey) }
+    func configureZone() {
+        zone.onStatusChange = { [weak self] in self?.render() }
+        zone.configure(enabled: dragEnabled, shortcut: dragKey)
+    }
 
     func applyTheme() {
         NSApp.appearance = theme == "system" ? nil : NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)

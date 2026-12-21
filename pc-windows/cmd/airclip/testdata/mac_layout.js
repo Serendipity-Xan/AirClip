@@ -621,6 +621,18 @@
     }
     await request('resize', {width:1040,height:700,zoom:1 / initial});
     await pause(180);
+    update({permission: true, dragEnabled: false, dragListening: false, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 拖拽快捷键已关闭') && !button('permission'), 'disabled drag status');
+    update({permission: true, dragEnabled: true, dragListening: false, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 等待监听启动'), 'waiting drag status');
+    update({permission: true, dragEnabled: true, dragListening: true, dragDetected: false});
+    assert(find('main').innerText.includes('输入监控已授权 · 正在监听拖拽快捷键'), 'listening drag status');
+    update({permission: true, dragEnabled: true, dragListening: true, dragDetected: true});
+    assert(find('main').innerText.includes('输入监控已授权 · 本次启动已识别拖拽快捷键'), 'detected drag status');
+    update({dragAccepted: true});
+    assert(find('main').innerText.includes('投递浮窗已接收文件，发送结果请看记录'), 'accepted drop status');
+    update({permission: false, dragEnabled: true, dragListening: false, dragDetected: false, dragAccepted: false});
+    assert(button('permission') && !find('main').innerText.includes('输入监控已授权 ·'), 'permission status fallback');
     update({approval: true, permission: true}); click('loginSettings'); expect('loginSettings');
     assert(!button('permission'), 'stale permission');
     click('nav0');

@@ -26,7 +26,7 @@ final class DesktopView: WKWebView {
         let allowed = !modal && target != nil && owner?.devices.group == targetGroup &&
             owner?.devices.destination?.id == target &&
             sender.draggingSourceOperationMask.contains(.copy) &&
-            sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
+            FileDropView.hasFileType(sender.draggingPasteboard)
         highlight(allowed)
         return allowed ? .copy : []
     }
@@ -156,6 +156,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "singleImageMode": state?.singleImageMode ?? "bitmap", "batchMode": state?.batchMode ?? "atomic",
                 "target": devices.selected, "tasks": journal.tasks, "records": journal.rows(group: devices.group),
                 "dragEnabled": dragEnabled, "dragKey": dragKey, "permission": DropZone.hasPermission,
+                "dragListening": zone.listening, "dragDetected": zone.detectedShortcut, "dragAccepted": zone.acceptedFiles,
                 "autostart": login == .enabled, "approval": login == .requiresApproval,
                 "message": message, "error": isError, "notice": notice, "page": page]
     }

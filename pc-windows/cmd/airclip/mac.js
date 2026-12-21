@@ -407,7 +407,10 @@ function performanceSettings() {
 const group = index => `<h2 tabindex="-1" id="group${index}" class="group-title">${groups[index]}</h2>`;
 function settings() {
   const keyed = (s.dragKey || 'ctrl+shift').split('+').map(k => modifiers[k]).join(' + ');
-  const access = s.permission ? `<div class="row">${tile('check', 'good')}输入监控已授权</div>` :
+  const dragStatus = !s.dragEnabled ? '拖拽快捷键已关闭' : !s.dragListening ? '等待监听启动' :
+    s.dragAccepted ? '投递浮窗已接收文件，发送结果请看记录' :
+    s.dragDetected ? '本次启动已识别拖拽快捷键' : '正在监听拖拽快捷键';
+  const access = s.permission ? `<div class="row">${tile('check', 'good')}输入监控已授权 · ${dragStatus}</div>` :
     settingItem('permission', 'eye', 'purple', '授权输入监控', '在系统设置 › 隐私与安全性 › 输入监控中允许 AirClip，按系统提示重新打开应用');
   const appearance = Object.entries(themes).map(([id, label]) =>
     `<button data-action="theme" data-value="${id}" aria-pressed="${id === s.theme}">${label}</button>`).join('');
@@ -426,7 +429,7 @@ function settings() {
       settingItem('limits','settings','blue','端口与缓存', `监听 ${s.activePort || '—'}${s.lanPort && s.lanPort !== s.activePort ? ` · 设置 ${s.lanPort}` : ''} · ${s.cacheDays || 7} 天 · ${s.cacheMB || 2048} MiB`) +
       settingItem('clean','trash','warn','清理临时缓存','仅清理一小时前的旧会话，保留已接收文件')) +
     heading('悬浮投递', btn('dropzone', '打开投递浮窗', 'window')) + list(
-      toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '拖动时按下组合键，浮窗出现后松开按键。若先按 Control 弹出右键菜单，请先拖动。') +
+      toggleItem('dragEnabled', 'upload', 'blue', '拖动时显示投递浮窗', s.dragEnabled, '先拖动文件，再按组合键。浮窗出现后松开按键，保持拖动，移到设备上松手。') +
       settingItem('keys', 'key', 'accent', '触发组合键', keyed) + access) +
     '<p class="note">输入监控用于在拖动期间检测组合键。无需此权限也能手动打开投递浮窗，或直接拖到主窗口、菜单栏图标。</p>' +
     group(4) + `<div class="tabs" role="group" aria-label="外观">${appearance}</div>` +
