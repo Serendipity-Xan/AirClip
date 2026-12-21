@@ -30,3 +30,31 @@ func TestForegroundStaleConfirmation(t *testing.T) {
 		t.Fatal("removed peer restored")
 	}
 }
+
+func TestForegroundConfirmationAfterExpiryOrHide(t *testing.T) {
+	for _, action := range []string{"expired", "hidden"} {
+		t.Run(action, func(t *testing.T) {
+			a, out := testEngine(t)
+			p := protocol.DeviceInfo{DeviceID: "and-phone", LANCertFP: "pin", LANAddrs: []string{"127.0.0.1:10101"}}
+			peers := []protocol.DeviceInfo{p}
+			a.acceptDiscoveryLocked(0, a.store.Network().Token, peers)
+			out.next(t, "devices")
+			cfg, epoch := a.store.Network(), a.discoveryEpoch
+			// The exchange started while live. Its result arrives before the
+			// next discovery sweep, so the old entry is still in recent.
+			if action == "hidden" {
+				deviceEdit(t, a, out, "hide", p.DeviceID, "")
+			} else {
+				a.recent[p.DeviceID] = seenPeer{p, time.Now().Add(-presenceTTL)}
+			}
+			before := a.recent[p.DeviceID].seen
+			if _, live := a.livePeerLocked(p.DeviceID); live {
+				t.Fatal("fixture still selectable before late confirmation")
+			}
+			a.renewPresenceLocked(epoch, cfg, peers)
+			if _, live := a.livePeerLocked(p.DeviceID); live || a.recent[p.DeviceID].seen.After(before) {
+				t.Fatalf("late confirmation renewed %s peer (live=%v)", action, live)
+			}
+		})
+	}
+}
