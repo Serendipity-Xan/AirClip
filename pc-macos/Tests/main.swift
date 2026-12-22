@@ -66,9 +66,9 @@ struct PasteboardTests {
         drop.destination = { destination }
         drop.onUnavailable = { warnings += 1 }
         drop.onHover = { highlights.append($0) }
-        drop.onDrop = { [weak drop] id, files in
-            precondition(files == paths)
-            delivered.append(id)
+        drop.onDrop = { [weak drop] request in
+            precondition(request.paths == paths)
+            delivered.append(request.target.id)
             if delivered.count == 1 { precondition(drop?.performDrop(from: board, mask: .copy, at: point) == false) }
         }
         precondition(drop.beginDrag(from: board, mask: .copy).isEmpty)

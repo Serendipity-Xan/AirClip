@@ -8,9 +8,19 @@ final class FileDropView: NSView {
         let group: String
         let id: String
     }
+    struct Drop {
+        let target: Target
+        let paths: [String]
+        let startedAtMs: Int64
+
+        var command: Command {
+            ["op": "send", "kind": "files", "target": target.id, "paths": paths, "startedAtMs": startedAtMs]
+        }
+    }
+    var nowMs: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     var destination: () -> Target? = { nil }
     var onUnavailable: (() -> Void)?
-    var onDrop: ((String, [String]) -> Void)?
+    var onDrop: ((Drop) -> Void)?
     var onHover: ((Bool) -> Void)?
     var onEnd: (() -> Void)?
     private var hovering = false
@@ -29,12 +39,14 @@ final class FileDropView: NSView {
             url.path.hasPrefix("/") && !url.path.contains("\0")
     }
 
+    // Only snapshot pasteboard data on AppKit. The helper checks every
+    // selected root for readability and identity before admitting the batch.
     static func paths(from pasteboard: NSPasteboard) -> [String] {
         guard hasFileType(pasteboard) else { return [] }
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
               urls.count == pasteboard.pasteboardItems?.count,
-              urls.allSatisfy({ isLocalFile($0) && FileManager.default.isReadableFile(atPath: $0.path) }) else { return [] }
+              urls.allSatisfy({ isLocalFile($0) }) else { return [] }
         return urls.map(\.path)
     }
 
@@ -123,6 +135,7 @@ final class FileDropView: NSView {
     }
 
     func performDrop(from board: NSPasteboard, mask: NSDragOperation, at point: NSPoint) -> Bool {
+        let startedAtMs = nowMs()
         defer { draggingExited(nil) }
         guard let target = target, let onDrop = onDrop, bounds.contains(point),
               !updateDrag(mask: mask).isEmpty else { return false }
@@ -130,7 +143,7 @@ final class FileDropView: NSView {
         guard !paths.isEmpty, self.target == target, target == destination() else { return false }
         // Consume before calling out: a handler can re-enter the drag run loop.
         self.target = nil
-        onDrop(target.id, paths)
+        onDrop(Drop(target: target, paths: paths, startedAtMs: startedAtMs))
         return true
     }
 }
@@ -191,7 +204,7 @@ final class DropZone: NSObject {
     }
 
     private let devices: () -> Destinations
-    private let onDrop: (String, [String]) -> Void
+    private let onDrop: (FileDropView.Drop) -> Void
     private let panel = DeliveryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
     private var destinations: Destinations?
@@ -211,7 +224,7 @@ final class DropZone: NSObject {
     private var hideAt: TimeInterval = 0
     private var workArea = NSRect.zero
 
-    init(devices: @escaping () -> Destinations, onDrop: @escaping (String, [String]) -> Void) {
+    init(devices: @escaping () -> Destinations, onDrop: @escaping (FileDropView.Drop) -> Void) {
         self.devices = devices
         self.onDrop = onDrop
         super.init()
@@ -475,14 +488,14 @@ final class DropZone: NSObject {
                 guard let self, let card, card.window === self.panel, self.panel.isVisible else { return nil }
                 return destinations.resolve(peer.id, in: self.devices())
             }
-            card.onDrop = { [weak self] id, paths in
+            card.onDrop = { [weak self] drop in
                 guard let self = self else { return }
                 if self.openedByShortcut {
                     self.acceptedFiles = true
                     self.onStatusChange?()
                 }
                 self.hide()
-                self.onDrop(id, paths)
+                self.onDrop(drop)
             }
             addLabel(peer.name, in: card, y: 39, size: 15, bold: true)
             let label = peer.available ? peer.platform : peer.prefersP2P ? "可尝试 P2P 直连" :

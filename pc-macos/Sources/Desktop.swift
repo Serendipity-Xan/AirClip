@@ -44,12 +44,13 @@ final class DesktopView: WKWebView {
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !draggingUpdated(sender).isEmpty }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let startedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         defer { draggingExited(sender) }
-        guard let id = target, prepareForDragOperation(sender) else { return false }
+        guard let id = target, let group = targetGroup, prepareForDragOperation(sender) else { return false }
         let paths = FileDropView.paths(from: sender.draggingPasteboard)
-        guard !paths.isEmpty, let owner, id == target, prepareForDragOperation(sender) else { return false }
+        guard !paths.isEmpty, let owner, id == target, group == targetGroup, prepareForDragOperation(sender) else { return false }
         target = nil
-        owner.send(paths, to: id, dropped: true)
+        owner.send(.init(target: .init(group: group, id: id), paths: paths, startedAtMs: startedAtMs))
         return true
     }
 }

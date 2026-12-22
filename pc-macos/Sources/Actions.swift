@@ -260,14 +260,20 @@ extension AppDelegate {
 
     func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
-    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, lanResume: String? = nil, dropped: Bool = false) {
+    func send(_ drop: FileDropView.Drop) {
+        guard state != nil, devices.group == drop.target.group, devices.peer(drop.target.id) != nil else {
+            offline(); return
+        }
+        core.send(drop.command)
+    }
+
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, lanResume: String? = nil) {
         guard state != nil, devices.peer(id) != nil else { offline(); return }
         // File inspection and folder streaming run in the helper, off AppKit's main thread.
         guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
         if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
         var command: Command = ["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths]
         if let lanResume { command["lanResume"] = lanResume }
-        if dropped { command["startedAtMs"] = Int64(Date().timeIntervalSince1970 * 1000) }
         core.send(command)
     }
 

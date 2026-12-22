@@ -94,6 +94,29 @@ struct QuickSendTests {
         precondition(frozen.resolve("B", in: .init(group: "home", peers: [other])) == nil)
         precondition(frozen.resolve("A", in: .init(group: "home", peers: [other, phone]))?.id == "A")
 
+        // AppKit snapshots local URLs, not filesystem availability. Even a
+        // vanished item must reach the helper with the rest of the selection.
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let missing = dir.appendingPathComponent("gone", isDirectory: false)
+        precondition(board.writeObjects([files[0] as NSURL, missing as NSURL]))
+        let drop = FileDropView(frame: NSRect(x: 0, y: 0, width: 32, height: 32))
+        var clock: Int64 = 0
+        drop.nowMs = { clock }
+        drop.destination = {
+            clock += 2_000 // Even the first release-time resolution may be slow.
+            return frozen.resolve("A", in: frozen)
+        }
+        var snapshot: Command = [:]
+        drop.onDrop = { snapshot = $0.command }
+        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+        clock = 100_000
+        precondition(drop.performDrop(from: board, mask: .copy, at: NSPoint(x: 8, y: 8)),
+                     "AppKit rejected a local URL before helper preflight")
+        precondition(clock > 100_000 && snapshot["startedAtMs"] as? Int64 == 100_000)
+        precondition(snapshot["target"] as? String == "A")
+        precondition(snapshot["paths"] as? [String] == [files[0].path, missing.path])
+
         let start = NSPoint(x: 40, y: 40), near = NSPoint(x: 44.99, y: 40), moved = NSPoint(x: 40, y: 56)
         var threshold = DragTrigger()
         threshold.begin(at: start)

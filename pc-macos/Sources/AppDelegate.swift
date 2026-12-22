@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let self, self.state != nil else { return .init(group: "", peers: []) }
         let peers = self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
         return .init(group: self.devices.group, peers: peers)
-    }, onDrop: { [weak self] id, paths in self?.send(paths, to: id, dropped: true) })
+    }, onDrop: { [weak self] drop in self?.send(drop) })
     var theme: String { defaults.string(forKey: "theme") ?? "system" }
     var dragKey: String { defaults.string(forKey: "dragKey") ?? "ctrl+shift" }
     var dragEnabled: Bool { defaults.object(forKey: "dragEnabled") as? Bool ?? true }
@@ -252,7 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return FileDropView.Target(group: self.devices.group, id: id)
             }
             drop.onUnavailable = { [weak self] in self?.offline() }
-            drop.onDrop = { [weak self] id, paths in self?.send(paths, to: id, dropped: true) }
+            drop.onDrop = { [weak self] drop in self?.send(drop) }
             button.addSubview(drop)
         }
         let bar = NSMenu()
