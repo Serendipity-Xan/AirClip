@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"airclip/pc-windows/internal/config"
@@ -16,8 +17,9 @@ const presenceTTL = 15 * time.Second
 const offlineWait = 15 * time.Second
 
 type seenPeer struct {
-	peer protocol.DeviceInfo
-	seen time.Time
+	peer         protocol.DeviceInfo
+	seen         time.Time
+	platformSeen time.Time // Last explicit platform, never refreshed by a bare ping.
 }
 
 // Explicit refresh discards old presence while retaining unicast hints for
@@ -76,7 +78,19 @@ func (a *engine) recentPeers(fresh []protocol.DeviceInfo) []protocol.DeviceInfo 
 		// A rejected reply must not displace a verified peer before its TTL.
 		if validLANPeer(&c, p) {
 			delete(a.recovery, p.DeviceID)
-			a.recent[p.DeviceID] = seenPeer{p, now}
+			entry := seenPeer{peer: p, seen: now}
+			if p.Platform != "" {
+				entry.platformSeen = now
+			} else if old, ok := a.recent[p.DeviceID]; ok && p.LANOnly && !c.Hidden(p.DeviceID) &&
+				!c.MacRemovedDeviceIDs[p.DeviceID] && old.peer.DeviceID == p.DeviceID &&
+				now.Sub(old.seen) < presenceTTL && now.Sub(old.platformSeen) < presenceTTL &&
+				strings.EqualFold(old.peer.LANCertFP, p.LANCertFP) && len(p.LANAddrs) == 1 &&
+				c.Routes[p.DeviceID].Address == p.LANAddrs[0] && slices.Contains(old.peer.LANAddrs, p.LANAddrs[0]) {
+				// The manual endpoint proves reachability but reports no platform.
+				// Preserve only the still-fresh platform, never the old addresses.
+				entry.peer.Platform, entry.platformSeen = old.peer.Platform, old.platformSeen
+			}
+			a.recent[p.DeviceID] = entry
 			a.observations.observe(p.DeviceID, now.Unix(), now)
 		}
 	}

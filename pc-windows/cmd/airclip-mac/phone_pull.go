@@ -35,6 +35,9 @@ func (a *engine) pullSourceLocked(c config.Config, id string) pullSource {
 	}
 	local, found := a.discovered[id]
 	found = found && !a.expiredLocked(id)
+	if observation, ok := a.recent[id]; ok && observation.peer.LANOnly && c.Routes[id].Address != "" && time.Since(observation.platformSeen) >= presenceTTL {
+		local.Platform = ""
+	}
 	remote := a.netState.devices[id]
 	online := a.netState.connected && remote.Online
 	saved := id == c.DefaultPullID

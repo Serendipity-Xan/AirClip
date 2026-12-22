@@ -68,7 +68,7 @@ func TestForegroundRoutePresence(t *testing.T) {
 			p := protocol.DeviceInfo{DeviceID: id, Name: "test phone", Platform: "android", LANCertFP: lan.CertFingerprintDER(srv.Certificate().Raw), LANAddrs: []string{srv.Listener.Addr().String()}}
 			a.acceptDiscoveryLocked(0, c.Token, []protocol.DeviceInfo{p})
 			old := time.Now().Add(-12 * time.Second)
-			a.recent[id] = seenPeer{p, old}
+			a.recent[id] = seenPeer{peer: p, seen: old}
 			ctx, cancel := context.WithCancel(a.ctx)
 			defer func() { cancel(); a.workers.Wait() }()
 			wake := make(chan struct{}, 2)

@@ -192,6 +192,17 @@ func TestMacLiveLateApproval(t *testing.T) {
 			var req command
 			if via == "lan" {
 				a, out, req = liveSource(t, "android", handler)
+				peer := a.discovered[req.Target]
+				route := config.Route{Address: peer.LANAddrs[0], Fingerprint: peer.LANCertFP, Name: peer.DisplayName()}
+				cfg, err := a.store.Update(func(c *config.Config) {
+					c.SendLANOnly = true
+					c.Routes[req.Target] = route
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.acceptDiscoveryLocked(a.discoveryEpoch, cfg.Token, []protocol.DeviceInfo{peer})
+				req.PullKey = pullRow(t, out.next(t, "devices"), req.Target)["pullKey"].(string)
 				listener := httptest.NewTLSServer(lan.LiveClipboardHandler(a.store.Get, a.liveSnapshot))
 				defer listener.Close()
 				callback <- listener
@@ -206,6 +217,28 @@ func TestMacLiveLateApproval(t *testing.T) {
 					e := out.next(t, "phoneProgress")
 					if e["id"] != req.ID || e["target"] != req.Target || e["session"] != float64(req.Session) || e["groupEpoch"] != float64(req.GroupEpoch) || !strings.Contains(e["message"].(string), want) {
 						t.Fatal("uncorrelated or untrusted progress")
+					}
+				}
+				// Interleave two refresh cycles while the confirmation is pending.
+				// A full discovery can renew platform evidence; a bare ping cannot.
+				for range 2 {
+					select {
+					case <-time.After(5 * time.Second):
+					case <-t.Context().Done():
+						t.Fatal("pull test cancelled")
+					}
+					a.peerMu.Lock()
+					cfg := a.store.Get()
+					peer := a.discovered[req.Target]
+					peer.LANOnly = false
+					a.acceptDiscoveryLocked(a.discoveryEpoch, cfg.Token, []protocol.DeviceInfo{peer})
+					a.acceptDiscoveryLocked(a.discoveryEpoch, cfg.Token, []protocol.DeviceInfo{manualPeer(req.Target, cfg.Routes[req.Target])})
+					a.peerMu.Unlock()
+					for range 2 {
+						row := pullRow(t, out.next(t, "devices"), req.Target)
+						if row["canPull"] != true || row["pullKey"] != req.PullKey {
+							t.Fatal("lost pending source on refresh")
+						}
 					}
 				}
 			}

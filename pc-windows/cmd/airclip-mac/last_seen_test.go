@@ -91,7 +91,7 @@ func TestMacLastSeenRenewal(t *testing.T) {
 	a, _ := testEngine(t)
 	c := a.store.Get()
 	p := protocol.DeviceInfo{DeviceID: "and-safe", LANCertFP: "pin", LANAddrs: []string{"192.0.2.12:1234"}}
-	a.recent = map[string]seenPeer{p.DeviceID: {p, time.Now().Add(-10 * time.Second)}}
+	a.recent = map[string]seenPeer{p.DeviceID: {peer: p, seen: time.Now().Add(-10 * time.Second)}}
 	wrong := p
 	wrong.LANCertFP = "mismatch"
 	a.renewPresenceLocked(0, c, []protocol.DeviceInfo{wrong})

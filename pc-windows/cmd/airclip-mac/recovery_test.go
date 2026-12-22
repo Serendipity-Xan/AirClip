@@ -23,7 +23,7 @@ func expiredPhone(t *testing.T) *qaPeer {
 	cfg := a.store.Network()
 	a.acceptDiscoveryLocked(0, cfg.Token, []protocol.DeviceInfo{p})
 	q.out.next(t, "devices")
-	a.recent[p.DeviceID] = seenPeer{p, time.Now().Add(-presenceTTL)}
+	a.recent[p.DeviceID] = seenPeer{peer: p, seen: time.Now().Add(-presenceTTL)}
 	a.acceptDiscoveryLocked(0, cfg.Token, nil)
 	q.out.next(t, "devices")
 	if _, live := a.livePeerLocked(p.DeviceID); live || len(a.extraHintsLocked(cfg)) != 1 || len(a.discovered) != 0 {
@@ -92,7 +92,7 @@ func TestRecoveryRejectsStaleResults(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "expired":
-				a.recovery[id] = seenPeer{q.p, time.Now().Add(-recoveryTTL)}
+				a.recovery[id] = seenPeer{peer: q.p, seen: time.Now().Add(-recoveryTTL)}
 			case "group":
 				c.GroupGeneration++
 			case "changed":
