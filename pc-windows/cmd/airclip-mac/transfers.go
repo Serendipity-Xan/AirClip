@@ -149,6 +149,10 @@ func (a *engine) report(force bool) {
 
 func (a *engine) update(id string, row *tracking, force bool) {
 	v := row.task.View()
+	// Do not retire the row before the sender can classify a lost receipt.
+	if v.State == transfer.Cancelled && v.RelayPending {
+		return
+	}
 	v.IdleSeconds = 0 // speed already reflects stalls, avoid identical idle events
 	if !force && v == row.last {
 		return

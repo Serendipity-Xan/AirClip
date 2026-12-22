@@ -87,7 +87,7 @@ func TestStorageOnlineNegotiation(t *testing.T) {
 }
 
 func TestStorageOnlineResume(t *testing.T) {
-	for _, scenario := range []string{"resume", "lost", "redirect", "revoked", "incomplete", "cancel"} {
+	for _, scenario := range []string{"resume", "lost", "redirect", "revoked", "incomplete", "cancel", "cancel-after-write"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -136,6 +136,10 @@ func TestStorageOnlineResume(t *testing.T) {
 					if err != nil || !bytes.Equal(body, payload[MultipartChunkSize:]) {
 						t.Error("last chunk changed")
 					}
+					if scenario == "cancel-after-write" {
+						task.Load().Control(transfer.Cancelled)
+						return
+					}
 					if scenario == "redirect" {
 						http.Redirect(w, r, "/redirected", 307)
 						return
@@ -176,7 +180,7 @@ func TestStorageOnlineResume(t *testing.T) {
 				if err != nil || !res.peerConfirmed || res.TransferID != "example" || !v.Receipt.PeerConfirmed || v.Bytes != int64(len(payload)) || status.Load() != 2 || first.Load() != 1 || last.Load() != 1 {
 					t.Fatalf("bad resume %+v %+v %v", res, v, err)
 				}
-			case "lost", "redirect":
+			case "lost", "redirect", "cancel-after-write":
 				if !errors.Is(err, ErrDeliveryUnconfirmed) || v.Note != ErrDeliveryUnconfirmed.Error() || last.Load() != 1 {
 					t.Fatalf("bad lost receipt %+v %v", v, err)
 				}
@@ -247,6 +251,30 @@ func TestStorageV1Commit(t *testing.T) {
 			}
 			if pushes.Load() != 1 || res.peerConfirmed != tc.confirmed || task.View().Receipt.PeerConfirmed != tc.confirmed || errors.Is(err, ErrDeliveryUnconfirmed) != tc.uncertain || (err != nil) != (tc.status >= 400 || tc.uncertain) {
 				t.Fatalf("wrong receipt %+v err=%v", task.View(), err)
+			}
+		})
+	}
+}
+
+// A transport may finish reading a valid receipt even as cancellation wins
+// the task lock. The result must not become a retryable cancellation or a
+// success notice, even for a cancelled item in a larger batch.
+func TestRelayCancelRacingReceipt(t *testing.T) {
+	for _, mode := range []string{protocol.ModeOffline, protocol.ModeStream, "lost"} {
+		t.Run(mode, func(t *testing.T) {
+			task := transfer.Begin(t.Name(), 0, 2, "fixture.bin", "peer", 1, true)
+			defer task.Release()
+			item := uploadItem{task: task, batchTotal: 2}
+			res, err := item.controlled(t.Context(), nil, "", "", protocol.ModeStream, func(context.Context) (PushResult, error) {
+				task.Control(transfer.Cancelled)
+				if mode == "lost" {
+					return PushResult{}, ErrDeliveryUnconfirmed
+				}
+				return PushResult{Mode: mode, TransferID: "committed", Bytes: 1, peerConfirmed: mode == protocol.ModeStream}, nil
+			})
+			v := task.View()
+			if res != (PushResult{}) || !errors.Is(err, ErrDeliveryUnconfirmed) || v.State != transfer.Failed || v.Note != ErrDeliveryUnconfirmed.Error() || v.Retryable {
+				t.Fatalf("unsafe relay result: mode=%s state=%s err=%v", res.Mode, v.State, err)
 			}
 		})
 	}

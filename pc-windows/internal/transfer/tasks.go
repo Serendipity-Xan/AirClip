@@ -38,6 +38,7 @@ type Receipt struct {
 }
 
 type View struct {
+	RelayPending                        bool    `json:"-"` // Local cancellation is provisional until the relay returns.
 	Receipt                             Receipt `json:"-"`
 	ID, Batch, Name, Peer, Route, State string
 	Index, Total                        int
@@ -240,6 +241,41 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 		t.fail("传输未完成，请在发送端重新发送", nil)
 		return
 	}
+	t.finishUploadLocked(receipt)
+}
+
+// Cancellation must stop I/O immediately, but only the sender knows whether
+// a commit was possible. Keep this distinction on the individual attempt.
+func (t *Task) BeginRelay() {
+	registry.Lock()
+	defer registry.Unlock()
+	t.v.RelayPending = t.live()
+}
+
+// SettleRelay orders the receipt and cancellation under the same lock. If a
+// stop won the race with a successful reply, it did not undo the submission.
+// Other errors (e.g. permission denied) retain their normal handling.
+func (t *Task) SettleRelay(receipt Receipt, result, unconfirmed error) error {
+	registry.Lock()
+	defer registry.Unlock()
+	if !t.v.RelayPending {
+		return result
+	}
+	t.v.RelayPending = false
+	if !t.live() && t.local != Cancelled {
+		return result
+	}
+	switch {
+	case result == nil && t.live():
+		t.finishUploadLocked(receipt)
+	case result == nil || errors.Is(result, unconfirmed):
+		t.fail(unconfirmed.Error(), nil)
+		return unconfirmed
+	}
+	return result
+}
+
+func (t *Task) finishUploadLocked(receipt Receipt) {
 	t.cleanup = nil
 	t.v.Receipt = receipt
 	t.v.Receipt.HistoryText = ""

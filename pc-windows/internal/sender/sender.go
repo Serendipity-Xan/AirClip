@@ -1007,10 +1007,21 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 		stop := t.Sync(ctx, client, endpoint, token)
 		defer stop()
 	}
+	if route == protocol.ModeStream {
+		t.BeginRelay()
+	}
 	var res PushResult
 	err := t.Wait(ctx)
 	if err == nil {
 		res, err = run(ctx)
+	}
+	receipt := transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID, HistoryText: it.historyText,
+		PeerConfirmed: res.Mode == protocol.ModeLAN || res.peerConfirmed}
+	if route == protocol.ModeStream {
+		err = t.SettleRelay(receipt, err, ErrDeliveryUnconfirmed)
+		if errors.Is(err, ErrDeliveryUnconfirmed) {
+			return PushResult{}, ErrDeliveryUnconfirmed
+		}
 	}
 	if t.State() == transfer.Cancelled {
 		if it.batchTotal > 1 {
@@ -1018,11 +1029,12 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 		}
 		return PushResult{}, transfer.ErrCancelled
 	}
-	if err == nil {
-		t.FinishUpload(transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID, HistoryText: it.historyText,
-			PeerConfirmed: res.Mode == protocol.ModeLAN || res.peerConfirmed})
-	} else if errors.Is(err, ErrDeliveryUnconfirmed) {
-		t.Fail(FriendlyError(err), nil)
+	if route != protocol.ModeStream {
+		if err == nil {
+			t.FinishUpload(receipt)
+		} else if errors.Is(err, ErrDeliveryUnconfirmed) {
+			t.Fail(FriendlyError(err), nil)
+		}
 	}
 	return res, err
 }
@@ -1275,13 +1287,13 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 		})
 	}
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return PushResult{}, err
-	}
 	for _, r := range results {
 		if errors.Is(r.err, ErrDeliveryUnconfirmed) {
 			return PushResult{}, r.err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return PushResult{}, err
 	}
 	var rejected error
 	for _, r := range results {
