@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -10,9 +11,11 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -365,8 +368,12 @@ func TestMacLiveStagedCancellation(t *testing.T) {
 }
 
 func TestMacLiveInboundLimit(t *testing.T) {
-	// Exactly the advertised limit, including the last byte. A pre-existing
-	// symlink must neither redirect the write nor be replaced.
+	t.Run("regular", func(t *testing.T) { checkInboundLimit(t, false) })
+	t.Run("symlink", func(t *testing.T) { checkInboundLimit(t, true) })
+}
+
+func checkInboundLimit(t *testing.T, symlink bool) {
+	t.Helper()
 	a, out, req := liveSource(t, "android", func(w http.ResponseWriter, r *http.Request) {
 		singleFile(w, maxPullFile)
 		block := make([]byte, 64<<10)
@@ -379,7 +386,15 @@ func TestMacLiveInboundLimit(t *testing.T) {
 	})
 	dir := a.store.Get().ReceiveDir
 	link, target := filepath.Join(dir, "sample.bin"), filepath.Join(t.TempDir(), "missing")
-	if err := os.Symlink(target, link); err != nil {
+	if symlink {
+		if err := os.Symlink(target, link); err != nil {
+			// ERROR_PRIVILEGE_NOT_HELD: the normal collision case must still run.
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skip("creating a Windows symlink requires a privilege unavailable to this account")
+			}
+			t.Fatal(err)
+		}
+	} else if err := os.WriteFile(link, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	a.pullPhone(req)
@@ -390,9 +405,16 @@ func TestMacLiveInboundLimit(t *testing.T) {
 		t.Fatal("limit not accepted", e["message"])
 	}
 	info, err := os.Lstat(paths[0].(string))
-	to, linkErr := os.Readlink(link)
-	_, targetErr := os.Stat(target)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != maxPullFile || linkErr != nil || to != target || !os.IsNotExist(targetErr) {
-		t.Fatal("incorrect size, clobber or symlink traversal")
+	if err != nil || !info.Mode().IsRegular() || info.Size() != maxPullFile || paths[0] == link {
+		t.Fatal("incorrect size or collision handling")
+	}
+	if symlink {
+		to, linkErr := os.Readlink(link)
+		_, targetErr := os.Stat(target)
+		if linkErr != nil || to != target || !os.IsNotExist(targetErr) {
+			t.Fatal("symlink replaced or followed")
+		}
+	} else if data, err := os.ReadFile(link); err != nil || string(data) != "keep" {
+		t.Fatal("existing file was overwritten")
 	}
 }
