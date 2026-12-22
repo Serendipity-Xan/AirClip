@@ -36,7 +36,7 @@ const lanResumeNote = "局域网交付未确认，请在记录中核对并续传
 
 type tracking struct {
 	lanResume                              string
-	legacyLAN                              bool
+	legacyLAN, lanFresh                    bool
 	task                                   *transfer.Task
 	target, kind, path, text               string
 	batch, failure, endpoint               string
@@ -178,6 +178,11 @@ func (a *engine) update(id string, row *tracking, force bool) {
 	// Publication is irreversible even if a final transport ACK is lost.
 	if !v.Sending && (row.committed || row.duplicate) && (v.State == transfer.Failed || v.State == transfer.Cancelled) {
 		v.State = transfer.Done
+	}
+	// Stopping a verification cannot undo the previous attempt. The journal
+	// offers receipt verification (never an ordinary resend) on failed rows.
+	if v.Sending && v.State == transfer.Cancelled && row.lanResume != "" && !row.lanFresh {
+		v.State = transfer.Failed
 	}
 	a.emitTransfer(id, row, v)
 	if v.State != transfer.Running && v.State != transfer.Paused {

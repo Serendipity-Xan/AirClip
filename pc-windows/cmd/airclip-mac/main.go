@@ -490,7 +490,10 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 				path = src
 			}
 			attempt.id = transferID()
-			a.register(attempt.id, &tracking{lanResume: attempt.key, legacyLAN: attempt.legacy, task: t, target: p.DeviceID, kind: kind, path: path, queued: req.Op == "pull", endpoint: endpoint})
+			a.register(attempt.id, &tracking{
+				lanResume: attempt.key, lanFresh: attempt.key != "" && req.LANResume == "", legacyLAN: attempt.legacy,
+				task: t, target: p.DeviceID, kind: kind, path: path, queued: req.Op == "pull", endpoint: endpoint,
+			})
 			if count == 1 && req.ID != "" {
 				_ = a.emit(event{"event": "retried", "id": req.ID})
 			}
@@ -552,6 +555,8 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 		}
 		a.peerMu.Unlock()
 		switch {
+		case count > 0 && req.LANResume != "" && err != nil:
+			a.notice("error", lanResumeNote)
 		case errors.Is(err, transfer.ErrCancelled), errors.Is(err, context.Canceled):
 			a.notice("status", "已取消发送")
 		case count == 0:
