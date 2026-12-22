@@ -98,8 +98,15 @@ func TestDirectConsentEndToEnd(t *testing.T) {
 			if action != "direct-only" {
 				mask |= config.Relay
 			}
-			if _, err := a.store.Update(func(c *config.Config) { c.Token = s.token; c.SetRoute(target, mask, "") }); err != nil {
+			// Windows restores the new group's routes when the token changes.
+			if _, err := a.store.Update(func(c *config.Config) { c.Token = s.token }); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := a.store.Update(func(c *config.Config) { c.SetRoute(target, mask, "") }); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.store.Get().Routes[target].Effective(); got != mask {
+				t.Fatalf("effective route mask = %d, want %d", got, mask)
 			}
 			a.stunServers, a.includeLoopback = []string{}, true
 			a.netState = networkState{ctx: t.Context(), connected: true, devices: map[string]protocol.DeviceInfo{target: {DeviceID: target, Online: true}}}
@@ -154,7 +161,7 @@ func TestDirectConsentEndToEnd(t *testing.T) {
 					t.Fatal("gateway lost the receipt of a stored file; unsafe retry", end["message"])
 				}
 			}
-			t.Logf("offer409=1 grants=%d pushes=%d pending=%d phase=%s unconfirmed=%t", grants.Load(), pushes.Load(), len(pending.Items), phase, end["unconfirmed"] == true)
+			t.Logf("mask=%d offer409=1 grants=%d pushes=%d pending=%d phase=%s unconfirmed=%t", mask, grants.Load(), pushes.Load(), len(pending.Items), phase, end["unconfirmed"] == true)
 		})
 	}
 }
