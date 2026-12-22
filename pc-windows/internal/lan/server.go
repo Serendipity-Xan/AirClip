@@ -622,6 +622,14 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 	task.Finish(err == nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Wait can reject before Body.Read and guard.Stop can win over
+			// ctx.Done. Bound net/http's own drain of the unread body too,
+			// before it flushes the error response to a stalled uploader.
+			if err := http.NewResponseController(w).SetReadDeadline(time.Now()); err != nil {
+				w.Header().Set("Connection", "close")
+			}
+		}
 		if entry != nil {
 			receiptFailure(w, err)
 			return
