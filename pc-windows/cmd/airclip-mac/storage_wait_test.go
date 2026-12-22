@@ -52,6 +52,7 @@ func TestStorageRequiresCurrentChoice(t *testing.T) {
 			path := qaFile(t, filepath.Join(t.TempDir(), "first.bin"), "first")
 			req := command{Op: "send", Target: "phone-A", Kind: "files", Paths: []string{path}, StartedAtMs: time.Now().UnixMilli()}
 			a.send(req)
+			a.workers.Wait()
 			choice := storageChoice(t, out)
 			switch action {
 			case "cancel":

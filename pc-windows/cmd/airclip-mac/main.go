@@ -292,6 +292,7 @@ type engine struct {
 	stage             string
 	workers           sync.WaitGroup
 	waiting           *pendingSend
+	checking          *dropCheck // protected by peerMu
 	pullChoices       map[string]pullChoice // last published choices, protected by peerMu
 	phonePull         *phoneRequest         // protected by peerMu
 	sending           bool

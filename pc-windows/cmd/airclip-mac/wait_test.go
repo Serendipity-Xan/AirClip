@@ -227,6 +227,7 @@ func TestDropDeadlineAndMerge(t *testing.T) {
 		time.Sleep(9 * time.Second)
 		synctest.Wait()
 		drop("A", base+"/./two")
+		synctest.Wait()
 		a.peerMu.Lock()
 		pending := a.waiting != nil
 		a.peerMu.Unlock()

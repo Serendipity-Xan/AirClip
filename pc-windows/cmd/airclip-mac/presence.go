@@ -25,6 +25,7 @@ func (a *engine) startNetwork() {
 func (a *engine) restartNetworkLocked(req command) {
 	// Never carry a Finder selection or its outstanding probe into the
 	// next session, even if the same device ID is rediscovered there.
+	a.cancelDropCheckLocked()
 	if w := a.waiting; w != nil && w.req.isDrop() {
 		a.cancelWaitLocked(w.id)
 	}

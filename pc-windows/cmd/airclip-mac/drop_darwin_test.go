@@ -32,6 +32,7 @@ func TestDropUnreadableRoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			q.drop(first, blocked)
+			q.a.workers.Wait()
 			if q.a.waiting != nil || q.a.sending {
 				t.Fatal("unreadable selection entered wait")
 			}

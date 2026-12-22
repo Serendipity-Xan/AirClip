@@ -152,12 +152,20 @@ func (req *command) mergeDrop(add command) {
 }
 
 func (a *engine) send(req command) {
+	if req.isDrop() {
+		a.queueDrop(req, (*command).captureSelection)
+		return
+	}
 	// File metadata on a network volume can block. Keep it outside peerMu.
 	if req.Kind == "files" {
 		req.captureSelection(a.ctx)
 	}
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
+	a.sendLocked(req, time.Now().Add(offlineWait))
+}
+
+func (a *engine) validSendLocked(req command) bool {
 	c := a.store.Get()
 	if req.GroupEpoch != a.groupEpoch {
 		// Do not turn a stale command into a retryable record in the new group.
@@ -165,29 +173,33 @@ func (a *engine) send(req command) {
 			_ = a.emit(event{"event": "retryRejected", "id": req.ID})
 		}
 		a.notice("error", "设备组已重新导入，请重新选择接收设备")
-		return
+		return false
 	}
 	if req.isDrop() && (req.Session != a.netState.session || a.netState.ctx != nil && a.netState.ctx.Err() != nil || c.MacRemovedDeviceIDs[req.Target]) {
 		a.notice("error", "连接或设备已更改，请重新选择接收设备")
-		return
+		return false
 	}
 	if req.Target == "" || req.Target == c.DeviceID || c.Hidden(req.Target) || a.ctx.Err() != nil {
 		a.rejected(req, req.Target, "请选择可用的目标设备")
+		return false
+	}
+	return true
+}
+
+func (a *engine) sendLocked(req command, deadline time.Time) {
+	if !a.validSendLocked(req) {
 		return
 	}
 	now := time.Now()
-	deadline := now.Add(offlineWait)
 	if w := a.waiting; w != nil && !now.Before(w.deadline) {
 		a.resolveWaitLocked()
-	}
-	if req.isDrop() {
-		// Convert pipe latency to a monotonic deadline once. A future timestamp
-		// must never extend the window beyond 15 seconds.
-		deadline = deadline.Add(min(time.UnixMilli(req.StartedAtMs).Sub(now), 0))
-		if !now.Before(deadline) {
-			a.rejected(req, req.Target, waitTimeout)
+		if req.isDrop() { // An expired append cannot start a fresh wait.
 			return
 		}
+	}
+	if req.isDrop() && !now.Before(deadline) {
+		a.rejected(req, req.Target, waitTimeout)
+		return
 	}
 	if req.Kind == "files" && len(req.approved) == 0 {
 		a.rejected(req, req.Target, "无法读取所选文件或文件夹，请重新选择")
@@ -207,11 +219,11 @@ func (a *engine) send(req command) {
 			return
 		}
 	}
-	if a.sending || a.waiting != nil {
+	if a.sending || a.waiting != nil || a.checking != nil {
 		if req.ID != "" {
 			_ = a.emit(event{"event": "retryRejected", "id": req.ID})
 		}
-		a.notice("error", "发送忙碌，请等待当前发送完成或先取消等待")
+		a.notice("error", sendBusy)
 		return
 	}
 	// A continuation is not a new send. Never offer another route, even if
@@ -225,6 +237,7 @@ func (a *engine) send(req command) {
 		a.startSendLocked(req, p)
 		return
 	}
+	c := a.store.Get()
 	// A cached LAN endpoint can outlive the phone's connection. Probe it
 	// before giving up the wait for P2P or an explicit storage choice.
 	if p, ok := a.livePeerLocked(req.Target); ok && !req.isDrop() && !canStore(c, req.Target) && !canWaitForDirect(c, req.Target) {
@@ -252,6 +265,8 @@ func (a *engine) armWaitLocked(w *pendingSend) {
 }
 func (a *engine) endWaitLocked() command {
 	w := a.waiting
+	// Any in-flight append belongs exclusively to this wait.
+	a.cancelDropCheckLocked()
 	a.waiting = nil
 	w.timer.Stop()
 	if w.continuation != nil {
@@ -274,6 +289,9 @@ func (a *engine) cancelWait(id string) {
 	a.cancelWaitLocked(id)
 }
 func (a *engine) cancelWaitLocked(id string) {
+	if id == "" {
+		a.cancelDropCheckLocked()
+	}
 	if a.waiting == nil || (id != "" && a.waiting.id != id) {
 		return
 	}

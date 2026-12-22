@@ -371,6 +371,9 @@ func (a *engine) deviceCommand(req command) error {
 	if req.Op == "hide" || req.Op == "remove" {
 		delete(a.recovery, id)
 		a.refreshHints = slices.DeleteFunc(a.refreshHints, func(p protocol.DeviceInfo) bool { return p.DeviceID == id })
+		if a.checking != nil && a.checking.target == id {
+			a.cancelDropCheckLocked()
+		}
 		if a.waiting != nil && a.waiting.req.Target == id {
 			a.cancelWaitLocked("")
 		}
