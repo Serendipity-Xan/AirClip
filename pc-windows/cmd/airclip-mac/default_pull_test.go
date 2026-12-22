@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -301,6 +302,10 @@ func TestMacDefaultPullChangedRoutePin(t *testing.T) {
 	a.updatePeers([]protocol.DeviceInfo{p})
 	out.next(t, "devices")
 	setPull(t, a, out, p.DeviceID, "")
+	oldKey := a.pullChoices[p.DeviceID].key
+	if oldKey == "" {
+		t.Fatal("expected an initially usable choice")
+	}
 	c, err := a.store.Update(func(c *config.Config) {
 		c.Routes[p.DeviceID] = config.Route{Fingerprint: "replacement"}
 	})
@@ -310,8 +315,31 @@ func TestMacDefaultPullChangedRoutePin(t *testing.T) {
 	a.publishDevices(c)
 	e := out.next(t, "devices")
 	row := pullRow(t, e, p.DeviceID)
-	if e["defaultPull"] != p.DeviceID || row["pullChanged"] != true || row["canPull"] != false || row["pullKey"] != "" {
-		t.Fatal("silent route rebind")
+	if row["canPull"] != false || row["pullKey"] != "" {
+		t.Fatal("changed route pin still allowed a pull")
 	}
-	setPull(t, a, out, "", p.DeviceID)
+	for _, useDefault := range []bool{true, false} {
+		if _, ok := a.selectedPhoneLocked(c, p.DeviceID, oldKey, useDefault); ok {
+			t.Fatal("old choice survived route pin change")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		// Windows validates during Store.Update. It must drop all three
+		// fields, not silently bind the old choice to the replacement pin.
+		if c.DefaultPullID != "" || c.PullBinding != "" || c.PullFingerprint != "" || e["defaultPull"] != "" || row["pullChanged"] != false {
+			t.Fatal("Windows retained an invalid default pull binding")
+		}
+		if err := a.deviceCommand(command{Op: "defaultPull", ExpectedPull: p.DeviceID}); err == nil {
+			t.Fatal("accepted stale clear of an already-invalidated source")
+		}
+	} else {
+		if e["defaultPull"] != p.DeviceID || row["pullChanged"] != true || c.PullFingerprint != p.LANCertFP || c.PullBinding == "" {
+			t.Fatal("missing original source or pin-change warning")
+		}
+		setPull(t, a, out, "", p.DeviceID)
+	}
+	saved, err := config.LoadFromPath(a.store.Path(), "")
+	if err != nil || saved.DefaultPullID != "" || saved.PullBinding != "" || saved.PullFingerprint != "" {
+		t.Fatal("cleared source returned after restart")
+	}
 }
