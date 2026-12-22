@@ -287,6 +287,7 @@ struct PasteboardTests {
         try verifyLegacyHistory(folder: folder, icon: icon, message: message)
         try verifyTaskEvents(folder: folder, message: message)
         try verifyUnconfirmedHistory(folder: folder, message: message)
+        try verifyTextBoundary(folder: folder, board: board, message: message)
         try verifyJournal(folder: folder, message: message)
         try verifyHistoryScopes(folder: folder, message: message)
         try verifyResumeDuringClear(folder: folder, message: message)
@@ -490,6 +491,49 @@ struct PasteboardTests {
             precondition(broken.revision == review.revision && broken.text(retained) == "memory only")
         }
         print("Verified scoped history, persistence failure, batch control and retry isolation")
+    }
+
+    @MainActor private static func verifyTextBoundary(folder: URL, board: NSPasteboard,
+                                                      message: (Command) throws -> CoreEvent) throws {
+        let dir = folder.appendingPathComponent("boundary")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        var history = Journal(folder: dir)
+        for unit in ["x", "é"] {
+            for bytes in [65536, 65537] {
+                let id = unit + String(bytes)
+                let body = String(repeating: unit, count: 65536 / unit.utf8.count) + (bytes > 65536 ? "!" : "")
+                let base: Command = ["event":"transfer", "id":id, "direction":"receive", "kind":"text", "size":bytes]
+                history.update(try message(base.merging(["phase":"running"]) { _, value in value }),
+                               group: "test", boardRevision: { board.changeCount })
+                board.clearContents()
+                precondition(board.setString("LOCAL-NEW", forType: .string))
+                let revision = board.changeCount
+                let publish = try message(["event":"publish", "ids":[id], "kind":"text", "text":body])
+                var end = base
+                end["phase"] = "success"
+                end["auto"] = true
+                if bytes <= 65536 { end["text"] = body } // match helper IPC limit
+                let completed = try message(end)
+                if unit == "é" { history.update(completed, group: "test") }
+                let result = Clipboard.publishReceived(publish, journal: history, board: board)
+                precondition(result == .preserved && revision == board.changeCount && board.string(forType: .string) == "LOCAL-NEW")
+                let records = history.published(ids: [id], result: .preserved)
+                let row = unit == "é" ? records[0] : history.update(completed, group: "test")!
+                let notice = row.clipboardNotice(canCopy: history.text(row.id) != nil)
+                if bytes == 65536 {
+                    precondition(history.text(row.id) == body && notice.contains("重新复制"))
+                } else {
+                    precondition(history.text(row.id) == nil && notice.contains("文本未保存") && notice.contains("重发"))
+                    var failed = row
+                    failed.apply(.failed, partial: false)
+                    precondition(failed.clipboardNotice(canCopy: false).contains("文本未保存"))
+                }
+            }
+        }
+        history.flush()
+        let disk = try String(contentsOf: dir.appendingPathComponent("history.json"), encoding: .utf8)
+        precondition(!disk.contains("xxxxxxxx") && !disk.contains("éééé") && !disk.contains("LOCAL-NEW"))
+        print("Verified 65536/65537 UTF-8 byte boundary and unsaved-text notices on a private pasteboard")
     }
 
     @MainActor private static func verifyUnconfirmedHistory(folder: URL, message: (Command) throws -> CoreEvent) throws {

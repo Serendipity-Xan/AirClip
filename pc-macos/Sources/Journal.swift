@@ -82,7 +82,13 @@ struct Record: Codable {
     func clipboardNotice(canCopy: Bool) -> String {
         let prefix = partial == true ? "批次不完整，仅收到部分内容" : "已收到"
         let status = prefix + (clipboardPreserved == true ? "，已保留本机剪贴板。" : "，但剪贴板写入失败。")
-        return canCopy ? status + "可在传输记录中重新复制。" : status
+        if canCopy { return status + "可在传输记录中重新复制。" }
+        // The helper omits bodies above 64 KiB from history. Do not ask for
+        // another network transfer when a local copy or a saved file exists.
+        if !sending, kind == "text", path.isEmpty, max(size, bytes ?? 0) > 65536 {
+            return status + "本次文本未保存，如仍需要，请对方重发。"
+        }
+        return status
     }
 
     func row(group: String, canCopyText: Bool) -> Command {

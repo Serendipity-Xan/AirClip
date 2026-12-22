@@ -135,7 +135,11 @@ extension AppDelegate {
             if result == .copied {
                 report(event.partial == true ? "批次不完整，已将收到的内容写入剪贴板。" : (event.message ?? "已收到内容并写入剪贴板。"))
             } else if finished.isEmpty && !ids.contains(where: { journal.active[$0]?.direction == "receive" }) {
-                report(result == .preserved ? "已收到，已保留本机剪贴板。" : "已收到，但剪贴板写入失败。", error: result == .failed)
+                var notice = result == .preserved ? "已收到，已保留本机剪贴板。" : "已收到，但剪贴板写入失败。"
+                if event.kind == "text" && (event.text?.utf8.count ?? 0) > 65536 {
+                    notice += "本次文本未保存，如仍需要，请对方重发。"
+                }
+                report(notice, error: result == .failed)
             }
             return
         default: return
