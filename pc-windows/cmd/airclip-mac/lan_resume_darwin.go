@@ -137,10 +137,23 @@ func (a *engine) sendLANFile(ctx context.Context, s *sender.Sender, p protocol.D
 	})
 	item := sender.TrackedFile{Path: path, Info: info, Digest: digest, Resume: resume}
 	mark := func(_ int, phase string) error {
-		if phase == "pending" {
-			return a.checkpointLAN(ctx, state.id)
+		if phase != "pending" {
+			return nil // resume already has a durable row; terminal events replace it
 		}
-		return nil // resume already has a durable row; terminal events replace it
+		err := a.checkpointLAN(ctx, state.id)
+		// Serialize authorization with control/tick before sender can start
+		// init or publish a failure. A late ACK cannot revive a cancelled task.
+		a.taskMu.Lock()
+		defer a.taskMu.Unlock()
+		if state.row == nil || a.active[state.id] != state.row {
+			return context.Canceled
+		}
+		if err != nil {
+			state.row.lanPreflight = errLANCheckpoint
+			return errLANCheckpoint
+		}
+		state.row.lanPreflight = nil
+		return nil
 	}
 	return tracked.SendTrackedLANWithCancel(ctx, p, batch, 1, []sender.TrackedFile{item}, mark, sender.LANBatchHooks{RequireResume: true})
 }

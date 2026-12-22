@@ -34,9 +34,11 @@ var version = "1.8.0-preview"
 type lanAttempt struct {
 	key, id string
 	legacy  bool
+	row     *tracking // only for the single tracked file
 }
 
 var (
+	errLANPreflight  = errors.New("局域网发送准备失败，未开始上传，请检查源文件和设备连接")
 	errLANCheckpoint = errors.New("无法保存续传记录，未开始上传")
 	errLegacyLAN     = errors.New("对方不支持局域网续传，请先确认对方未收到，再重新发送")
 	errLANIdentity   = errors.New("源文件、设备或配对信息已变更，不能继续原传输")
@@ -490,10 +492,17 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 				path = src
 			}
 			attempt.id = transferID()
-			a.register(attempt.id, &tracking{
-				lanResume: attempt.key, lanFresh: attempt.key != "" && req.LANResume == "", legacyLAN: attempt.legacy,
+			row := &tracking{
+				lanResume: attempt.key, legacyLAN: attempt.legacy,
 				task: t, target: p.DeviceID, kind: kind, path: path, queued: req.Op == "pull", endpoint: endpoint,
-			})
+			}
+			if attempt.key != "" {
+				attempt.row = row
+				if req.LANResume == "" {
+					row.lanPreflight = errLANPreflight
+				}
+			}
+			a.register(attempt.id, row)
 			if count == 1 && req.ID != "" {
 				_ = a.emit(event{"event": "retried", "id": req.ID})
 			}
@@ -555,7 +564,7 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 		}
 		a.peerMu.Unlock()
 		switch {
-		case count > 0 && req.LANResume != "" && err != nil:
+		case attempt.row != nil && attempt.row.lanPreflight == nil && err != nil:
 			a.notice("error", lanResumeNote)
 		case errors.Is(err, transfer.ErrCancelled), errors.Is(err, context.Canceled):
 			a.notice("status", "已取消发送")
@@ -574,12 +583,10 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 				msg = err.Error()
 			}
 			a.rejected(req, p.DisplayName(), msg)
-		case errors.Is(err, errLANCheckpoint):
-			a.notice("error", errLANCheckpoint.Error())
+		case attempt.row != nil && err != nil:
+			a.notice("error", attempt.row.lanPreflight.Error())
 		case attempt.legacy && err != nil:
 			a.notice("error", errLegacyLAN.Error())
-		case attempt.key != "" && err != nil:
-			a.notice("error", lanResumeNote)
 		case errors.Is(err, sender.ErrDeliveryUnconfirmed):
 			a.notice("error", sender.ErrDeliveryUnconfirmed.Error())
 		case route == protocol.ModeStream && err != nil:
