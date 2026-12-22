@@ -261,7 +261,8 @@ extension AppDelegate {
     func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
     func send(_ drop: FileDropView.Drop) {
-        guard state != nil, devices.group == drop.target.group, devices.peer(drop.target.id) != nil else {
+        guard dropScope == drop.target.scope, let peer = devices.peer(drop.target.id),
+              peer.id.utf8.elementsEqual(drop.target.id.utf8) else {
             offline(); return
         }
         core.send(drop.command)

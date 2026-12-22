@@ -23,6 +23,11 @@ func (a *engine) startNetwork() {
 // and limit requests. Closing a client can wait on a callback needing peerMu,
 // so the worker owns Close and cancellation never waits under the mutex.
 func (a *engine) restartNetworkLocked(req command) {
+	// Never carry a Finder selection or its outstanding probe into the
+	// next session, even if the same device ID is rediscovered there.
+	if w := a.waiting; w != nil && w.req.isDrop() {
+		a.cancelWaitLocked(w.id)
+	}
 	n := &a.netState
 	a.clearInvitesLocked()
 	if n.cancel != nil {

@@ -60,7 +60,8 @@ struct PasteboardTests {
         precondition(FileDropView.paths(from: board) == paths)
         let drop = FileDropView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
         let point = NSPoint(x: 12, y: 12)
-        let first = FileDropView.Target(group: "home", id: "phone")
+        let scope = FileDropView.Scope(helper: UUID(), group: "home", epoch: 1, session: 2)
+        let first = FileDropView.Target(scope: scope, id: "phone")
         var destination: FileDropView.Target? = nil
         var warnings = 0, delivered: [String] = [], highlights: [Bool] = []
         drop.destination = { destination }
@@ -76,15 +77,23 @@ struct PasteboardTests {
         destination = first
         precondition(!drop.performDrop(from: board, mask: .copy, at: point))
         precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
-        destination = FileDropView.Target(group: first.group, id: "tablet")
+        destination = FileDropView.Target(scope: scope, id: "tablet")
         precondition(drop.updateDrag(mask: .copy).isEmpty && highlights == [true, false])
         destination = first // A stale entry cannot become valid again without re-entering.
         precondition(drop.updateDrag(mask: .copy).isEmpty)
         precondition(!drop.performDrop(from: board, mask: .copy, at: point))
-        destination = first
-        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
-        destination = FileDropView.Target(group: "work", id: first.id)
-        precondition(!drop.performDrop(from: board, mask: .copy, at: point))
+        let replacements: [FileDropView.Scope] = [
+            .init(helper: scope.helper, group: "work", epoch: 1, session: 2),
+            .init(helper: scope.helper, group: "home", epoch: 2, session: 2),
+            .init(helper: scope.helper, group: "home", epoch: 1, session: 3),
+            .init(helper: UUID(), group: "home", epoch: 1, session: 2)
+        ]
+        for replacement in replacements {
+            destination = first
+            precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+            destination = FileDropView.Target(scope: replacement, id: first.id)
+            precondition(!drop.performDrop(from: board, mask: .copy, at: point))
+        }
         destination = first
         precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
         destination = nil

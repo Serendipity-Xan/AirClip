@@ -5,8 +5,7 @@ import ServiceManagement
 @MainActor
 final class DesktopView: WKWebView {
     weak var owner: AppDelegate?
-    private var target: String?
-    private var targetGroup: String?
+    private var target: FileDropView.Target?
     var modal = false
     private var highlighted = false
     private func highlight(_ flag: Bool) {
@@ -16,15 +15,13 @@ final class DesktopView: WKWebView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        target = owner?.devices.destination?.id
-        targetGroup = owner?.devices.group
+        target = owner?.dropDestination
         if target == nil && !modal { owner?.offline() }
         return draggingUpdated(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !modal, let owner, owner.state != nil, let target,
-              owner.devices.group == targetGroup, owner.devices.destination?.id == target else {
+        guard !modal, let target, owner?.dropDestination == target else {
             draggingExited(sender)
             return []
         }
@@ -36,7 +33,6 @@ final class DesktopView: WKWebView {
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         target = nil
-        targetGroup = nil
         highlight(false)
     }
 
@@ -46,11 +42,11 @@ final class DesktopView: WKWebView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let startedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         defer { draggingExited(sender) }
-        guard let id = target, let group = targetGroup, prepareForDragOperation(sender) else { return false }
+        guard let frozen = target, prepareForDragOperation(sender) else { return false }
         let paths = FileDropView.paths(from: sender.draggingPasteboard)
-        guard !paths.isEmpty, let owner, id == target, group == targetGroup, prepareForDragOperation(sender) else { return false }
+        guard !paths.isEmpty, let owner, frozen == target, prepareForDragOperation(sender) else { return false }
         target = nil
-        owner.send(.init(target: .init(group: group, id: id), paths: paths, startedAtMs: startedAtMs))
+        owner.send(.init(target: frozen, paths: paths, startedAtMs: startedAtMs))
         return true
     }
 }

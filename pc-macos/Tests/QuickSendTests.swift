@@ -85,14 +85,16 @@ struct QuickSendTests {
 
         let phone = Device(id: "A", name: "Phone", platform: "android")
         let other = Device(id: "B", name: "Phone", platform: "android")
-        let frozen = DropZone.Destinations(group: "home", peers: [phone])
+        let scope = FileDropView.Scope(helper: UUID(), group: "home", epoch: 1, session: 7)
+        let work = FileDropView.Scope(helper: scope.helper, group: "work", epoch: 1, session: 7)
+        let frozen = DropZone.Destinations(scope: scope, peers: [phone])
         var hidden = phone
         hidden.hidden = true
-        precondition(frozen.resolve("A", in: .init(group: "work", peers: [phone])) == nil)
-        precondition(frozen.resolve("A", in: .init(group: "home", peers: [other])) == nil)
-        precondition(frozen.resolve("A", in: .init(group: "home", peers: [hidden])) == nil)
-        precondition(frozen.resolve("B", in: .init(group: "home", peers: [other])) == nil)
-        precondition(frozen.resolve("A", in: .init(group: "home", peers: [other, phone]))?.id == "A")
+        precondition(frozen.resolve("A", in: .init(scope: work, peers: [phone])) == nil)
+        precondition(frozen.resolve("A", in: .init(scope: scope, peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(scope: scope, peers: [hidden])) == nil)
+        precondition(frozen.resolve("B", in: .init(scope: scope, peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(scope: scope, peers: [other, phone]))?.id == "A")
 
         // AppKit snapshots local URLs, not filesystem availability. Even a
         // vanished item must reach the helper with the rest of the selection.
@@ -114,6 +116,7 @@ struct QuickSendTests {
         precondition(drop.performDrop(from: board, mask: .copy, at: NSPoint(x: 8, y: 8)),
                      "AppKit rejected a local URL before helper preflight")
         precondition(clock > 100_000 && snapshot["startedAtMs"] as? Int64 == 100_000)
+        precondition(snapshot["session"] as? UInt64 == 7)
         precondition(snapshot["target"] as? String == "A")
         precondition(snapshot["paths"] as? [String] == [files[0].path, missing.path])
 

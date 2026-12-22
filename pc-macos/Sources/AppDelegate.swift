@@ -67,10 +67,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let network = NWPathMonitor()
     private var refreshWork: DispatchWorkItem?
     private let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    var dropScope: FileDropView.Scope? {
+        guard !exiting, state != nil, let info = networkInfo, info.groupEpoch == core.groupEpoch,
+              let session = info.session else { return nil }
+        return .init(helper: core.instanceID, group: devices.group, epoch: core.groupEpoch, session: session)
+    }
+    var dropDestination: FileDropView.Target? {
+        guard let scope = dropScope, let id = devices.destination?.id else { return nil }
+        return .init(scope: scope, id: id)
+    }
     lazy var zone = DropZone(devices: { [weak self] in
-        guard let self, self.state != nil else { return .init(group: "", peers: []) }
+        guard let self, let scope = self.dropScope else { return .init(scope: nil, peers: []) }
         let peers = self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
-        return .init(group: self.devices.group, peers: peers)
+        return .init(scope: scope, peers: peers)
     }, onDrop: { [weak self] drop in self?.send(drop) })
     var theme: String { defaults.string(forKey: "theme") ?? "system" }
     var dragKey: String { defaults.string(forKey: "dragKey") ?? "ctrl+shift" }
@@ -247,10 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.image = icon
             } else { button.title = "AC" }
             let drop = FileDropView(frame: button.bounds)
-            drop.destination = { [weak self] in
-                guard let self = self, self.state != nil, let id = self.devices.destination?.id else { return nil }
-                return FileDropView.Target(group: self.devices.group, id: id)
-            }
+            drop.destination = { [weak self] in self?.dropDestination }
             drop.onUnavailable = { [weak self] in self?.offline() }
             drop.onDrop = { [weak self] drop in self?.send(drop) }
             button.addSubview(drop)

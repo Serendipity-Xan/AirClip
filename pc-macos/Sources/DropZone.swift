@@ -4,9 +4,20 @@ import CoreGraphics
 /// The same Finder destination works over a status item and on each device card.
 @MainActor
 final class FileDropView: NSView {
-    struct Target: Equatable {
+    // Epoch and session counters can both restart at the same values when
+    // the helper is replaced. Keep the local pipe identity as well.
+    struct Scope: Equatable {
+        let helper: UUID
         let group: String
+        let epoch, session: UInt64
+    }
+    struct Target: Equatable {
+        let scope: Scope
         let id: String
+
+        static func == (lhs: Target, rhs: Target) -> Bool {
+            lhs.scope == rhs.scope && lhs.id.utf8.elementsEqual(rhs.id.utf8)
+        }
     }
     struct Drop {
         let target: Target
@@ -14,7 +25,8 @@ final class FileDropView: NSView {
         let startedAtMs: Int64
 
         var command: Command {
-            ["op": "send", "kind": "files", "target": target.id, "paths": paths, "startedAtMs": startedAtMs]
+            ["op": "send", "kind": "files", "target": target.id, "paths": paths,
+             "session": target.scope.session, "startedAtMs": startedAtMs]
         }
     }
     var nowMs: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -192,14 +204,14 @@ final class DropZone: NSObject {
     static func requestPermission() -> Bool { CGRequestListenEventAccess() }
 
     struct Destinations {
-        let group: String
+        let scope: FileDropView.Scope?
         let peers: [Device]
 
         func resolve(_ id: String, in current: Destinations) -> FileDropView.Target? {
-            guard group == current.group, !id.isEmpty,
-                  peers.contains(where: { $0.id == id }),
-                  current.peers.contains(where: { $0.id == id && $0.hidden != true }) else { return nil }
-            return FileDropView.Target(group: group, id: id)
+            guard let scope, scope == current.scope, !id.isEmpty,
+                  peers.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  current.peers.contains(where: { $0.id.utf8.elementsEqual(id.utf8) && $0.hidden != true }) else { return nil }
+            return FileDropView.Target(scope: scope, id: id)
         }
     }
 

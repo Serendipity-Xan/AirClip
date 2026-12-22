@@ -167,6 +167,10 @@ func (a *engine) send(req command) {
 		a.notice("error", "设备组已重新导入，请重新选择接收设备")
 		return
 	}
+	if req.isDrop() && (req.Session != a.netState.session || a.netState.ctx != nil && a.netState.ctx.Err() != nil || c.MacRemovedDeviceIDs[req.Target]) {
+		a.notice("error", "连接或设备已更改，请重新选择接收设备")
+		return
+	}
 	if req.Target == "" || req.Target == c.DeviceID || c.Hidden(req.Target) || a.ctx.Err() != nil {
 		a.rejected(req, req.Target, "请选择可用的目标设备")
 		return

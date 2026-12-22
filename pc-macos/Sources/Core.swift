@@ -91,6 +91,7 @@ typealias Command = [String: Any]
 // The helper owns all network traffic. Keep both pipes independent so large
 // screenshots cannot block incoming events or the AppKit run loop.
 final class Core {
+    let instanceID = UUID()
     private let helper = Process()
     private let input = Pipe()
     private let output = Pipe()
