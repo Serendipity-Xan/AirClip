@@ -502,9 +502,13 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 					row.lanPreflight = errLANPreflight
 				}
 			}
-			a.register(attempt.id, row)
+			registered := a.register(attempt.id, row)
 			if count == 1 && req.ID != "" {
-				_ = a.emit(event{"event": "retried", "id": req.ID})
+				outcome := "retryRejected"
+				if registered {
+					outcome = "retried"
+				}
+				_ = a.emit(event{"event": outcome, "id": req.ID})
 			}
 		}
 		var err error
@@ -567,6 +571,11 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 		case attempt.row != nil && attempt.row.lanPreflight == nil && err != nil:
 			a.notice("error", lanResumeNote)
 		case errors.Is(err, transfer.ErrCancelled), errors.Is(err, context.Canceled):
+			// A session can end during ZIP preparation, before OnTask has
+			// settled the history retry. Keep the original row in that case.
+			if count == 0 && req.ID != "" {
+				_ = a.emit(event{"event": "retryRejected", "id": req.ID})
+			}
 			a.notice("status", "已取消发送")
 		case count == 0:
 			msg := "无法读取发送内容，请检查源文件或剪贴板"
