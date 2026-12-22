@@ -286,6 +286,7 @@ struct PasteboardTests {
         precondition(Journal(folder: folder).records.isEmpty && FileManager.default.fileExists(atPath: icon))
         try verifyLegacyHistory(folder: folder, icon: icon, message: message)
         try verifyTaskEvents(folder: folder, message: message)
+        try verifyUnconfirmedHistory(folder: folder, message: message)
         try verifyJournal(folder: folder, message: message)
         try verifyHistoryScopes(folder: folder, message: message)
         try verifyResumeDuringClear(folder: folder, message: message)
@@ -489,6 +490,42 @@ struct PasteboardTests {
             precondition(broken.revision == review.revision && broken.text(retained) == "memory only")
         }
         print("Verified scoped history, persistence failure, batch control and retry isolation")
+    }
+
+    @MainActor private static func verifyUnconfirmedHistory(folder: URL, message: (Command) throws -> CoreEvent) throws {
+        let dir = folder.appendingPathComponent("uncertain")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let path = dir.appendingPathComponent("original.txt")
+        try Data("fixture".utf8).write(to: path)
+        var history = Journal(folder: dir)
+        func send(_ id: String, _ phase: String, _ route: String, _ extra: Command = [:]) throws {
+            let fields: Command = ["event": "transfer", "id": id, "name": id, "phase": phase, "direction": "send",
+                                   "target": "fixture", "path": path.path, "kind": "file", "size": 7, "done": 7, "route": route]
+            history.update(try message(fields.merging(extra) { _, new in new }), group: "test")
+        }
+        for route in ["stream", "offline"] {
+            try send(route, "failed", route, ["unconfirmed": true])
+            try send(route, "cancelled", route) // replay cannot downgrade the terminal result
+            try send("interrupted-" + route, "running", route)
+        }
+        try send("verify", "failed", "lan", ["lanResume": "same-proof", "unconfirmed": true])
+        try send("preflight", "failed", "lan")
+        try send("early", "cancelled", "")
+        history.interrupt(group: "test")
+        history.flush()
+        for state in [history, Journal(folder: dir)] {
+            precondition(state.records.count == 7 && state.active.isEmpty)
+            for record in state.records {
+                let row = record.row(group: "test", canCopyText: false)
+                let verify = record.name == "verify"
+                let safe = record.name == "preflight" || record.name == "early"
+                precondition(record.hasFile && !record.canRetry(group: "different"))
+                precondition(row["CanRetry"] as? Bool == (safe || verify), "Unsafe retry: " + record.name)
+                precondition(row["CanResume"] as? Bool == verify && row["Unconfirmed"] as? Bool == !safe)
+                if verify { precondition(record.lanResume == "same-proof") }
+            }
+        }
+        print("Verified restart: no ordinary relay replay; LAN verification and preflight retry stay distinct")
     }
 
     @MainActor private static func verifyTaskEvents(folder: URL, message: (Command) throws -> CoreEvent) throws {
