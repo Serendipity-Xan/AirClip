@@ -552,13 +552,18 @@ struct PasteboardTests {
             try send(route, "cancelled", route) // replay cannot downgrade the terminal result
             try send("interrupted-" + route, "running", route)
         }
+        try send("before-route", "running", "", ["done": 0])
+        try send("stale-route", "running", "p2p", ["done": 0])
+        try send("ordinary-lan", "running", "lan")
+        try send("late-cancel", "failed", "lan", ["unconfirmed": true])
+        precondition(history.active.count == 5 && history.records.count == 3)
         try send("verify", "failed", "lan", ["lanResume": "same-proof", "unconfirmed": true])
         try send("preflight", "failed", "lan")
         try send("early", "cancelled", "")
         history.interrupt(group: "test")
         history.flush()
         for state in [history, Journal(folder: dir)] {
-            precondition(state.records.count == 7 && state.active.isEmpty)
+            precondition(state.records.count == 11 && state.active.isEmpty)
             for record in state.records {
                 let row = record.row(group: "test", canCopyText: false)
                 let verify = record.name == "verify"
@@ -569,7 +574,7 @@ struct PasteboardTests {
                 if verify { precondition(record.lanResume == "same-proof") }
             }
         }
-        print("Verified restart: no ordinary relay replay; LAN verification and preflight retry stay distinct")
+        print("Verified restart: no replay after unknown, stale, LAN or relay progress; LAN verification and preflight retry stay distinct")
     }
 
     @MainActor private static func verifyTaskEvents(folder: URL, message: (Command) throws -> CoreEvent) throws {

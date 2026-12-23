@@ -341,8 +341,8 @@ struct Journal {
             var record = Record(task, group: group)
             // The last progress frame can predate the server commit. Losing the
             // helper is not evidence that the receiver or spool rejected it.
-            let relaySend = record.sending && (task.route == "stream" || task.route == "offline")
-            if relaySend || task.phase == "stored" || task.lanResume != nil { record.unconfirmed = true }
+            // Even an empty route and zero bytes may be a stale snapshot.
+            if record.sending || task.phase == "stored" { record.unconfirmed = true }
             record.state = "failed"
             record.note = "服务中断，请先检查对方是否已收到"
             records.insert(record, at: 0)
