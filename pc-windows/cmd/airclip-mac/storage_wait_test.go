@@ -17,14 +17,21 @@ import (
 	"airclip/pc-windows/internal/protocol"
 )
 
+func configureStoragePeers(c *config.Config) {
+	c.DefaultTargetID = "phone-B"
+	c.Routes = map[string]config.Route{
+		"phone-A": {Name: "same", Mask: config.Local | config.Relay},
+		"phone-B": {Name: "same", Mask: config.Local | config.Relay},
+	}
+}
+
 func storageTestEngine(t *testing.T, server string) (*engine, events) {
 	t.Helper()
 	a, out := testEngine(t)
 	if _, err := a.store.Update(func(c *config.Config) {
 		c.ServerURL = server
 		c.SendLANOnly = false
-		c.DefaultTargetID = "phone-B"
-		c.Routes = map[string]config.Route{"phone-A": {Name: "same", Mask: 5}, "phone-B": {Name: "same", Mask: 5}}
+		configureStoragePeers(c)
 	}); err != nil {
 		t.Fatal(err)
 	}
