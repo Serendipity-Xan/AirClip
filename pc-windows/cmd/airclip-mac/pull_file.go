@@ -37,17 +37,28 @@ type pullFile struct {
 	dir, private string
 	root         *os.Root
 	tmp, name    string
-	info         os.FileInfo
+	// tmpInfo is captured at creation and is the only ownership proof used by
+	// cleanup. A name alone is not safe after an interrupted process or a
+	// replaced staging entry.
+	tmpInfo, info os.FileInfo
 }
 
 func (f *pullFile) cleanup() {
-	if f.root != nil {
-		if f.tmp != "" {
+	if f.root == nil {
+		return
+	}
+	if f.tmp != "" && f.tmpInfo != nil {
+		// Never remove a path merely because it has our prefix. A crash, test,
+		// or another process may have replaced it; in that case leave it alone
+		// and let the user inspect the private staging directory.
+		if part, err := f.root.Lstat(f.tmp); err == nil && part.Mode().IsRegular() && os.SameFile(f.tmpInfo, part) {
 			_ = f.root.Remove(f.tmp)
 		}
-		_ = f.root.Close()
-		f.root = nil
 	}
+	_ = f.root.Close()
+	f.root = nil
+	f.tmp = ""
+	f.tmpInfo = nil
 }
 
 func (f *pullFile) stage(name string, size int64, body io.Reader) error {
@@ -71,6 +82,12 @@ func (f *pullFile) stage(name string, size int64, body io.Reader) error {
 		return errPullSave
 	}
 	f.tmp, f.name = tmp, name
+	tmpInfo, createStatErr := out.Stat()
+	if createStatErr != nil || !tmpInfo.Mode().IsRegular() {
+		_ = out.Close()
+		return errPullSave
+	}
+	f.tmpInfo = tmpInfo
 	n, err := io.CopyN(out, body, size)
 	info, statErr := out.Stat()
 	if closeErr := out.Close(); closeErr != nil || err != nil || n != size || statErr != nil || info.Size() != size {
@@ -84,7 +101,14 @@ func (f *pullFile) stage(name string, size int64, body io.Reader) error {
 // response. Link atomically reserves the final name, including against symlinks
 // and concurrent receives. Never fall back to an overwriting rename.
 func (f *pullFile) publish(ctx context.Context, dir string) (string, error) {
-	if f.info == nil || dir != f.dir || outsideStaging(f.private, dir) != nil {
+	if f.root == nil {
+		return "", errPullSave
+	}
+	return f.publishWithLink(ctx, dir, f.root.Link)
+}
+
+func (f *pullFile) publishWithLink(ctx context.Context, dir string, link func(string, string) error) (string, error) {
+	if f.info == nil || f.root == nil || dir != f.dir || outsideStaging(f.private, dir) != nil {
 		return "", errPullSave
 	}
 	base, err := f.root.Stat(".")
@@ -100,7 +124,7 @@ func (f *pullFile) publish(ctx context.Context, dir string) (string, error) {
 		if i > 0 {
 			name = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(f.name, ext), i, ext)
 		}
-		err := f.root.Link(f.tmp, name)
+		err := link(f.tmp, name)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
