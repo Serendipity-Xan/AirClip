@@ -4,13 +4,35 @@ import CoreGraphics
 /// The same Finder destination works over a status item and on each device card.
 @MainActor
 final class FileDropView: NSView {
-    struct Target: Equatable {
+    // Epoch and session counters can both restart at the same values when
+    // the helper is replaced. Keep the local pipe identity as well.
+    struct Scope: Equatable {
+        let helper: UUID
         let group: String
-        let id: String
+        let epoch, session: UInt64
     }
+    struct Target: Equatable {
+        let scope: Scope
+        let id: String
+
+        static func == (lhs: Target, rhs: Target) -> Bool {
+            lhs.scope == rhs.scope && lhs.id.utf8.elementsEqual(rhs.id.utf8)
+        }
+    }
+    struct Drop {
+        let target: Target
+        let paths: [String]
+        let startedAtMs: Int64
+
+        var command: Command {
+            ["op": "send", "kind": "files", "target": target.id, "paths": paths,
+             "session": target.scope.session, "startedAtMs": startedAtMs]
+        }
+    }
+    var nowMs: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     var destination: () -> Target? = { nil }
     var onUnavailable: (() -> Void)?
-    var onDrop: ((String, [String]) -> Void)?
+    var onDrop: ((Drop) -> Void)?
     var onHover: ((Bool) -> Void)?
     var onEnd: (() -> Void)?
     private var hovering = false
@@ -29,11 +51,10 @@ final class FileDropView: NSView {
             url.path.hasPrefix("/") && !url.path.contains("\0")
     }
 
+    // Only snapshot pasteboard data on AppKit. The helper checks every
+    // selected root for readability and identity before admitting the batch.
     static func paths(from pasteboard: NSPasteboard) -> [String] {
-        let legacy = NSPasteboard.PasteboardType("NSFilenamesPboardType")
-        if pasteboard.availableType(from: [.fileURL]) == nil,
-           let paths = pasteboard.propertyList(forType: legacy) as? [String],
-           paths.allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) { return paths }
+        guard hasFileType(pasteboard) else { return [] }
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
               urls.count == pasteboard.pasteboardItems?.count,
@@ -80,12 +101,16 @@ final class FileDropView: NSView {
         onHover?(active)
     }
 
+    static func hasFileType(_ board: NSPasteboard) -> Bool {
+        board.availableType(from: [.fileURL]) != nil
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         beginDrag(from: sender.draggingPasteboard, mask: sender.draggingSourceOperationMask)
     }
 
     func beginDrag(from board: NSPasteboard, mask: NSDragOperation) -> NSDragOperation {
-        let file = board.availableType(from: [.fileURL]) != nil
+        let file = Self.hasFileType(board)
         target = file ? destination() : nil
         if file && target == nil { onUnavailable?() }
         return updateDrag(mask: mask)
@@ -98,7 +123,8 @@ final class FileDropView: NSView {
     func updateDrag(mask: NSDragOperation) -> NSDragOperation {
         // Finder can change the operation as modifiers change. A different
         // destination requires a fresh drag entry, even if the file is unchanged.
-        let allowed = target != nil && target == destination() && onDrop != nil && mask.contains(.copy)
+        if target != nil && target != destination() { target = nil }
+        let allowed = target != nil && onDrop != nil && mask.contains(.copy)
         highlight(allowed)
         return allowed ? .copy : []
     }
@@ -121,25 +147,46 @@ final class FileDropView: NSView {
     }
 
     func performDrop(from board: NSPasteboard, mask: NSDragOperation, at point: NSPoint) -> Bool {
+        let startedAtMs = nowMs()
         defer { draggingExited(nil) }
         guard let target = target, let onDrop = onDrop, bounds.contains(point),
               !updateDrag(mask: mask).isEmpty else { return false }
         let paths = Self.paths(from: board)
-        guard !paths.isEmpty, target == destination() else { return false }
-        onDrop(target.id, paths)
+        guard !paths.isEmpty, self.target == target, target == destination() else { return false }
+        // Consume before calling out: a handler can re-enter the drag run loop.
+        self.target = nil
+        onDrop(Drop(target: target, paths: paths, startedAtMs: startedAtMs))
         return true
     }
 }
 
-// Both orders must observe a fresh Finder drag. A modifier alone, a click or
-// stale URLs left on the drag pasteboard cannot reopen the overlay.
+// The shortcut only reveals an empty destination. Finder need not expose its
+// drag pasteboard to other processes until the pointer enters a destination.
+// Files are accepted exclusively by FileDropView using NSDraggingInfo.
 struct DragTrigger {
-    private var initialCount: Int?
-    mutating func begin(count: Int) { initialCount = count }
-    mutating func end() { initialCount = nil }
-    mutating func match(count: Int, file: Bool, modifiers: Bool) -> Bool {
-        guard let initial = initialCount, count != initial, file, modifiers else { return false }
-        end()
+    private var origin: NSPoint?
+    private var moved = false
+    private var fired = false
+
+    mutating func begin(at point: NSPoint) {
+        self = DragTrigger()
+        origin = point
+    }
+
+    mutating func end() { self = DragTrigger() }
+
+    mutating func match(at point: NSPoint, dragged: Bool, modifiers: Bool) -> Bool {
+        guard !fired else { return false }
+        // Finder may deliver the first sample as a drag event, without a down.
+        if let start = origin {
+            if hypot(point.x - start.x, point.y - start.y) >= 5 { moved = true }
+        } else {
+            origin = point
+            if dragged { moved = true }
+        }
+        // A held chord remains valid during a slow drag. Never reuse a released one.
+        guard moved, modifiers else { return false }
+        fired = true
         return true
     }
 }
@@ -156,23 +203,40 @@ final class DropZone: NSObject {
     @discardableResult
     static func requestPermission() -> Bool { CGRequestListenEventAccess() }
 
-    private let devices: () -> [Device]
-    private let onDrop: (String, [String]) -> Void
+    struct Destinations {
+        let scope: FileDropView.Scope?
+        let peers: [Device]
+
+        func resolve(_ id: String, in current: Destinations) -> FileDropView.Target? {
+            guard let scope, scope == current.scope, !id.isEmpty,
+                  peers.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  current.peers.contains(where: { $0.id.utf8.elementsEqual(id.utf8) && $0.hidden != true }) else { return nil }
+            return FileDropView.Target(scope: scope, id: id)
+        }
+    }
+
+    private let devices: () -> Destinations
+    private let onDrop: (FileDropView.Drop) -> Void
     private let panel = DeliveryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
-    private var targets: [Device] = []
+    private var destinations: Destinations?
     private var monitors: [Any] = []
     private var timer: Timer?
     private var shortcut: NSEvent.ModifierFlags = [.control, .shift]
     private var trigger = DragTrigger()
     private var probe: Timer?
+    private var permissionWatch: Timer?
+    var listening: Bool { !monitors.isEmpty }
+    var onStatusChange: (() -> Void)?
+    private(set) var detectedShortcut = false
+    private(set) var acceptedFiles = false
     private var dragging = false
     private var openedByShortcut = false
     private var cancelled = false
     private var hideAt: TimeInterval = 0
     private var workArea = NSRect.zero
 
-    init(devices: @escaping () -> [Device], onDrop: @escaping (String, [String]) -> Void) {
+    init(devices: @escaping () -> Destinations, onDrop: @escaping (FileDropView.Drop) -> Void) {
         self.devices = devices
         self.onDrop = onDrop
         super.init()
@@ -205,76 +269,119 @@ final class DropZone: NSObject {
     }
 
     func configure(enabled: Bool, shortcut: String = "ctrl+shift") {
-        guard enabled, let flags = Self.modifiers(shortcut), Self.hasPermission else {
-            if !monitors.isEmpty { stop() }
+        guard enabled, let flags = Self.modifiers(shortcut) else {
+            if permissionWatch != nil { stop() }
             return
         }
-        if self.shortcut == flags && monitors.count == 2 { return }
-        stop()
+        if self.shortcut != flags { stop() }
         self.shortcut = flags
+        // A permission change in System Settings need not activate AirClip.
+        if permissionWatch == nil {
+            let watch = Timer(timeInterval: 2, target: self, selector: #selector(recheckAccess(_:)), userInfo: nil, repeats: true)
+            watch.tolerance = 0.4
+            RunLoop.main.add(watch, forMode: .common)
+            permissionWatch = watch
+        }
+        refreshAccess()
+    }
+
+    @objc private func recheckAccess(_ sender: Timer) {
+        if sender === permissionWatch { refreshAccess() }
+    }
+
+    private func refreshAccess() {
+        guard Self.hasPermission else { revokeAccess(); return }
+        guard !listening else { return }
         // Global monitors exclude events directed to AirClip. Neither handler
         // consumes events, reads typed characters, or changes Finder's shortcuts.
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
+        guard let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
             self?.observe(event)
-        }) { monitors.append(global) }
+        }) else { return }
+        monitors.append(global)
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
             self?.observe(event)
             return event
         }) { monitors.append(local) }
+        onStatusChange?()
     }
 
-    func stop() {
-        for monitor in monitors { NSEvent.removeMonitor(monitor) }
-        monitors.removeAll()
-        endProbe()
-        cancelled = false
-        hide()
+    // Only sample while the button is held. Finder can consume subsequent
+    // motion or modifier events in its drag tracking loop.
+    private func startProbe() {
+        guard probe == nil else { return }
+        let watch = Timer(timeInterval: 0.05, target: self, selector: #selector(probeDrag(_:)), userInfo: nil, repeats: true)
+        RunLoop.main.add(watch, forMode: .common)
+        probe = watch
     }
 
     private func endProbe() {
         probe?.invalidate()
         probe = nil
         trigger.end()
+        cancelled = false
     }
 
-    private func checkDrag(_ flags: NSEvent.ModifierFlags) {
-        guard !cancelled, !dragging, NSEvent.pressedMouseButtons & 1 != 0 else { endProbe(); return }
-        guard flags.intersection(Self.supported) == shortcut else { return }
-        let board = NSPasteboard(name: .drag)
-        guard trigger.match(count: board.changeCount, file: board.availableType(from: [.fileURL]) != nil,
-                            modifiers: true) else { return }
+    private func revokeAccess() {
+        guard listening else { return }
+        for monitor in monitors { NSEvent.removeMonitor(monitor) }
+        monitors.removeAll()
         endProbe()
+        detectedShortcut = false
+        acceptedFiles = false
+        if openedByShortcut { hide() }
+        onStatusChange?()
+    }
+
+    func stop() {
+        permissionWatch?.invalidate()
+        permissionWatch = nil
+        revokeAccess()
+        hide()
+    }
+
+    private static var leftDown: Bool {
+        CGEventSource.buttonState(.combinedSessionState, button: .left) || NSEvent.pressedMouseButtons & 1 != 0
+    }
+
+    private func checkDrag(_ flags: NSEvent.ModifierFlags, dragged: Bool = false) {
+        guard !cancelled, !dragging else { return }
+        startProbe()
+        guard trigger.match(at: NSEvent.mouseLocation, dragged: dragged,
+                            modifiers: flags.intersection(Self.supported) == shortcut) else { return }
+        detectedShortcut = true
+        acceptedFiles = false
+        onStatusChange?()
         present(forDrag: true)
     }
 
+    private func release() {
+        endProbe()
+        if dragging { finishDrag() }
+    }
+
     private func observe(_ event: NSEvent) {
+        guard listening, Self.hasPermission else { return }
         switch event.type {
         case .leftMouseDown:
+            startProbe()
             cancelled = false
-            // A previous drag can leave file types on the drag pasteboard.
-            endProbe()
-            trigger.begin(count: NSPasteboard(name: .drag).changeCount)
-        case .leftMouseUp:
-            endProbe()
-            if dragging { finishDrag() }
+            trigger.begin(at: NSEvent.mouseLocation)
+        case .leftMouseUp: release()
         case .leftMouseDragged, .flagsChanged:
-            guard !cancelled, !dragging, NSEvent.pressedMouseButtons & 1 != 0 else { return }
-            // Finder can publish the pasteboard after the last drag event, or
-            // consume flagsChanged in its tracking loop. Probe only while held.
-            if probe == nil {
-                let watch = Timer(timeInterval: 0.06, target: self, selector: #selector(probeDrag(_:)), userInfo: nil, repeats: true)
-                RunLoop.main.add(watch, forMode: .common)
-                probe = watch
-            }
-            checkDrag(event.modifierFlags)
+            guard Self.leftDown else { return }
+            checkDrag(event.modifierFlags, dragged: event.type == .leftMouseDragged)
         default: break
         }
     }
 
     @objc private func probeDrag(_ sender: Timer) {
-        guard Self.hasPermission else { stop(); return }
-        checkDrag(NSEvent.modifierFlags)
+        guard sender === probe else { return }
+        guard Self.hasPermission else { revokeAccess(); return }
+        guard Self.leftDown else { release(); return }
+        guard !cancelled, !dragging else { return }
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        checkDrag(.init(rawValue: UInt(flags.rawValue)))
     }
 
     // An explicit menu action also works with Input Monitoring disabled.
@@ -287,10 +394,10 @@ final class DropZone: NSObject {
         hideAt = ProcessInfo.processInfo.systemUptime + 12
         // Freeze card identity until dismissal. A discovery refresh must never
         // silently retarget an in-progress drop, even for identically named peers.
-        targets = devices().filter { !$0.id.isEmpty }
+        destinations = devices()
         positionPanel()
         panel.orderFrontRegardless()
-        let watch = Timer(timeInterval: monitors.isEmpty ? 0.5 : 0.05, target: self,
+        let watch = Timer(timeInterval: listening ? 0.05 : 0.5, target: self,
                           selector: #selector(tick(_:)), userInfo: nil, repeats: true)
         RunLoop.main.add(watch, forMode: .common)
         timer = watch
@@ -301,7 +408,8 @@ final class DropZone: NSObject {
         timer = nil
         panel.orderOut(nil)
         workArea = .zero
-        targets.removeAll()
+        destinations = nil
+        panel.contentView = nil
         dragging = false
     }
 
@@ -314,22 +422,20 @@ final class DropZone: NSObject {
     }
 
     @objc private func tick(_ sender: Timer) {
+        guard sender === timer else { return }
         // Without permission, the manual panel only responds to its own AppKit
         // drag destinations and timeout. Never poll global input in that mode.
-        guard !monitors.isEmpty else {
+        guard listening else {
             if !dragging && ProcessInfo.processInfo.systemUptime >= hideAt { hide() }
             return
         }
-        guard Self.hasPermission else { stop(); return }
+        guard Self.hasPermission else { revokeAccess(); return }
         if CGEventSource.keyState(.combinedSessionState, key: 53) { // Escape
             cancelled = true
             hide()
             return
         }
-        if NSEvent.pressedMouseButtons & 1 != 0 {
-            if !dragging && NSPasteboard(name: .drag).availableType(from: [.fileURL]) != nil {
-                dragging = true
-            }
+        if Self.leftDown {
             if dragging { positionPanel() }
         } else if dragging {
             finishDrag()
@@ -338,6 +444,8 @@ final class DropZone: NSObject {
     }
 
     private func positionPanel() {
+        guard let destinations else { return }
+        let targets = destinations.peers
         let cursor = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main else { return }
         let frame = screen.visibleFrame
@@ -378,7 +486,7 @@ final class DropZone: NSObject {
             card.layer?.cornerRadius = 12
             card.layer?.borderWidth = 1
             card.onHover = { [weak self] active in
-                if let self = self, self.monitors.isEmpty {
+                if let self = self, !self.openedByShortcut {
                     self.dragging = active
                 }
             }
@@ -388,11 +496,18 @@ final class DropZone: NSObject {
                 self.cancelled = true
                 self.hide()
             }
-            card.destination = { FileDropView.Target(group: "", id: peer.id) }
-            card.onDrop = { [weak self] id, paths in
+            card.destination = { [weak self, weak card] in
+                guard let self, let card, card.window === self.panel, self.panel.isVisible else { return nil }
+                return destinations.resolve(peer.id, in: self.devices())
+            }
+            card.onDrop = { [weak self] drop in
                 guard let self = self else { return }
+                if self.openedByShortcut {
+                    self.acceptedFiles = true
+                    self.onStatusChange?()
+                }
                 self.hide()
-                self.onDrop(id, paths)
+                self.onDrop(drop)
             }
             addLabel(peer.name, in: card, y: 39, size: 15, bold: true)
             let label = peer.available ? peer.platform : peer.prefersP2P ? "可尝试 P2P 直连" :

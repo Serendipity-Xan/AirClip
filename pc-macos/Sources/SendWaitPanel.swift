@@ -13,6 +13,7 @@ final class SendWaitPanel: NSObject {
     private let onStore: (Command) -> Void
     private let warning = NSTextField(wrappingLabelWithString: "")
     private var storage: (button: NSButton, command: Command)?
+    private var checkCancel: NSButton?
     private var timer: Timer?
     var isWaiting: Bool { timer != nil }
     private var revealAt = Date.distantPast
@@ -66,9 +67,31 @@ final class SendWaitPanel: NSObject {
         warning.isHidden = true
         warning.stringValue = ""
     }
+    func showCheck(_ check: DropCheck, onCancel: @escaping (String) -> Void) {
+        hide()
+        deadline = check.deadline
+        panel.title = "AirClip · 正在检查文件"
+        destination.stringValue = "正在检查文件"
+        destination.toolTip = nil
+        summary = "检查通过后才会尝试发送"
+        // Never retarget an outstanding mouse-down to a later wait/check.
+        cancel.isHidden = true
+        let button = NSButton(title: "取消检查", target: self, action: #selector(checkPressed(_:)))
+        button.frame = cancel.frame
+        checkCancel = button
+        cancelCheck = { onCancel(check.id) }
+        panel.contentView?.addSubview(button)
+        present(delay: 0)
+    }
+    private var cancelCheck: (() -> Void)?
+    @objc private func checkPressed(_ sender: NSButton) {
+        if sender === checkCancel { cancelCheck?() }
+    }
     func show(_ event: CoreEvent, name: String) {
         guard event.event == "waiting", let id = event.id, !id.isEmpty,
               let target = event.target, !target.isEmpty, let deadlineMs = event.deadlineMs else { hide(); return }
+        if checkCancel != nil { hide() }
+        panel.title = "AirClip · 等待设备响应"
         deadline = Date(timeIntervalSince1970: Double(deadlineMs) / 1000)
         let count = event.total ?? 0
         destination.stringValue = "\(name) · \(target.suffix(6))"
@@ -84,16 +107,18 @@ final class SendWaitPanel: NSObject {
             warning.stringValue = "选择后将把本次 \(count) 项上传到服务器。\n对端在线优先中转，离线暂存。"
             warning.isHidden = false
         }
+        summary = storage != nil ? "共 \(count) 项 · 超时不会自动暂存" :
+            count > 0 ? "共 \(count) 项 · 设备响应后自动发送" : "设备响应后自动发送"
+        present(delay: 0.15) // Avoid flashing a window for fast probes.
+    }
+    private func present(delay: TimeInterval) {
         let extra: CGFloat = storage == nil ? 0 : 68
         panel.setContentSize(NSSize(width: 384, height: 110 + extra))
         destination.frame.origin.y = 69 + extra
         countdown.frame.origin.y = 66 + extra
         detail.frame.origin.y = 25 + extra
-        summary = storage != nil ? "共 \(count) 项 · 超时不会自动暂存" :
-            count > 0 ? "共 \(count) 项 · 设备响应后自动发送" : "设备响应后自动发送"
         if timer == nil {
-            // Fast probes should complete without flashing a window over Finder.
-            revealAt = Date().addingTimeInterval(0.15)
+            revealAt = Date().addingTimeInterval(delay)
             panel.center()
             let clock = Timer(timeInterval: 0.2, target: self, selector: #selector(timerFired(_:)), userInfo: nil, repeats: true)
             RunLoop.main.add(clock, forMode: .common)
@@ -110,6 +135,11 @@ final class SendWaitPanel: NSObject {
         detail.stringValue = busyUntil > Date() ? "忙碌中，请先完成或取消当前等待" : summary
     }
     func hide() {
+        checkCancel?.isEnabled = false
+        checkCancel?.removeFromSuperview()
+        checkCancel = nil
+        cancelCheck = nil
+        cancel.isHidden = false
         clearStorage()
         timer?.invalidate()
         timer = nil

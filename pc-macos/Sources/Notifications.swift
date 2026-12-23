@@ -20,7 +20,7 @@ private struct SystemNotifications: NotificationDelivery {
         center.getNotificationSettings { settings in
             switch settings.authorizationStatus {
             case .notDetermined:
-                center.requestAuthorization(options: [.alert]) { granted, _ in
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
                     DispatchQueue.main.async { finish(granted) }
                 }
             case .authorized, .provisional:
@@ -41,6 +41,7 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
     private enum Kind: String {
         case invitation = "有在线收件邀请，请尽快查看"
         case received = "已收到新内容"
+        case preserved = "已收到，已保留本机剪贴板"
         case clipboard = "剪贴板写入失败"
         case failure = "操作失败"
         case timeout = "操作超时"
@@ -69,10 +70,10 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func transfer(phase: String?, direction: String?, message: String?, recordID: String?,
-                  background: Bool, clipboardFailed: Bool = false) {
+                  background: Bool, clipboardFailed: Bool = false, clipboardPreserved: Bool = false) {
         guard background else { return }
         if phase == "success", direction == "receive" {
-            post(clipboardFailed ? .clipboard : .received, recordID)
+            post(clipboardPreserved ? .preserved : clipboardFailed ? .clipboard : .received, recordID)
         } else if phase == "failed" {
             post(.error(message), recordID)
         }

@@ -83,15 +83,71 @@ struct QuickSendTests {
         selection = .success(paths + [dir.path]); keys.hit("Ctrl+S")
         precondition(deliveries == 1 && pushes == 2)
 
+        let phone = Device(id: "A", name: "Phone", platform: "android")
+        let other = Device(id: "B", name: "Phone", platform: "android")
+        let scope = FileDropView.Scope(helper: UUID(), group: "home", epoch: 1, session: 7)
+        let work = FileDropView.Scope(helper: scope.helper, group: "work", epoch: 1, session: 7)
+        let frozen = DropZone.Destinations(scope: scope, peers: [phone])
+        var hidden = phone
+        hidden.hidden = true
+        precondition(frozen.resolve("A", in: .init(scope: work, peers: [phone])) == nil)
+        precondition(frozen.resolve("A", in: .init(scope: scope, peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(scope: scope, peers: [hidden])) == nil)
+        precondition(frozen.resolve("B", in: .init(scope: scope, peers: [other])) == nil)
+        precondition(frozen.resolve("A", in: .init(scope: scope, peers: [other, phone]))?.id == "A")
+
+        // AppKit snapshots local URLs, not filesystem availability. Even a
+        // vanished item must reach the helper with the rest of the selection.
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let missing = dir.appendingPathComponent("gone", isDirectory: false)
+        precondition(board.writeObjects([files[0] as NSURL, missing as NSURL]))
+        let drop = FileDropView(frame: NSRect(x: 0, y: 0, width: 32, height: 32))
+        var clock: Int64 = 0
+        drop.nowMs = { clock }
+        drop.destination = {
+            clock += 2_000 // Even the first release-time resolution may be slow.
+            return frozen.resolve("A", in: frozen)
+        }
+        var snapshot: Command = [:]
+        drop.onDrop = { snapshot = $0.command }
+        precondition(drop.beginDrag(from: board, mask: .copy) == .copy)
+        clock = 100_000
+        precondition(drop.performDrop(from: board, mask: .copy, at: NSPoint(x: 8, y: 8)),
+                     "AppKit rejected a local URL before helper preflight")
+        precondition(clock > 100_000 && snapshot["startedAtMs"] as? Int64 == 100_000)
+        precondition(snapshot["session"] as? UInt64 == 7)
+        precondition(snapshot["target"] as? String == "A")
+        precondition(snapshot["paths"] as? [String] == [files[0].path, missing.path])
+
+        let start = NSPoint(x: 40, y: 40), near = NSPoint(x: 44.99, y: 40), moved = NSPoint(x: 40, y: 56)
+        var threshold = DragTrigger()
+        threshold.begin(at: start)
+        precondition(!threshold.match(at: near, dragged: false, modifiers: true))
+        precondition(threshold.match(at: NSPoint(x: 45, y: 40), dragged: false, modifiers: true))
+        precondition(!threshold.match(at: moved, dragged: false, modifiers: true))
+        threshold.end()
+        precondition(threshold.match(at: moved, dragged: true, modifiers: true))
+        var delayed = DragTrigger()
+        delayed.begin(at: start)
+        precondition(!delayed.match(at: start, dragged: false, modifiers: true))
+        precondition(!delayed.match(at: moved, dragged: true, modifiers: false))
+        precondition(delayed.match(at: moved, dragged: false, modifiers: true))
+        delayed.end()
+        precondition(delayed.match(at: moved, dragged: true, modifiers: true))
         for keyFirst in [true, false] {
             var trigger = DragTrigger()
-            trigger.begin(count: 9)
-            precondition(!trigger.match(count: 9, file: true, modifiers: keyFirst))
-            precondition(!trigger.match(count: 10, file: false, modifiers: true))
-            if !keyFirst { precondition(!trigger.match(count: 10, file: true, modifiers: false)) }
-            precondition(trigger.match(count: 10, file: true, modifiers: true))
-            precondition(!trigger.match(count: 10, file: true, modifiers: true))
-            trigger.end(); precondition(!trigger.match(count: 11, file: true, modifiers: true))
+            trigger.begin(at: start)
+            precondition(!trigger.match(at: start, dragged: false, modifiers: keyFirst))
+            if !keyFirst { precondition(!trigger.match(at: moved, dragged: false, modifiers: false)) }
+            // No pasteboard revision, file type or subsequent motion is needed.
+            precondition(trigger.match(at: moved, dragged: false, modifiers: true))
+            precondition(!trigger.match(at: moved, dragged: true, modifiers: true))
+            trigger.end()
+            precondition(!trigger.match(at: start, dragged: false, modifiers: true))
+            precondition(!trigger.match(at: moved, dragged: false, modifiers: false))
+            trigger.end()
+            precondition(trigger.match(at: moved, dragged: true, modifiers: true))
         }
         print("Verified independent shortcuts, Finder selection, permission errors and drag ordering")
     }

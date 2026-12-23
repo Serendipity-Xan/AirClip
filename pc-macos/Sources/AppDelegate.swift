@@ -46,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var retrying = Set<String>()
     lazy var waitPanel = SendWaitPanel(onCancel: { [weak self] in self?.cancelWait() },
                                       onStore: { [weak self] command in self?.core.send(command) })
+    var dropCheck = DropCheck() {
+        didSet { updateTrayTip() }
+    }
     var waitID = ""
     var waitTarget = ""
     var receivedDevices = false
@@ -67,11 +70,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let network = NWPathMonitor()
     private var refreshWork: DispatchWorkItem?
     private let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    var dropScope: FileDropView.Scope? {
+        guard !exiting, state != nil, let info = networkInfo, info.groupEpoch == core.groupEpoch,
+              let session = info.session else { return nil }
+        return .init(helper: core.instanceID, group: devices.group, epoch: core.groupEpoch, session: session)
+    }
+    var dropDestination: FileDropView.Target? {
+        guard let scope = dropScope, let id = devices.destination?.id else { return nil }
+        return .init(scope: scope, id: id)
+    }
     lazy var zone = DropZone(devices: { [weak self] in
-        guard let self = self else { return [] }
-        return self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
-    },
-                             onDrop: { [weak self] id, paths in self?.send(paths, to: id, dropped: true) })
+        guard let self, let scope = self.dropScope else { return .init(scope: nil, peers: []) }
+        let peers = self.devices.dropTargets(waitingFor: self.waitPanel.isWaiting ? self.waitTarget : "")
+        return .init(scope: scope, peers: peers)
+    }, onDrop: { [weak self] drop in self?.send(drop) })
     var theme: String { defaults.string(forKey: "theme") ?? "system" }
     var dragKey: String { defaults.string(forKey: "dragKey") ?? "ctrl+shift" }
     var dragEnabled: Bool { defaults.object(forKey: "dragEnabled") as? Bool ?? true }
@@ -111,7 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSWorkspace.didWakeNotification, object: nil)
     }
 
-    func configureZone() { zone.configure(enabled: dragEnabled, shortcut: dragKey) }
+    func configureZone() {
+        zone.onStatusChange = { [weak self] in self?.render() }
+        zone.configure(enabled: dragEnabled, shortcut: dragKey)
+    }
 
     func applyTheme() {
         NSApp.appearance = theme == "system" ? nil : NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
@@ -154,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !exiting else { return }
         state = nil
         resetNetworkInfo()
+        dropCheck = DropCheck()
         waitID = ""
         waitTarget = ""
         waitPanel.hide()
@@ -244,12 +260,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.image = icon
             } else { button.title = "AC" }
             let drop = FileDropView(frame: button.bounds)
-            drop.destination = { [weak self] in
-                guard let self = self, self.state != nil, let id = self.devices.destination?.id else { return nil }
-                return FileDropView.Target(group: self.devices.group, id: id)
-            }
+            drop.destination = { [weak self] in self?.dropDestination }
             drop.onUnavailable = { [weak self] in self?.offline() }
-            drop.onDrop = { [weak self] id, paths in self?.send(paths, to: id, dropped: true) }
+            drop.onDrop = { [weak self] drop in self?.send(drop) }
             button.addSubview(drop)
         }
         let bar = NSMenu()
@@ -280,6 +293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("\(devices.destination?.name ?? "请选择目标设备") · \(journal.active.count) 项传输中")
         if let reason = devices.destination?.blockedReason, !reason.isEmpty { item(reason) }
         if !message.isEmpty && message != devices.destination?.blockedReason { item(String(message.prefix(55))) }
+        if !dropCheck.id.isEmpty {
+            item("正在检查文件 · 取消检查", #selector(cancelCheckFromMenu(_:)))
+            menu.items.last?.representedObject = dropCheck.id
+        }
         if !waitID.isEmpty { item("取消等待设备响应", #selector(cancelWait)) }
         if !devices.targets.isEmpty {
             let sub = NSMenu()
@@ -308,13 +325,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("退出 AirClip", #selector(quit))
     }
 
+    @objc private func cancelCheckFromMenu(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { cancelDropCheck(id) }
+    }
+    func cancelDropCheck(_ id: String) {
+        if let command = dropCheck.cancellation(id) { core.send(command) }
+    }
+    private func updateTrayTip() {
+        tray.button?.toolTip = "AirClip · " + (dropCheck.id.isEmpty ? message : "正在检查文件")
+    }
     @objc func cancelWait() {
         waitPanel.hide()
         if !waitID.isEmpty { core.send(["op": "cancelWait", "id": waitID]) }
     }
     @objc func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.orderFrontStandardAboutPanel(nil)
+        if let version = Bundle.main.object(forInfoDictionaryKey: "AirClipPreviewVersion") as? String {
+            NSApp.orderFrontStandardAboutPanel(options: [.applicationVersion: version])
+        } else {
+            NSApp.orderFrontStandardAboutPanel(nil)
+        }
     }
     @objc func quit() { NSApp.terminate(nil) }
     @objc private func showZone() { zone.show() }
@@ -331,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             notifications.failure(text, background: inBackground)
         }
         notice += 1
-        tray.button?.toolTip = "AirClip · " + text
+        updateTrayTip()
         tray.button?.image = NSImage(systemSymbolName: error && state == nil ? "exclamationmark.triangle.fill" : "paperplane.fill",
                                      accessibilityDescription: "AirClip")
         tray.button?.image?.isTemplate = true

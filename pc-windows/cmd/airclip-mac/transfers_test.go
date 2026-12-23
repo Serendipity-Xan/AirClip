@@ -252,6 +252,12 @@ func TestBatchControlsUseLocalInstances(t *testing.T) {
 	if e1["batch"] == "" || e1["batch"] == batch || e1["batch"] != e2["batch"] || e1["batch"] == e3["batch"] || e1["batch"] == e4["batch"] || e2["index"] != float64(1) || e2["total"] != float64(4) || e2["route"] != "lan" {
 		t.Fatal("invalid or ambiguous local batches", e1, e2, e3, e4)
 	}
+	for _, whole := range []bool{true, false} {
+		a.control(command{Op: "cancel", IDs: []string{"one", "other"}, Whole: whole})
+		if first.State() != transfer.Running || other.State() != transfer.Running {
+			t.Fatal("mixed selection crossed local batches")
+		}
+	}
 	a.control(command{Op: "pause", IDs: []string{"one", "two", "missing", "one"}, Whole: true})
 	ch.phase(t, "paused")
 	ch.phase(t, "paused")
@@ -282,6 +288,23 @@ func TestFailureCategoriesDoNotLeakPrivateDetails(t *testing.T) {
 		if strings.Contains(msg, "private") || !strings.Contains(msg, expected) {
 			t.Errorf("bad category for %s", input)
 		}
+	}
+}
+
+func TestRejectedSelectionsHaveSeparateLocalBatches(t *testing.T) {
+	a, ch := testEngine(t)
+	dir := t.TempDir()
+	req := command{Kind: "files", Target: "phone", Paths: []string{filepath.Join(dir, "a"), filepath.Join(dir, "b")}}
+	var previous string
+	for range 2 {
+		a.rejected(req, "phone", "timeout")
+		first, second := ch.phase(t, "failed"), ch.phase(t, "failed")
+		batch, _ := first["batch"].(string)
+		if batch == "" || batch == previous || second["batch"] != batch || first["index"] != float64(0) || second["index"] != float64(1) || second["total"] != float64(2) {
+			t.Fatal("ambiguous rejected selection")
+		}
+		previous = batch
+		ch.next(t, "error")
 	}
 }
 
