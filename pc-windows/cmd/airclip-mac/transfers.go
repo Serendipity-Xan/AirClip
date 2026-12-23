@@ -292,6 +292,9 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 	}
 	if row.lanResume != "" && v.Sending && (live || phase == transfer.Failed) {
 		e["lanResume"] = row.lanResume
+		if live && row.lanPreflight != nil {
+			e["lanPreflight"] = true
+		}
 		if !live {
 			e["message"] = lanResumeNote
 			e["unconfirmed"] = true

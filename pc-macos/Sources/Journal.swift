@@ -14,7 +14,7 @@ struct Record: Codable {
     // group generation. Never infer a batch from filenames, peers or dates.
     let batch: String?
     let index, total: Int?
-    let lanResume: String?
+    var lanResume: String?
     var clipboardFailed, clipboardPreserved, unconfirmed, partial, saveFailed: Bool?
     var state, note: String
 
@@ -169,7 +169,7 @@ struct Journal {
         file = folder?.appendingPathComponent("history.json")
         if let url = file, let data = try? Data(contentsOf: url),
            let saved = try? JSONDecoder().decode([Record].self, from: data) {
-            records = Array(saved.prefix(200))
+            records = Self.limited(saved)
         }
     }
 
@@ -205,8 +205,14 @@ struct Journal {
             if active[id] == nil, event.direction == "send", event.lanResume != nil {
                 var pending = Record(event, group: group)
                 pending.state = "failed"
-                pending.unconfirmed = true
-                pending.note = "局域网传输中断，请核对回执并续传"
+                if event.lanPreflight == true {
+                    pending.lanResume = nil
+                    pending.unconfirmed = nil
+                    pending.note = "尚未开始上传，可重新发送"
+                } else {
+                    pending.unconfirmed = true
+                    pending.note = "局域网传输中断，请核对回执并续传"
+                }
                 lanPending[id] = pending
             }
             active[id] = event
@@ -243,10 +249,7 @@ struct Journal {
                 recentText[record.id] = value
             }
             records.insert(record, at: 0)
-            if records.count > 200 {
-                let removed = records.removeLast().id
-                recentText.removeValue(forKey: removed)
-            }
+            records = Self.limited(records)
             save()
             if phase == "success", copied?.notify == false { return nil }
             return waitingForCopy[id] == nil ? record : nil
@@ -342,14 +345,21 @@ struct Journal {
             // The last progress frame can predate the server commit. Losing the
             // helper is not evidence that the receiver or spool rejected it.
             // Even an empty route and zero bytes may be a stale snapshot.
-            if record.sending || task.phase == "stored" { record.unconfirmed = true }
+            if task.lanPreflight == true {
+                record.lanResume = nil
+                record.unconfirmed = nil
+                record.note = "尚未开始上传，可重新发送"
+            } else if record.sending || task.phase == "stored" {
+                record.unconfirmed = true
+                record.note = "服务中断，请先检查对方是否已收到"
+            }
+            if record.note.isEmpty { record.note = "服务中断，请先检查对方是否已收到" }
             record.state = "failed"
-            record.note = "服务中断，请先检查对方是否已收到"
             records.insert(record, at: 0)
         }
         active.removeAll()
         lanPending.removeAll()
-        records = Array(records.prefix(200))
+        records = Self.limited(records)
         let retained = Set(records.map(\.id))
         recentText = recentText.filter { retained.contains($0.key) }
         save()
@@ -432,6 +442,18 @@ struct Journal {
 
     func text(_ id: String) -> String? { recentText[id] }
 
+    private static func limited(_ input: [Record]) -> [Record] {
+        guard input.count > 200 else { return input }
+        let rescue = input.filter { $0.lanResume != nil && $0.unconfirmed == true }
+        var result: [Record] = []
+        var seen = Set<String>()
+        for record in rescue + input {
+            if result.count == 200 || !seen.insert(record.id).inserted { continue }
+            result.append(record)
+        }
+        return result
+    }
+
     private static func write(_ records: [Record], to file: URL?) throws {
         guard let file else { throw CocoaError(.fileNoSuchFile) }
         try JSONEncoder().encode(records).write(to: file, options: .atomic)
@@ -439,7 +461,11 @@ struct Journal {
     }
 
     mutating func checkpointLAN(_ id: String, completion: @escaping (Bool) -> Void) {
-        guard lanPending[id] != nil else { completion(false); return }
+        guard var pending = lanPending[id], let task = active[id], let key = task.lanResume, !key.isEmpty else { completion(false); return }
+        pending.lanResume = key
+        pending.unconfirmed = true
+        pending.note = "局域网传输中断，请核对回执并续传"
+        lanPending[id] = pending
         save(completion: completion)
     }
 
