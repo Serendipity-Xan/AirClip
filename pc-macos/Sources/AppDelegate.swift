@@ -46,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var retrying = Set<String>()
     lazy var waitPanel = SendWaitPanel(onCancel: { [weak self] in self?.cancelWait() },
                                       onStore: { [weak self] command in self?.core.send(command) })
+    var dropCheck = DropCheck() {
+        didSet { updateTrayTip() }
+    }
     var waitID = ""
     var waitTarget = ""
     var receivedDevices = false
@@ -166,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !exiting else { return }
         state = nil
         resetNetworkInfo()
+        dropCheck = DropCheck()
         waitID = ""
         waitTarget = ""
         waitPanel.hide()
@@ -289,6 +293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("\(devices.destination?.name ?? "请选择目标设备") · \(journal.active.count) 项传输中")
         if let reason = devices.destination?.blockedReason, !reason.isEmpty { item(reason) }
         if !message.isEmpty && message != devices.destination?.blockedReason { item(String(message.prefix(55))) }
+        if !dropCheck.id.isEmpty {
+            item("正在检查文件 · 取消检查", #selector(cancelCheckFromMenu(_:)))
+            menu.items.last?.representedObject = dropCheck.id
+        }
         if !waitID.isEmpty { item("取消等待设备响应", #selector(cancelWait)) }
         if !devices.targets.isEmpty {
             let sub = NSMenu()
@@ -317,6 +325,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("退出 AirClip", #selector(quit))
     }
 
+    @objc private func cancelCheckFromMenu(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { cancelDropCheck(id) }
+    }
+    func cancelDropCheck(_ id: String) {
+        if let command = dropCheck.cancellation(id) { core.send(command) }
+    }
+    private func updateTrayTip() {
+        tray.button?.toolTip = "AirClip · " + (dropCheck.id.isEmpty ? message : "正在检查文件")
+    }
     @objc func cancelWait() {
         waitPanel.hide()
         if !waitID.isEmpty { core.send(["op": "cancelWait", "id": waitID]) }
@@ -344,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             notifications.failure(text, background: inBackground)
         }
         notice += 1
-        tray.button?.toolTip = "AirClip · " + text
+        updateTrayTip()
         tray.button?.image = NSImage(systemSymbolName: error && state == nil ? "exclamationmark.triangle.fill" : "paperplane.fill",
                                      accessibilityDescription: "AirClip")
         tray.button?.image?.isTemplate = true

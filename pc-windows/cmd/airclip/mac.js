@@ -786,12 +786,13 @@ function render() {
   const banner = failed ? `<div class="row error"><span class="grow">${esc(s.message || '服务未运行')}</span>${btn('restart', '重新启动', 'refresh')}</div>` : '';
   section.setAttribute('aria-busy', !s.ready && !s.error);
   section.classList.toggle('dashboard', page === 0);
+  const checking = s.dropCheckID ? `<div class="row wait" role="status"><span class="grow cut">正在检查文件</span>${command('cancelDropCheck', s.dropCheckID, '取消检查')}</div>` : '';
   const waiting = s.waitID ? `<div class="row wait" role="status"><span class="grow cut">等待 ${esc(s.waitingFor)} 响应 · 最多 15 秒</span>${command('cancelWait', s.waitID, '取消等待')}</div>` : '';
   const restore = rememberSetting();
   const scroll = main.scrollTop;
   const invitation = (page !== 1 || tab !== 0) && inviteGroups().length ?
     `<div class="row wait" role="status"><span class="grow">有待收内容，请尽快确认</span>${btn('invitations', '查看收件', 'inbox')}</div>` : '';
-  section.innerHTML = banner + invitation + waiting + [home, transfers, devices, settings][page]();
+  section.innerHTML = banner + invitation + checking + waiting + [home, transfers, devices, settings][page]();
   main.scrollTop = scroll;
   enableControls(section);
   restore?.();

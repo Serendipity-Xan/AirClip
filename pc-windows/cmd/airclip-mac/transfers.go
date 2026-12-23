@@ -453,7 +453,13 @@ func (a *engine) rejected(req command, peer, msg string) {
 	}
 	batch := transferID()
 	for i, path := range paths {
-		a.emitTransfer(transferID(), &tracking{target: req.Target, kind: protocol.KindFile, path: path, failure: msg, batch: batch},
+		// A blocked or failed Finder preflight has not approved a local
+		// retry path. Keep only the display name in its failure record.
+		retryPath := path
+		if req.isDrop() && len(req.approved) == 0 {
+			retryPath = ""
+		}
+		a.emitTransfer(transferID(), &tracking{target: req.Target, kind: protocol.KindFile, path: retryPath, failure: msg, batch: batch},
 			transfer.View{Sending: true, State: transfer.Failed, Name: filepath.Base(path), Peer: peer, Size: -1, Index: i, Total: len(paths)})
 	}
 	a.notice("error", msg)

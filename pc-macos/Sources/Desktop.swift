@@ -154,6 +154,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
                 "relayInvites": relayInvites.map(\.row),
                 "relayOutgoing": (relayOutgoing ?? []).map(\.row), "outgoingLoaded": relayOutgoing != nil,
                 "filesKey": quickSend.filesKey, "clipboardKey": quickSend.clipboardKey, "keysError": quickSend.keysError,
+                "dropCheckID": dropCheck.id,
                 "waitID": waitID, "waitingFor": devices.peer(waitTarget)?.name ?? String(waitTarget.suffix(6)),
                 "lanPort": state?.lanPort ?? 0, "activePort": state?.activePort ?? 0,
                 "cacheDays": state?.cacheDays ?? 7, "cacheMB": state?.cacheMB ?? 2048,
@@ -317,6 +318,7 @@ extension AppDelegate: NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHa
             guard let command = relayDecision(op, id: id, request: request) else { return }
             core.send(command)
             render()
+        case "cancelDropCheck": cancelDropCheck(id)
         case "cancelWait" where id == waitID: cancelWait()
         case "pause", "resume", "cancel": controlTransfers(op, id, value)
         case "copy", "openFile", "reveal", "retry": recordAction(op, id)

@@ -193,9 +193,6 @@ func (a *engine) sendLocked(req command, deadline time.Time) {
 	now := time.Now()
 	if w := a.waiting; w != nil && !now.Before(w.deadline) {
 		a.resolveWaitLocked()
-		if req.isDrop() { // An expired append cannot start a fresh wait.
-			return
-		}
 	}
 	if req.isDrop() && !now.Before(deadline) {
 		a.rejected(req, req.Target, waitTimeout)
@@ -204,20 +201,6 @@ func (a *engine) sendLocked(req command, deadline time.Time) {
 	if req.Kind == "files" && len(req.approved) == 0 {
 		a.rejected(req, req.Target, "无法读取所选文件或文件夹，请重新选择")
 		return
-	}
-	if req.isDrop() {
-		if w := a.waiting; w != nil && w.continuation == nil && w.req.isDrop() && w.req.Target == req.Target {
-			before := len(w.req.Paths)
-			w.req.mergeDrop(req)
-			if len(w.req.Paths) > before {
-				if deadline.After(w.deadline) {
-					w.deadline = deadline
-				}
-				w.timer.Stop()
-				a.armWaitLocked(w)
-			}
-			return
-		}
 	}
 	if a.sending || a.waiting != nil || a.checking != nil {
 		if req.ID != "" {
@@ -311,7 +294,11 @@ func (a *engine) cancelWaitLocked(id string) {
 		if req.ID != "" {
 			_ = a.emit(event{"event": "retryRejected", "id": req.ID})
 		}
-		a.notice("status", "已取消等待，未发送")
+		if req.isDrop() {
+			a.notice("status", "已取消等待，本批及追加的文件均未发送")
+		} else {
+			a.notice("status", "已取消等待，未发送")
+		}
 	}
 }
 
@@ -334,6 +321,10 @@ func (a *engine) probeWaitingPeerLocked(w *pendingSend, p protocol.DeviceInfo) {
 		w.cancelProbe = nil
 		if a.ctx.Err() != nil || !time.Now().Before(w.deadline) || a.store.Get().Hidden(w.req.Target) {
 			a.resolveWaitLocked()
+			return
+		}
+		// The append may have arrived while this ping was in flight.
+		if a.checking != nil && a.checking.wait == w {
 			return
 		}
 		current, live := a.livePeerLocked(p.DeviceID)
@@ -369,8 +360,15 @@ func (a *engine) resolveWaitLocked() {
 		return
 	}
 	if !time.Now().Before(w.deadline) {
+		check := a.checking
 		a.rejected(a.endWaitLocked(), w.req.Target, waitTimeout)
+		if check != nil && check.wait == w {
+			a.rejected(check.req, w.req.Target, waitTimeout)
+		}
 		return
+	}
+	if a.checking != nil && a.checking.wait == w {
+		return // finishDropLocked will re-evaluate both LAN and direct.
 	}
 	c := a.store.Get()
 	if p, ok := a.livePeerLocked(w.req.Target); ok && c.Allowed(w.req.Target)&config.Local != 0 {

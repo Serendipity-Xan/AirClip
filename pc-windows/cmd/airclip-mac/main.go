@@ -234,6 +234,8 @@ func run(home string, input io.Reader, b *bridge) error {
 			app.chooseRelay(req)
 		case "storeWait":
 			app.storeWait(req)
+		case "cancelDropCheck":
+			app.cancelDropCheck(req.ID)
 		case "cancelWait":
 			app.cancelWait(req.ID)
 		case "limits", "clean":

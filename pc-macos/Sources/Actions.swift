@@ -51,6 +51,13 @@ extension AppDelegate {
             if notify {
                 notifications.invitation(background: inBackground)
             }
+        case "dropCheck":
+            guard dropCheck.update(event) else { return }
+            if dropCheck.id.isEmpty {
+                waitPanel.hide()
+            } else {
+                waitPanel.showCheck(dropCheck) { [weak self] id in self?.cancelDropCheck(id) }
+            }
         case "waiting":
             waitID = event.id ?? ""
             waitTarget = event.target ?? ""
@@ -65,6 +72,7 @@ extension AppDelegate {
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
         case "pairQR", "pairURI": handlePairing(event, board: board); return
         case "paired":
+            dropCheck = DropCheck()
             waitPanel.hide()
             waitID = ""
             waitTarget = ""
