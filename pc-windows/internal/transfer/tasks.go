@@ -38,7 +38,7 @@ type Receipt struct {
 }
 
 type View struct {
-	RelayPending                        bool    `json:"-"` // Local cancellation is provisional until the relay returns.
+	DeliveryPending                     bool    `json:"-"` // Local cancellation is provisional until the sender settles.
 	Receipt                             Receipt `json:"-"`
 	ID, Batch, Name, Peer, Route, State string
 	Index, Total                        int
@@ -246,27 +246,33 @@ func (t *Task) finish(ok bool, receipt Receipt) {
 
 // Cancellation must stop I/O immediately, but only the sender knows whether
 // a commit was possible. Keep this distinction on the individual attempt.
-func (t *Task) BeginRelay() {
+func (t *Task) BeginDelivery() bool {
 	registry.Lock()
 	defer registry.Unlock()
-	t.v.RelayPending = t.live()
+	// A tracked LAN outbox has its own durable cancellation protocol.
+	if !t.live() || (t.lan != nil && t.lan.stopSend != nil) {
+		return false
+	}
+	t.v.DeliveryPending = true
+	return true
 }
 
-// SettleRelay orders the receipt and cancellation under the same lock. If a
-// stop won the race with a successful reply, it did not undo the submission.
+// SettleDelivery orders the receipt and cancellation under the same lock.
+// A validated LAN receipt proves publication even if a late click got the
+// lock first. A relay submission racing cancellation still needs verification.
 // Other errors (e.g. permission denied) retain their normal handling.
-func (t *Task) SettleRelay(receipt Receipt, result, unconfirmed error) error {
+func (t *Task) SettleDelivery(receipt Receipt, result, unconfirmed error) error {
 	registry.Lock()
 	defer registry.Unlock()
-	if !t.v.RelayPending {
+	if !t.v.DeliveryPending {
 		return result
 	}
-	t.v.RelayPending = false
+	t.v.DeliveryPending = false
 	if !t.live() && t.local != Cancelled {
 		return result
 	}
 	switch {
-	case result == nil && t.live():
+	case result == nil && (t.live() || receipt.Mode == protocol.ModeLAN && receipt.PeerConfirmed):
 		t.finishUploadLocked(receipt)
 	case result == nil || errors.Is(result, unconfirmed):
 		t.fail(unconfirmed.Error(), nil)

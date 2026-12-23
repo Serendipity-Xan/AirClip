@@ -597,10 +597,14 @@ func (a *engine) dispatchSendLocked(ctx context.Context, req command, p protocol
 			a.rejected(req, p.DisplayName(), msg)
 		case attempt.row != nil && err != nil:
 			a.notice("error", attempt.row.lanPreflight.Error())
+		case errors.Is(err, sender.ErrDeliveryUnconfirmed):
+			msg := sender.ErrDeliveryUnconfirmed.Error()
+			if route == protocol.ModeLAN && count > 1 {
+				msg = fmt.Sprintf("已确认发送 %d/%d 项，%s", res.Count, count, msg)
+			}
+			a.notice("error", msg)
 		case attempt.legacy && err != nil:
 			a.notice("error", errLegacyLAN.Error())
-		case errors.Is(err, sender.ErrDeliveryUnconfirmed):
-			a.notice("error", sender.ErrDeliveryUnconfirmed.Error())
 		case route == protocol.ModeStream && err != nil:
 			a.notice("error", "手机请求的在线传输未完成，未转入离线暂存，请检查手机连接和服务器版本")
 		case errors.Is(err, sender.ErrStorageDenied):

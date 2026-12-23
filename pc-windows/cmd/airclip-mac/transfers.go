@@ -151,7 +151,7 @@ func (a *engine) report(force bool) {
 func (a *engine) update(id string, row *tracking, force bool) {
 	v := row.task.View()
 	// Do not retire the row before the sender can classify a lost receipt.
-	if v.State == transfer.Cancelled && v.RelayPending {
+	if v.State == transfer.Cancelled && v.DeliveryPending {
 		return
 	}
 	v.IdleSeconds = 0 // speed already reflects stalls, avoid identical idle events
@@ -303,7 +303,7 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 			e["message"] = v.Note
 		}
 	}
-	if row.legacyLAN && phase == transfer.Failed {
+	if row.legacyLAN && phase == transfer.Failed && v.Note != sender.ErrDeliveryUnconfirmed.Error() {
 		e["message"] = errLegacyLAN.Error()
 	}
 	if phase == "success" && !v.Sending {

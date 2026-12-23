@@ -73,7 +73,10 @@ func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, tr
 		mode = protocol.ModeOffline
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return PushResult{}, ErrDeliveryUnconfirmed
-	case !lan && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout):
+	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout:
+		if lan {
+			return PushResult{}, ErrDeliveryUnconfirmed
+		}
 		return PushResult{}, relayGatewayError(resp, transferID != "")
 	default:
 		return PushResult{}, parseAPIError(resp)
