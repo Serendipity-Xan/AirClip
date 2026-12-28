@@ -341,15 +341,17 @@ struct Journal {
         guard !active.isEmpty else { return }
         for (id, task) in active {
             settle(id)
+            // The checkpoint may have promoted the shadow before the next
+            // progress frame. Never roll it back based on a stale preflight.
+            if task.lanPreflight == true, let pending = lanPending[id] {
+                records.insert(pending, at: 0)
+                continue
+            }
             var record = Record(task, group: group)
             // The last progress frame can predate the server commit. Losing the
             // helper is not evidence that the receiver or spool rejected it.
             // Even an empty route and zero bytes may be a stale snapshot.
-            if task.lanPreflight == true {
-                record.lanResume = nil
-                record.unconfirmed = nil
-                record.note = "尚未开始上传，可重新发送"
-            } else if record.sending || task.phase == "stored" {
+            if record.sending || task.phase == "stored" {
                 record.unconfirmed = true
                 record.note = "服务中断，请先检查对方是否已收到"
             }

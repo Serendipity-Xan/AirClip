@@ -144,9 +144,14 @@ func TestOrdinaryLANSettlement(t *testing.T) {
 				}
 				a.control(command{Op: "cancel", ID: id})
 				a.report(true)
-				barrier.unblock()
+				if tc.before {
+					// The pre-send probe is shared with the uncancelled sibling.
+					barrier.unblock()
+				}
 			}
+			// Keep the valid 200 withheld until the client has settled cancellation.
 			a.workers.Wait()
+			barrier.unblock()
 			a.control(command{Op: "cancel", ID: id})
 			a.report(true)
 			ends := map[string]event{}

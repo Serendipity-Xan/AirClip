@@ -16,6 +16,9 @@ done
 xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
   "${sources[@]}" Tests/QuickSendTests.swift -o "$RUNNER_TEMP/quick-send-tests"
 "$RUNNER_TEMP/quick-send-tests"
+xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
+  "${sources[@]}" Tests/DropCheckTests.swift -o "$RUNNER_TEMP/drop-check-tests"
+"$RUNNER_TEMP/drop-check-tests"
 bin="$probe/Contents/MacOS/AirClip"
 xcrun swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
   "${sources[@]}" Tests/DesktopSmoke.swift -o "$bin"

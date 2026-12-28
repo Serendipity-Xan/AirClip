@@ -73,8 +73,8 @@ func TestHandoffSmallLANCancelAfterSave(t *testing.T) {
 		t.Fatal("receiver did not save expected bytes", err)
 	}
 	a.control(command{Op: "cancel", ID: run["id"].(string)})
-	unblock()
 	a.workers.Wait()
+	unblock()
 	terminals := 0
 	for len(out) > 0 {
 		e := <-out

@@ -45,18 +45,44 @@ func uniqueReceiptFields(body []byte) bool {
 	return true
 }
 
-// Both v1 push and multipart complete can commit a transfer. A transport
-// failure after the POST was written is as ambiguous as a damaged reply.
+// A cancelled Do can return before the transport calls WroteRequest. Mark
+// possible delivery before handing the last bytes (or chunked EOF) to it.
+// This is not proof of success; only the peer's receipt can provide that.
+type deliveryBody struct {
+	io.ReadCloser
+	length, read int64
+	possible     *atomic.Bool
+}
+
+func (b *deliveryBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if (b.length > 0 && b.read >= b.length) || (b.length <= 0 && err == io.EOF) {
+		b.possible.Store(true)
+	}
+	return n, err
+}
+
+// Both v1 push and multipart complete can commit a transfer.
 func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, transferID string) (PushResult, error) {
-	var written atomic.Bool
+	var possible atomic.Bool
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 		if info.Err == nil {
-			written.Store(true)
+			possible.Store(true)
 		}
 	}}
-	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	bodyless := req.Body == nil || req.Body == http.NoBody
+	if bodyless {
+		// Empty pushes and multipart completion have no body read to observe.
+		trace.WroteHeaders = func() { possible.Store(true) }
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	if !bodyless {
+		req.Body = &deliveryBody{ReadCloser: req.Body, length: req.ContentLength, possible: &possible}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		if written.Load() {
+		if possible.Load() {
 			return PushResult{}, ErrDeliveryUnconfirmed
 		}
 		return PushResult{}, err

@@ -291,6 +291,7 @@ struct PasteboardTests {
         try verifyJournal(folder: folder, message: message)
         try verifyHistoryScopes(folder: folder, message: message)
         try verifyResumeDuringClear(folder: folder, message: message)
+        try verifyLANInterrupt(folder: folder, message: message)
         try verifyAutomaticCopy(board: board, icon: icon, folder: folder, message: message)
         print("Passed AppKit pasteboards, drag keys, offline target safety and journal checks")
     }
@@ -392,6 +393,53 @@ struct PasteboardTests {
         precondition(restored.records.count == 2 && restored.records[1].id == "legacy")
         precondition(restored.records[1].clipboardPreserved == nil && restored.records[1].clipboardFailed == nil)
         try FileManager.default.removeItem(at: url)
+    }
+
+    @MainActor private static func verifyLANInterrupt(folder: URL, message: (Command) throws -> CoreEvent) throws {
+        let first = try message(["event":"transfer", "id":"lan", "phase":"running", "direction":"send",
+                                 "target":"peer", "path":"/fixture", "lanResume":"proof", "lanPreflight":true])
+        // No new progress after checkpoint: the last helper frame still says preflight.
+        for (checkpoint, count) in [(false, 0), (true, 0), (true, 199), (true, 200), (true, 201)] {
+            let dir = folder.appendingPathComponent("lan-interrupt-\(checkpoint)-\(count)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            var history = Journal(folder: dir)
+            let lanIndex = count.isMultiple(of: 2) ? count : 0
+            for i in 0...count {
+                if i == lanIndex {
+                    history.update(first, group: "test")
+                    if checkpoint {
+                        history.checkpointLAN("lan") { saved in precondition(saved) }
+                        history.flush()
+                        precondition(Journal(folder: dir).records.first?.lanResume == "proof")
+                    }
+                } else {
+                    history.update(try message(["event":"transfer", "id":"other-\(i)", "phase":"running",
+                                                "direction":"send"]), group: "test")
+                }
+            }
+            history.interrupt(group: "test")
+            history.flush()
+            for state in [history, Journal(folder: dir)] {
+                precondition(state.records.count == min(200, count + 1) && state.active.isEmpty)
+                let lan = state.records.filter { $0.target == "peer" }
+                precondition(lan.count == 1 && lan[0].canRetry(group: "test"))
+                precondition(lan[0].lanResume == (checkpoint ? "proof" : nil), "lost checkpoint after interrupt")
+                precondition((lan[0].unconfirmed == true) == checkpoint)
+            }
+        }
+        // Deterministic eviction control: place the only proof beyond the first 200.
+        let dir = folder.appendingPathComponent("lan-capacity")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let done = try message(["event":"transfer", "phase":"success", "direction":"receive"])
+        let completed = (0..<200).map { _ in Record(done, group: "test") }
+        var proof = Record(first, group: "test")
+        proof.state = "failed"
+        proof.unconfirmed = true
+        try JSONEncoder().encode(completed + [proof]).write(to: dir.appendingPathComponent("history.json"))
+        let restored = Journal(folder: dir).records
+        precondition(restored.count == 200 && restored.filter { $0.lanResume == "proof" }.count == 1)
+        precondition(!restored.contains { $0.id == completed.last?.id })
+        print("Verified LAN interruption before/after checkpoint and recovery across the 200-row limit")
     }
 
     @MainActor private static func verifyResumeDuringClear(folder: URL, message: (Command) throws -> CoreEvent) throws {

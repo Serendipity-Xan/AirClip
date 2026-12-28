@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -253,6 +254,50 @@ func TestLANCancelRacingReceipt(t *testing.T) {
 				if err != nil || v.State != transfer.Done || !v.Receipt.PeerConfirmed || res.Bytes != 6 {
 					t.Fatal(v.State, err)
 				}
+			}
+		})
+	}
+}
+
+// Model Do returning on cancellation before the write loop calls WroteRequest.
+func TestDeliveryBeforeWriteCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+		read int64 // -1: before headers; 0: headers only
+		want error
+	}{
+		{"before-write", nil, -1, context.Canceled},
+		{"partial", strings.NewReader("sample"), 5, context.Canceled},
+		{"fixed", strings.NewReader("sample"), 6, ErrDeliveryUnconfirmed},
+		{"chunked", io.NopCloser(strings.NewReader("sample")), 7, ErrDeliveryUnconfirmed},
+		{"empty", http.NoBody, 0, ErrDeliveryUnconfirmed},
+		{"complete", nil, 0, ErrDeliveryUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid/", tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: relayTransportFunc(func(r *http.Request) (*http.Response, error) {
+				trace := httptrace.ContextClientTrace(r.Context())
+				if tc.read >= 0 && trace.WroteHeaders != nil {
+					trace.WroteHeaders()
+				}
+				if tc.read > 0 {
+					// Fixed length need not reach EOF; the chunked case must.
+					if _, err := io.Copy(io.Discard, io.LimitReader(r.Body, tc.read)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cancel()
+				return nil, r.Context().Err()
+			})}
+			_, err = doDelivery(client, req, 6, true, "")
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
 	}
