@@ -148,16 +148,17 @@ func TestSafeArchiveName(t *testing.T) {
 	}
 }
 
-// Cancel after the second ZIP is opened. This synchronizes with the walk
-// without a timer, a large input file, or platform-specific permissions.
+// Cancel after the requested number of ZIPs have been opened.
+// Synchronize with the walk without a timer or a large input file.
 type cancelDuringArchive struct {
 	context.Context
 	cancel context.CancelFunc
 	stage  string
+	count  int
 }
 
 func (c cancelDuringArchive) Err() error {
-	if matches, _ := filepath.Glob(filepath.Join(c.stage, "*", "*.zip")); len(matches) == 2 {
+	if matches, _ := filepath.Glob(filepath.Join(c.stage, "*", "*.zip")); len(matches) == c.count {
 		c.cancel()
 	}
 	return c.Context.Err()
@@ -168,7 +169,7 @@ func TestPrepareFilesRollback(t *testing.T) {
 	folderTemp(t, stage)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	got, _, err := prepareFiles(cancelDuringArchive{ctx, cancel, stage}, []string{first, second})
+	got, _, err := prepareFiles(cancelDuringArchive{ctx, cancel, stage, 2}, []string{first, second})
 	if got != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation while packing second folder: %q %v", got, err)
 	}

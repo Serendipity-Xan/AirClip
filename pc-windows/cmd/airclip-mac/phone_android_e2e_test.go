@@ -56,7 +56,7 @@ func TestDesktopToAndroid(t *testing.T) {
 		body []byte
 	}{{"text", []byte("手机 + text\n")}, {"image", img.Bytes()}, {"error", nil}} {
 		a.peerMu.Lock()
-		req := command{Op: "pullPhone", ID: fmt.Sprint(i), Target: "and-chosen", Session: a.netState.session, GroupEpoch: a.groupEpoch}
+		req := command{Op: "pullPhone", ID: fmt.Sprint(i), Target: "and-chosen", PullKey: a.pullChoices["and-chosen"].key, Session: a.netState.session, GroupEpoch: a.groupEpoch}
 		a.peerMu.Unlock()
 		a.pullPhone(req)
 		var e event

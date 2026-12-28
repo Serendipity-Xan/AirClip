@@ -113,12 +113,16 @@ func TestLANLongPauseResponseHeader(t *testing.T) {
 			case "cancel":
 				task.Control(transfer.Paused)
 				task.Control(transfer.Cancelled)
-				want = transfer.ErrCancelled
+				// The full POST reached the peer; stopping cannot rule out a save.
+				want = ErrDeliveryUnconfirmed
 			case "stall":
 				want = ErrDeliveryUnconfirmed
 			}
 			select {
 			case err := <-result:
+				if errors.Is(want, ErrDeliveryUnconfirmed) && (task.State() != transfer.Failed || task.View().Retryable) {
+					t.Fatal("ambiguous POST offered for replay")
+				}
 				if !errors.Is(err, want) || pushes.Load() != 1 {
 					t.Fatalf("pushes=%d err=%v want=%v", pushes.Load(), err, want)
 				}

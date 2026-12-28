@@ -17,8 +17,17 @@ struct Device: Codable, Equatable {
 
     // Keep availability LAN-only. Direct is permission to attempt P2P, not a live connection.
     var canStore, canDirect, canPull: Bool?
+    var lastSeen: Int64?
+    var pullKey: String?
+    var pullChanged, canDefaultPull: Bool?
     var phoneAvailable: Bool {
-        !id.isEmpty && hidden != true && online == true && platform.lowercased() == "android" && canPull == true
+        guard !id.isEmpty, hidden != true, online == true, canPull == true,
+              pullChanged != true, pullKey?.isEmpty == false else { return false }
+        switch platform.lowercased() {
+        case "android": return true
+        case "windows", "macos": return available
+        default: return false
+        }
     }
     var prefersP2P: Bool { !available && canDirect == true && serverOnline == true }
     var lan: Bool { lanOnline ?? (online == true && serverOnline != true) }
@@ -57,15 +66,18 @@ struct CoreEvent: Decodable {
     let auto, joined, lanReady, cancellable, pausable, remotePaused: Bool?
     let direction, device, target, phase, path: String?
     let storageOffer: String?
+    let lanResume: String? // private journal commitment, never sent to WebKit
+    let lanPreflight: Bool? // first-send gate has not requested a checkpoint
     let body: Data? // Private phoneClipboard bytes, decoded off the main queue.
     let size, done, speed, deadlineMs: Int64?
     let paths, ids: [String]?
     let devices: [Device]?
+    let defaultPull: String?
     let items, outgoing: [RelayItem]?
     let uri, batch, route, singleImageMode, batchMode: String?
     let index, total, lanPort, activePort, cacheDays, cacheMB: Int?
     let allowFiles, groupChanged, localPaused, wholePaused, awaitDelivery: Bool?
-    let unconfirmed: Bool?
+    let unconfirmed, partial: Bool?
     let transferSequence: UInt64?
     let groupEpoch, session: UInt64?
     let op, deviceID, serverURL, status, token: String?
@@ -80,6 +92,7 @@ typealias Command = [String: Any]
 // The helper owns all network traffic. Keep both pipes independent so large
 // screenshots cannot block incoming events or the AppKit run loop.
 final class Core {
+    let instanceID = UUID()
     private let helper = Process()
     private let input = Pipe()
     private let output = Pipe()

@@ -1,10 +1,12 @@
 package sender
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,6 +85,9 @@ func TestCompleteReceipt(t *testing.T) {
 		{"false", true, 200, `{"ok":false,"bytes":6,"transfer_id":"id"}`, ""},
 		{"short", true, 200, `{"ok":true,"bytes":2,"transfer_id":"id"}`, ""},
 		{"wrongID", true, 200, `{"ok":true,"bytes":6,"transfer_id":"other"}`, ""},
+		{"gateway", false, 502, "Bad Gateway", ""},
+		{"proxy-timeout", false, 504, "", ""},
+		{"drain-timeout", false, 504, `{"ok":false,"code":"RECEIVER_TIMEOUT"}`, ""},
 		{"missingID", false, 200, `{"ok":true,"bytes":6}`, ""},
 		{"overshoot", false, 202, `{"ok":true,"bytes":7,"transfer_id":"id"}`, ""},
 	} {
@@ -136,9 +141,10 @@ func TestCompleteReceipt(t *testing.T) {
 }
 
 func TestUnconfirmedLANDoesNotReplay(t *testing.T) {
-	for _, fault := range []string{"invalid", "lost"} {
+	for _, fault := range []string{"invalid", "lost", "gateway", "cancel"} {
 		t.Run(fault, func(t *testing.T) {
 			var pushes, relays atomic.Int32
+			started := make(chan struct{})
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/lan/ping":
@@ -146,8 +152,16 @@ func TestUnconfirmedLANDoesNotReplay(t *testing.T) {
 				case "/api/v1/lan/push":
 					_, _ = io.Copy(io.Discard, r.Body)
 					pushes.Add(1)
-					if fault == "lost" {
+					switch fault {
+					case "lost":
 						panic(http.ErrAbortHandler)
+					case "gateway":
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					case "cancel":
+						close(started)
+						<-r.Context().Done()
+						return
 					}
 					_, _ = io.WriteString(w, `{"ok":false,"bytes":6,"code":"ROUTE_DISABLED"}`)
 				default:
@@ -164,7 +178,18 @@ func TestUnconfirmedLANDoesNotReplay(t *testing.T) {
 			cfg.ServerURL, cfg.SendLANOnly, cfg.Disconnect = relay.URL, false, false
 			s := New(func() config.Config { return cfg })
 			var task *transfer.Task
-			s.OnTask = func(job *transfer.Task, _, _ string) { task = job }
+			s.OnTask = func(job *transfer.Task, _, _ string) {
+				task = job
+				if fault == "cancel" {
+					go func() {
+						select {
+						case <-started:
+							job.Control(transfer.Cancelled)
+						case <-t.Context().Done():
+						}
+					}()
+				}
+			}
 			peer := protocol.DeviceInfo{DeviceID: "phone", LANAddrs: []string{srv.Listener.Addr().String()}, LANCertFP: lan.CertFingerprintDER(srv.Certificate().Raw)}
 			_, err := s.SendText(t.Context(), peer, "sample", protocol.SyncSourceShare)
 			if !errors.Is(err, ErrDeliveryUnconfirmed) || routeRejected(err) || pushes.Load() != 1 || relays.Load() != 0 {
@@ -185,5 +210,95 @@ func TestNoAllowedRoute(t *testing.T) {
 	_, err := s.SendText(t.Context(), protocol.DeviceInfo{DeviceID: "phone"}, "sample", protocol.SyncSourceShare)
 	if !errors.Is(err, ErrNoAllowedRoute) || FriendlyError(err) != "已断开服务器，所选通道不可用" {
 		t.Fatal(err)
+	}
+}
+
+// Race a click with the gap after parsing a LAN reply, before the task lock.
+// Progress alone never proves delivery, even if every byte was read locally.
+func TestLANCancelRacingReceipt(t *testing.T) {
+	for _, mode := range []string{"before-write", "lost", "confirmed"} {
+		t.Run(mode, func(t *testing.T) {
+			task := transfer.Begin(t.Name(), 0, 1, "sample.bin", "peer", 6, true)
+			defer task.Release()
+			item := uploadItem{task: task, batchTotal: 1}
+			res, err := item.controlled(t.Context(), nil, "", "", protocol.ModeLAN, func(ctx context.Context) (PushResult, error) {
+				task.Add(6)
+				task.Control(transfer.Cancelled)
+				if ctx.Err() == nil || !task.View().DeliveryPending {
+					t.Fatal("cancellation not provisional")
+				}
+				switch mode {
+				case "before-write":
+					return PushResult{}, ctx.Err()
+				case "lost":
+					return PushResult{}, ErrDeliveryUnconfirmed
+				default:
+					return PushResult{Mode: protocol.ModeLAN, Bytes: 6}, nil
+				}
+			})
+			task.Control(transfer.Cancelled)
+			v := task.View()
+			if v.DeliveryPending || v.Retryable {
+				t.Fatal("unsettled or retryable")
+			}
+			switch mode {
+			case "before-write":
+				if !errors.Is(err, transfer.ErrCancelled) || v.State != transfer.Cancelled {
+					t.Fatal(v.State, err)
+				}
+			case "lost":
+				if !errors.Is(err, ErrDeliveryUnconfirmed) || v.State != transfer.Failed {
+					t.Fatal(v.State, err)
+				}
+			default:
+				if err != nil || v.State != transfer.Done || !v.Receipt.PeerConfirmed || res.Bytes != 6 {
+					t.Fatal(v.State, err)
+				}
+			}
+		})
+	}
+}
+
+// Model Do returning on cancellation before the write loop calls WroteRequest.
+func TestDeliveryBeforeWriteCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+		read int64 // -1: before headers; 0: headers only
+		want error
+	}{
+		{"before-write", nil, -1, context.Canceled},
+		{"partial", strings.NewReader("sample"), 5, context.Canceled},
+		{"fixed", strings.NewReader("sample"), 6, ErrDeliveryUnconfirmed},
+		{"chunked", io.NopCloser(strings.NewReader("sample")), 7, ErrDeliveryUnconfirmed},
+		{"empty", http.NoBody, 0, ErrDeliveryUnconfirmed},
+		{"complete", nil, 0, ErrDeliveryUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid/", tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: relayTransportFunc(func(r *http.Request) (*http.Response, error) {
+				trace := httptrace.ContextClientTrace(r.Context())
+				if tc.read >= 0 && trace.WroteHeaders != nil {
+					trace.WroteHeaders()
+				}
+				if tc.read > 0 {
+					// Fixed length need not reach EOF; the chunked case must.
+					if _, err := io.Copy(io.Discard, io.LimitReader(r.Body, tc.read)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cancel()
+				return nil, r.Context().Err()
+			})}
+			_, err = doDelivery(client, req, 6, true, "")
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

@@ -115,6 +115,12 @@ struct NotificationTests {
         precondition(invitation.content.userInfo.isEmpty && invitation.identifier.hasPrefix("airclip.status."))
         service.open(identifier: invitation.identifier, action: UNNotificationDefaultActionIdentifier)
         precondition(clicks == [a, b, nil, b, b, nil, a, nil])
+        for _ in 0..<2 {
+            service.transfer(phase: "success", direction: "receive", message: privateData,
+                             recordID: a, background: true, clipboardPreserved: true)
+        }
+        center.respond(true)
+        precondition(center.posts.count == 9 && center.posts.last?.content.title == "已收到，已保留本机剪贴板")
         print("Verified background notifications, private payloads, throttle, permission changes and click routing")
     }
 }

@@ -99,15 +99,15 @@ func (u *relayUpload) runAuthorized(parent context.Context) (PushResult, error) 
 	if err == nil || u.legacy {
 		return res, err
 	}
-	if u.item.task.State() == transfer.Cancelled {
-		u.discard()
-		return PushResult{}, transfer.ErrCancelled
-	}
 	// Only a complete set of written chunks could have committed. Anything
 	// preceding the final window must already be ACKed to schedule its tail.
 	remaining := u.count - u.next
-	if remaining <= relayWindow && u.submitted.Load()&((1<<remaining)-1) == (1<<remaining)-1 {
+	if errors.Is(err, ErrDeliveryUnconfirmed) || remaining <= relayWindow && u.submitted.Load()&((1<<remaining)-1) == (1<<remaining)-1 {
 		return PushResult{}, ErrDeliveryUnconfirmed
+	}
+	if u.item.task.State() == transfer.Cancelled {
+		u.discard()
+		return PushResult{}, transfer.ErrCancelled
 	}
 	if !u.allowed() || errors.Is(context.Cause(ctx), errRelayChanged) {
 		return PushResult{}, ErrStorageDenied

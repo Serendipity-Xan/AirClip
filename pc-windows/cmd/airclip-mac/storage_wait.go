@@ -97,5 +97,11 @@ func (a *engine) storeWait(choice command) {
 		a.endWaitLocked()
 		return
 	}
+	// This click covers only the displayed selection. Settle an unfinished
+	// append separately in history before the sender can report success.
+	if check := a.checking; check != nil && check.wait == w {
+		a.stopDropCheckLocked()
+		a.rejected(check.req, w.req.Target, appendNotStored)
+	}
 	a.dispatchSendLocked(ctx, a.endWaitLocked(), peer, s, protocol.ModeOffline)
 }

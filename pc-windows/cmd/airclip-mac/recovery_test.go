@@ -23,7 +23,7 @@ func expiredPhone(t *testing.T) *qaPeer {
 	cfg := a.store.Network()
 	a.acceptDiscoveryLocked(0, cfg.Token, []protocol.DeviceInfo{p})
 	q.out.next(t, "devices")
-	a.recent[p.DeviceID] = seenPeer{p, time.Now().Add(-presenceTTL)}
+	a.recent[p.DeviceID] = seenPeer{peer: p, seen: time.Now().Add(-presenceTTL)}
 	a.acceptDiscoveryLocked(0, cfg.Token, nil)
 	q.out.next(t, "devices")
 	if _, live := a.livePeerLocked(p.DeviceID); live || len(a.extraHintsLocked(cfg)) != 1 || len(a.discovered) != 0 {
@@ -55,6 +55,23 @@ func TestRecoveryWithoutUDPDeliversOnce(t *testing.T) {
 	if m := q.phases(); m["success"] != 1 || len(q.bodies) != 0 || len(a.recovery) != 0 || a.waiting != nil {
 		t.Fatalf("expected exactly one delivery, got %v", m)
 	}
+
+	// UDP resumes after HTTPS recovery. The same ID should update the row,
+	// not requeue the completed drop or create a second device.
+	returned := q.p
+	returned.Name = "back on UDP"
+	a.acceptDiscoveryLocked(a.discoveryEpoch, a.store.Network().Token, []protocol.DeviceInfo{returned})
+	rows := q.out.next(t, "devices")["devices"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows after UDP resumed, want one", len(rows))
+	}
+	row := rows[0].(map[string]any)
+	if row["id"] != returned.DeviceID || row["name"] != returned.Name || row["lanOnline"] != true {
+		t.Fatal("UDP did not refresh the recovered peer")
+	}
+	if m := q.phases(); len(m) != 0 || len(q.bodies) != 0 || a.waiting != nil {
+		t.Fatalf("UDP return replayed the completed drop: %v", m)
+	}
 }
 
 func TestRecoveryRejectsStaleResults(t *testing.T) {
@@ -75,7 +92,7 @@ func TestRecoveryRejectsStaleResults(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "expired":
-				a.recovery[id] = seenPeer{q.p, time.Now().Add(-recoveryTTL)}
+				a.recovery[id] = seenPeer{peer: q.p, seen: time.Now().Add(-recoveryTTL)}
 			case "group":
 				c.GroupGeneration++
 			case "changed":

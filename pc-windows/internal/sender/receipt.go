@@ -45,18 +45,44 @@ func uniqueReceiptFields(body []byte) bool {
 	return true
 }
 
-// Both v1 push and multipart complete can commit a transfer. A transport
-// failure after the POST was written is as ambiguous as a damaged reply.
+// A cancelled Do can return before the transport calls WroteRequest. Mark
+// possible delivery before handing the last bytes (or chunked EOF) to it.
+// This is not proof of success; only the peer's receipt can provide that.
+type deliveryBody struct {
+	io.ReadCloser
+	length, read int64
+	possible     *atomic.Bool
+}
+
+func (b *deliveryBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if (b.length > 0 && b.read >= b.length) || (b.length <= 0 && err == io.EOF) {
+		b.possible.Store(true)
+	}
+	return n, err
+}
+
+// Both v1 push and multipart complete can commit a transfer.
 func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, transferID string) (PushResult, error) {
-	var written atomic.Bool
+	var possible atomic.Bool
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 		if info.Err == nil {
-			written.Store(true)
+			possible.Store(true)
 		}
 	}}
-	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	bodyless := req.Body == nil || req.Body == http.NoBody
+	if bodyless {
+		// Empty pushes and multipart completion have no body read to observe.
+		trace.WroteHeaders = func() { possible.Store(true) }
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	if !bodyless {
+		req.Body = &deliveryBody{ReadCloser: req.Body, length: req.ContentLength, possible: &possible}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		if written.Load() {
+		if possible.Load() {
 			return PushResult{}, ErrDeliveryUnconfirmed
 		}
 		return PushResult{}, err
@@ -73,13 +99,13 @@ func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, tr
 		mode = protocol.ModeOffline
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return PushResult{}, ErrDeliveryUnconfirmed
-	default:
-		apiErr := parseAPIError(resp)
-		var api *APIError
-		if !lan && resp.StatusCode == http.StatusGatewayTimeout && errors.As(apiErr, &api) && api.Code == "DELIVERY_UNCONFIRMED" {
+	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout:
+		if lan {
 			return PushResult{}, ErrDeliveryUnconfirmed
 		}
-		return PushResult{}, apiErr
+		return PushResult{}, relayGatewayError(resp, transferID != "")
+	default:
+		return PushResult{}, parseAPIError(resp)
 	}
 
 	// Missing/null bytes must not silently confirm an empty file. Read one
@@ -100,4 +126,23 @@ func doDelivery(client *http.Client, req *http.Request, size int64, lan bool, tr
 	}
 	return PushResult{Mode: mode, TransferID: receipt.TransferID, Bytes: *receipt.Bytes,
 		peerConfirmed: mode == protocol.ModeStream && receipt.Mode == protocol.ModeStream && receipt.Delivered}, nil
+}
+
+// A gateway may replace a successful push or multipart completion response
+// after the receiver committed or the server stored the file. Only the
+// service's explicit pre-commit failures are safe to report as ordinary errors.
+func relayGatewayError(resp *http.Response, multipart bool) error {
+	const limit = 4096
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var failure protocol.ErrorResponse
+	if err != nil || len(body) > limit || json.Unmarshal(body, &failure) != nil || !uniqueReceiptFields(body) || failure.OK {
+		return ErrDeliveryUnconfirmed
+	}
+	// Unlike a single push, multipart completion can also time out draining
+	// an already claimed stream (server/internal/api/multipart.go).
+	if (!multipart && resp.StatusCode == http.StatusGatewayTimeout && failure.Code == "RECEIVER_TIMEOUT") ||
+		(resp.StatusCode == http.StatusBadGateway && failure.Code == "STREAM_ABORTED") {
+		return &APIError{StatusCode: resp.StatusCode, Code: failure.Code, Message: failure.Error}
+	}
+	return ErrDeliveryUnconfirmed
 }

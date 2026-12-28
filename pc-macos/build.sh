@@ -20,12 +20,18 @@ python3 bundle_web.py "$web/mac.html"
 cp Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+revision=$(git rev-parse --short=12 HEAD)
+if [[ -n $(git status --porcelain --untracked-files=normal -- ../pc-macos ../pc-windows) ]]; then
+  revision="$revision-dirty"
+fi
+version="$version-preview.$revision"
+plutil -insert AirClipPreviewVersion -string "$version" "$contents/Info.plist"
 dmg="AirClip-macOS-arm64-v$version.dmg"
 
 export MACOSX_DEPLOYMENT_TARGET=13.0
 (
   cd ../pc-windows
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags='-s -w' \
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=$version" \
     -o "$helper" ./cmd/airclip-mac
 )
 xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx13.0 -O \

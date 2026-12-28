@@ -57,7 +57,7 @@ func (req *command) captureSelection(ctx context.Context) {
 			}
 			seen[key] = true
 		}
-		entry, err := sourceEntry(path)
+		entry, err := sourceEntry(path, req.isDrop())
 		if err != nil {
 			return
 		}
@@ -67,7 +67,7 @@ func (req *command) captureSelection(ctx context.Context) {
 	req.Paths, req.approved = paths, infos
 }
 
-func sourceEntry(src string) (fs.FileInfo, error) {
+func sourceEntry(src string, checkReadable bool) (fs.FileInfo, error) {
 	if !filepath.IsAbs(src) || strings.Contains(filepath.ToSlash(src)+"/", "/../") {
 		return nil, errors.New("无效的源路径")
 	}
@@ -78,9 +78,10 @@ func sourceEntry(src string) (fs.FileInfo, error) {
 	if !info.Mode().IsRegular() && !(info.IsDir() && safeArchiveName(info.Name())) {
 		return nil, errors.New("请选择普通文件或文件夹，不支持符号链接")
 	}
-	// On Windows Lstat may look up the file ID lazily, after replacement.
-	// Stat an open handle there. On macOS Lstat already includes the inode.
-	if runtime.GOOS == "windows" {
+	// Finder drops must be readable before waiting or merging. Bind the
+	// check to the same root as Lstat; the sender reopens after the wait.
+	// Windows also needs the open handle for its otherwise lazy file ID.
+	if checkReadable || runtime.GOOS == "windows" {
 		f, err := os.Open(filepath.Clean(src))
 		if err != nil {
 			return nil, err
@@ -137,7 +138,7 @@ func prepareSelection(ctx context.Context, paths []string, session string, appro
 		if err := ctx.Err(); err != nil {
 			return nil, cleanup, err
 		}
-		info, err := sourceEntry(src)
+		info, err := sourceEntry(src, false)
 		if approved != nil {
 			orig := approved[i]
 			if err != nil || orig == nil || !os.SameFile(info, orig) || info.IsDir() != orig.IsDir() ||
@@ -187,7 +188,7 @@ func prepareSelection(ctx context.Context, paths []string, session string, appro
 			return nil, cleanup, err
 		}
 		if approved != nil {
-			approved[i], err = sourceEntry(files[i])
+			approved[i], err = sourceEntry(files[i], false)
 			if err != nil {
 				return nil, cleanup, err
 			}

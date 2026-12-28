@@ -721,17 +721,24 @@ func (s *Sender) sendBatch(ctx context.Context, target protocol.DeviceInfo, batc
 				it.task.Fail(FriendlyError(err), nil)
 				continue
 			}
-			it.task.Fail(FriendlyError(err), func() {
-				_, _ = s.sendBatch(context.Background(), target, batchID, []uploadItem{it})
-			})
+			s.failRetryable(target, batchID, it, err)
 		}
 	}
 	if cancelled == len(items) {
 		return PushResult{}, transfer.ErrCancelled
 	}
-	res.Count = max(0, res.Count-cancelled)
+	if err == nil {
+		res.Count = max(0, res.Count-cancelled)
+	}
 	return res, err
 }
+
+func (s *Sender) failRetryable(target protocol.DeviceInfo, batchID string, it uploadItem, err error) {
+	it.task.Fail(FriendlyError(err), func() {
+		_, _ = s.sendBatch(context.Background(), target, batchID, []uploadItem{it})
+	})
+}
+
 func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, batchID string, items []uploadItem) (PushResult, error) {
 	cfg := s.getConfig()
 	if strings.TrimSpace(cfg.Token) == "" {
@@ -775,7 +782,7 @@ func (s *Sender) routeBatch(ctx context.Context, target protocol.DeviceInfo, bat
 		var apiErr *APIError
 		var pathErr *os.PathError
 		if errors.Is(err, ErrDeliveryUnconfirmed) || errors.Is(err, transfer.ErrCancelled) || errors.As(err, &apiErr) || errors.As(err, &pathErr) || ctx.Err() != nil {
-			return PushResult{}, err
+			return res, err
 		}
 		if target.LANOnly {
 			return PushResult{}, errors.New("局域网直连已中断，未转公网，请恢复连接后重试")
@@ -891,10 +898,26 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 		}
 	}
 
-	done := make([]bool, len(items))
-	results := make([]PushResult, len(items))
-	var stateMu sync.Mutex
+	// A lost receipt belongs to this item. Don't abort parallel uploads (or
+	// skip queued ones) when one user stops waiting. Still block any route
+	// change for the batch, even if another worker fails independently.
+	type lanResult struct {
+		res      PushResult
+		err      error
+		finished bool
+	}
+	results := make([]lanResult, len(items))
 	var firstErr error
+	var once sync.Once
+	push := func(ctx context.Context, idx int) bool {
+		res, err := s.pushLANItem(ctx, cfg, target, lanAddr, lanClient, items[idx])
+		results[idx] = lanResult{res, err, true}
+		if err == nil || errors.Is(err, ErrDeliveryUnconfirmed) {
+			return true
+		}
+		once.Do(func() { firstErr = err })
+		return false
+	}
 
 	// 1. Small/medium items: upload concurrently (up to 4) on shared HTTP/1.1 Keep-Alive TLS pool.
 	if len(smallIdxs) > 0 {
@@ -918,20 +941,8 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 					if batchCtx.Err() != nil {
 						return
 					}
-					res, err := s.pushLANItem(batchCtx, cfg, target, lanAddr, lanClient, items[idx])
-					stateMu.Lock()
-					if err != nil {
-						// An ambiguous delivery prevents a retry even if another worker failed first.
-						if firstErr == nil || errors.Is(err, ErrDeliveryUnconfirmed) {
-							firstErr = err
-							cancelBatch()
-						}
-					} else {
-						done[idx] = true
-						results[idx] = res
-					}
-					stateMu.Unlock()
-					if err != nil {
+					if !push(batchCtx, idx) {
+						cancelBatch()
 						return
 					}
 				}
@@ -948,45 +959,49 @@ func (s *Sender) sendBatchLAN(ctx context.Context, cfg config.Config, target pro
 				firstErr = ctx.Err()
 				break
 			}
-			res, err := s.pushLANItem(ctx, cfg, target, lanAddr, lanClient, items[idx])
-			if err != nil {
-				firstErr = err
+			if !push(ctx, idx) {
 				break
 			}
-			done[idx] = true
-			results[idx] = res
 		}
 	}
 
-	var totalBytes int64
-	var lastTID string
+	res := PushResult{Mode: protocol.ModeLAN, BatchID: batchID, TargetName: displayTargetName(target)}
 	var remaining []uploadItem
+	var uncertain bool
 	for i, it := range items {
-		if done[i] {
-			totalBytes += results[i].Bytes
-			if results[i].TransferID != "" {
-				lastTID = results[i].TransferID
-			}
-		} else {
+		r := results[i]
+		switch {
+		case errors.Is(r.err, ErrDeliveryUnconfirmed):
+			uncertain = true
+		case !r.finished || r.err != nil:
 			remaining = append(remaining, it)
+		default:
+			if r.res.Mode == protocol.ModeLAN {
+				res.Count++ // only confirmed items in a partial result
+			}
+			res.Bytes += r.res.Bytes
+			if r.res.TransferID != "" {
+				res.TransferID = r.res.TransferID
+			}
 		}
 	}
-
 	if firstErr == nil && len(remaining) > 0 {
 		// The caller may cancel before a worker takes its first job.
 		firstErr = ctx.Err()
 	}
-	if firstErr != nil {
-		return PushResult{}, totalBytes, remaining, firstErr
+	if uncertain {
+		// Don't copy the aggregate uncertainty onto known unsuccessful or
+		// never-started siblings. They can be retried individually.
+		for _, it := range remaining {
+			s.failRetryable(target, batchID, it, firstErr)
+		}
+		return res, res.Bytes, nil, ErrDeliveryUnconfirmed
 	}
-	return PushResult{
-		Mode:       protocol.ModeLAN,
-		TransferID: lastTID,
-		BatchID:    batchID,
-		Bytes:      totalBytes,
-		Count:      len(items),
-		TargetName: displayTargetName(target),
-	}, totalBytes, nil, nil
+	if firstErr != nil {
+		return PushResult{}, res.Bytes, remaining, firstErr
+	}
+	res.Count = len(items) // sendBatch subtracts cancelled slots on success
+	return res, res.Bytes, nil, nil
 }
 
 func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoint, token, route string, run func(context.Context) (PushResult, error)) (PushResult, error) {
@@ -1007,10 +1022,19 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 		stop := t.Sync(ctx, client, endpoint, token)
 		defer stop()
 	}
+	pending := t.BeginDelivery()
 	var res PushResult
 	err := t.Wait(ctx)
 	if err == nil {
 		res, err = run(ctx)
+	}
+	receipt := transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID, HistoryText: it.historyText,
+		PeerConfirmed: res.Mode == protocol.ModeLAN || res.peerConfirmed}
+	if pending {
+		err = t.SettleDelivery(receipt, err, ErrDeliveryUnconfirmed)
+		if errors.Is(err, ErrDeliveryUnconfirmed) {
+			return PushResult{}, ErrDeliveryUnconfirmed
+		}
 	}
 	if t.State() == transfer.Cancelled {
 		if it.batchTotal > 1 {
@@ -1018,11 +1042,12 @@ func (it uploadItem) controlled(ctx context.Context, client *http.Client, endpoi
 		}
 		return PushResult{}, transfer.ErrCancelled
 	}
-	if err == nil {
-		t.FinishUpload(transfer.Receipt{Mode: res.Mode, TransferID: res.TransferID, HistoryText: it.historyText,
-			PeerConfirmed: res.Mode == protocol.ModeLAN || res.peerConfirmed})
-	} else if errors.Is(err, ErrDeliveryUnconfirmed) {
-		t.Fail(FriendlyError(err), nil)
+	if !pending {
+		if err == nil {
+			t.FinishUpload(receipt)
+		} else if errors.Is(err, ErrDeliveryUnconfirmed) {
+			t.Fail(FriendlyError(err), nil)
+		}
 	}
 	return res, err
 }
@@ -1037,7 +1062,7 @@ func (s *Sender) pushLANItem(ctx context.Context, cfg config.Config, target prot
 	})
 }
 
-// Only Windows LAN-only senders opt in. The session owns neither POST.
+// Only dedicated LAN senders opt in. The session owns neither POST.
 type lanRecoverySession interface {
 	check() error
 	put(context.Context, *http.Client, string, int, int64, int64) error
@@ -1123,7 +1148,7 @@ func (s *Sender) pushLANMultipart(ctx context.Context, cfg config.Config, target
 		return PushResult{}, errors.New("无效的局域网分片参数")
 	}
 
-	// Only opt-in Windows tracked transports need the negotiated geometry
+	// Only opt-in tracked transports need the negotiated geometry
 	// to verify a live session after an interrupted PUT.
 	if tr, ok := client.Transport.(interface {
 		trackLANSession(string, int64, int) error
@@ -1275,13 +1300,13 @@ func (s *Sender) sendBatchRelay(ctx context.Context, cfg config.Config, target p
 		})
 	}
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return PushResult{}, err
-	}
 	for _, r := range results {
 		if errors.Is(r.err, ErrDeliveryUnconfirmed) {
 			return PushResult{}, r.err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return PushResult{}, err
 	}
 	var rejected error
 	for _, r := range results {

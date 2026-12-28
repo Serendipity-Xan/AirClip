@@ -81,6 +81,11 @@ func TestStoragePermitEndToEnd(t *testing.T) {
 	if _, err := a.store.Update(func(c *config.Config) { c.Token = s.token; c.RelayMaxThreads = 6 }); err != nil {
 		t.Fatal(err)
 	}
+	// Changing the token restores the new group's routes on Windows. Install
+	// the same-name peers only after the group switch has completed.
+	if _, err := a.store.Update(configureStoragePeers); err != nil {
+		t.Fatal(err)
+	}
 	pending := func(id string) []protocol.TransferMeta {
 		var list struct{ Items []protocol.TransferMeta }
 		s.api("relay/pending?device_id="+id, &list)
@@ -92,6 +97,16 @@ func TestStoragePermitEndToEnd(t *testing.T) {
 		paths = append(paths, qaFile(t, filepath.Join(t.TempDir(), name), data))
 	}
 	req := command{Op: "send", Target: "phone-A", Kind: "files", Paths: paths}
+	cfg := a.store.Get()
+	if cfg.DefaultTargetID != "phone-B" || req.Target != "phone-A" {
+		t.Fatal("explicit recipient must differ from default")
+	}
+	for _, id := range []string{req.Target, cfg.DefaultTargetID} {
+		r := cfg.Routes[id]
+		if r.Name != "same" || r.Mask != config.Local|config.Relay || cfg.Allowed(id) != r.Mask {
+			t.Fatal("missing same-name LAN + relay route", id)
+		}
+	}
 	a.send(req)
 	old := storageChoice(t, out)
 	a.cancelWait(old.ID)
@@ -101,7 +116,7 @@ func TestStoragePermitEndToEnd(t *testing.T) {
 	choice := storageChoice(t, out)
 	a.storeWait(old)
 	a.workers.Wait()
-	if permits.Load() != 0 || total.Load() != 0 || len(pending("phone-A")) != 0 {
+	if permits.Load() != 0 || total.Load() != 0 || len(pending("phone-A")) != 0 || len(pending("phone-B")) != 0 {
 		t.Fatal("stale selection reached server")
 	}
 	a.storeWait(choice)
@@ -121,6 +136,7 @@ func TestStoragePermitEndToEnd(t *testing.T) {
 	if len(list) != 2 || len(stored) != 2 || len(pending("phone-B")) != 0 || permits.Load() != 2 || pushes.Load() != 1 || inits.Load() != 1 || puts.Load() < 2 || total.Load() != int64(len(files["one.bin"])+len(files["large.bin"])) {
 		t.Fatalf("pending=%d stored=%d grants=%d pushes=%d inits=%d puts=%d bytes=%d", len(list), len(stored), permits.Load(), pushes.Load(), inits.Load(), puts.Load(), total.Load())
 	}
+	t.Logf("stale grants/bytes=0/0; current grants=%d push=%d init=%d PUT=%d pending A/B=2/0", permits.Load(), pushes.Load(), inits.Load(), puts.Load())
 	for _, m := range list {
 		get, err := http.NewRequestWithContext(t.Context(), "GET", s.base+"/api/v1/relay/pull/"+url.PathEscape(m.TransferID), nil)
 		if err != nil {

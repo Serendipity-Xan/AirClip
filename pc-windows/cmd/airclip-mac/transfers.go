@@ -32,7 +32,12 @@ func localBatch(id, peer string, generation uint64, v transfer.View) string {
 	return fmt.Sprintf("%x", key[:16])
 }
 
+const lanResumeNote = "局域网交付未确认，请在记录中核对并续传；若分片已过期，请先确认对方未收到，再重新发送"
+
 type tracking struct {
+	lanResume                              string
+	lanPreflight                           error // non-nil until a fresh send has a durable checkpoint
+	legacyLAN                              bool
 	task                                   *transfer.Task
 	target, kind, path, text               string
 	batch, failure, endpoint               string
@@ -145,6 +150,10 @@ func (a *engine) report(force bool) {
 
 func (a *engine) update(id string, row *tracking, force bool) {
 	v := row.task.View()
+	// Do not retire the row before the sender can classify a lost receipt.
+	if v.State == transfer.Cancelled && v.DeliveryPending {
+		return
+	}
 	v.IdleSeconds = 0 // speed already reflects stalls, avoid identical idle events
 	if !force && v == row.last {
 		return
@@ -170,6 +179,15 @@ func (a *engine) update(id string, row *tracking, force bool) {
 	// Publication is irreversible even if a final transport ACK is lost.
 	if !v.Sending && (row.committed || row.duplicate) && (v.State == transfer.Failed || v.State == transfer.Cancelled) {
 		v.State = transfer.Done
+	}
+	// Only a fresh send still behind the checkpoint gate is known not to
+	// have uploaded. Stopping a verification cannot undo a previous attempt.
+	if v.Sending && row.lanResume != "" {
+		if row.lanPreflight != nil && v.State == transfer.Failed {
+			row.lanResume, row.failure = "", row.lanPreflight.Error()
+		} else if row.lanPreflight == nil && v.State == transfer.Cancelled {
+			v.State = transfer.Failed // journal offers verification, not resend
+		}
 	}
 	a.emitTransfer(id, row, v)
 	if v.State != transfer.Running && v.State != transfer.Paused {
@@ -272,6 +290,22 @@ func (a *engine) emitTransfer(id string, row *tracking, v transfer.View) {
 	if phase == transfer.Cancelled && v.Receipt.Mode == protocol.ModeOffline || phase == transfer.Failed && v.Note == sender.ErrDeliveryUnconfirmed.Error() {
 		e["unconfirmed"] = true
 	}
+	if row.lanResume != "" && v.Sending && (live || phase == transfer.Failed) {
+		e["lanResume"] = row.lanResume
+		if live && row.lanPreflight != nil {
+			e["lanPreflight"] = true
+		}
+		if !live {
+			e["message"] = lanResumeNote
+			e["unconfirmed"] = true
+		}
+		if live && v.Note == "等待局域网恢复，正在重试未确认的分片" {
+			e["message"] = v.Note
+		}
+	}
+	if row.legacyLAN && phase == transfer.Failed && v.Note != sender.ErrDeliveryUnconfirmed.Error() {
+		e["message"] = errLegacyLAN.Error()
+	}
 	if phase == "success" && !v.Sending {
 		e["auto"] = row.autoCopy
 		e["awaitDelivery"] = true
@@ -340,8 +374,16 @@ func (a *engine) control(req command) {
 	}
 	a.taskMu.Lock()
 	jobs := make(map[string]*transfer.Task)
+	var batch string
 	for _, id := range ids {
 		if row := a.active[id]; row != nil {
+			// Multiple explicit selections are sent as separate commands. Never
+			// apply one whole-batch operation to unrelated local instances.
+			if batch != "" && batch != row.batch {
+				a.taskMu.Unlock()
+				return
+			}
+			batch = row.batch
 			if row.committed || row.duplicate {
 				continue
 			}
@@ -368,6 +410,11 @@ func (a *engine) stopTransfers() {
 		a.monitor.Stop()
 	}
 	for _, row := range a.active {
+		// The cancelled engine context stops workers. An explicit Cancelled
+		// control would destroy the remote staging needed after a restart.
+		if row.lanResume != "" && a.ctx.Err() != nil {
+			continue
+		}
 		row.task.Control(transfer.Cancelled)
 	}
 	clear(a.active)
@@ -396,11 +443,24 @@ func (a *engine) rejected(req command, peer, msg string) {
 		a.notice("error", msg)
 		return
 	}
+	// A rejected multi-file request has no sender batch yet. Give just this
+	// selection an opaque local handle, never derived from the paths.
+	var paths []string
 	for _, path := range req.Paths {
 		if filepath.IsAbs(path) {
-			a.emitTransfer(transferID(), &tracking{target: req.Target, kind: protocol.KindFile, path: path, failure: msg},
-				transfer.View{Sending: true, State: transfer.Failed, Name: filepath.Base(path), Peer: peer, Size: -1})
+			paths = append(paths, path)
 		}
+	}
+	batch := transferID()
+	for i, path := range paths {
+		// A blocked or failed Finder preflight has not approved a local
+		// retry path. Keep only the display name in its failure record.
+		retryPath := path
+		if req.isDrop() && len(req.approved) == 0 {
+			retryPath = ""
+		}
+		a.emitTransfer(transferID(), &tracking{target: req.Target, kind: protocol.KindFile, path: retryPath, failure: msg, batch: batch},
+			transfer.View{Sending: true, State: transfer.Failed, Name: filepath.Base(path), Peer: peer, Size: -1, Index: i, Total: len(paths)})
 	}
 	a.notice("error", msg)
 }

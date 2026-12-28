@@ -492,8 +492,8 @@ func (s *Server) incomingLAN(m protocol.TransferMeta, c config.Config) *transfer
 }
 
 func (s *Server) incomingFile(m protocol.TransferMeta, c config.Config, entry receiptEntry) *transfer.Task {
-	// Never bypass a native observer's admission policy. Only Windows opts
-	// into receipt-backed batch tasks, before exposing them to controls.
+	// Never bypass a native observer's admission policy or register a
+	// second task for the same file.
 	if s.exiting.Load() {
 		return nil
 	}
@@ -507,7 +507,7 @@ func (s *Server) incomingFile(m protocol.TransferMeta, c config.Config, entry re
 		t.EnableLANControl(func() error {
 			now := s.getConfig()
 			peer := m.FromDeviceID
-			if s.exiting.Load() || now.DeviceID != c.DeviceID || now.Token != c.Token || now.GroupGeneration != c.GroupGeneration || now.ReceiptEpoch != c.ReceiptEpoch || now.WindowsPeerVersion(peer) != c.WindowsPeerVersion(peer) || now.Hidden(peer) || now.Routes[peer].Conflict != 0 || now.Allowed(peer)&config.Local == 0 {
+			if s.exiting.Load() || now.DeviceID != c.DeviceID || now.Token != c.Token || now.GroupGeneration != c.GroupGeneration || now.ReceiptEpoch != c.ReceiptEpoch || now.LANPeerVersion(peer) != c.LANPeerVersion(peer) || now.Hidden(peer) || now.Routes[peer].Conflict != 0 || now.Allowed(peer)&config.Local == 0 {
 				return errReceiptRoute
 			}
 			return nil
@@ -622,6 +622,14 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 	task.Finish(err == nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Wait can reject before Body.Read and guard.Stop can win over
+			// ctx.Done. Bound net/http's own drain of the unread body too,
+			// before it flushes the error response to a stalled uploader.
+			if err := http.NewResponseController(w).SetReadDeadline(time.Now()); err != nil {
+				w.Header().Set("Connection", "close")
+			}
+		}
 		if entry != nil {
 			receiptFailure(w, err)
 			return
@@ -1129,9 +1137,16 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request,
 	}
 	sess.fileMu.Lock()
 	sess.closed = true
+	// On a resumed upload, previously hashed bytes may have changed while
+	// disconnected. Re-read the complete private staging file before the
+	// existing receipt digest comparison. Keep the ordinary fast path.
+	if sess.receipt != nil && sess.id != sess.meta.TransferID {
+		sess.digest.Reset()
+		sess.hashed = 0
+	}
 	// A disconnected PUT may have written the block but not yet finished
 	// hashing the contiguous prefix. Finish it locally before closing staging.
-	if sess.receipt != nil && sess.hashed < sess.chunkCount {
+	if sess.receipt != nil && sess.hashed < sess.chunkCount && sess.stagingIntact() {
 		_ = sess.hashReady(r.Context(), -1, nil)
 	}
 	closeErr := sess.file.Close()

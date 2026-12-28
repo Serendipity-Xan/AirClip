@@ -221,17 +221,18 @@ func TestDropDeadlineAndMerge(t *testing.T) {
 		}
 		drop("A", one, two, two)
 		merged := out.next(t, "waiting")
-		if merged["id"] != first["id"] || merged["total"] != float64(2) || merged["deadlineMs"] != float64(start.Add(18*time.Second).UnixMilli()) || strings.Join(a.waiting.req.Paths, ",") != one+","+two {
+		if merged["id"] != first["id"] || merged["total"] != float64(2) || merged["deadlineMs"] != first["deadlineMs"] || strings.Join(a.waiting.req.Paths, ",") != one+","+two {
 			t.Fatal(merged)
 		}
-		time.Sleep(9 * time.Second)
+		<-time.After(4 * time.Second)
 		synctest.Wait()
 		drop("A", base+"/./two")
+		synctest.Wait()
 		a.peerMu.Lock()
 		pending := a.waiting != nil
 		a.peerMu.Unlock()
 		if !pending || len(out) != 0 {
-			t.Fatal("old deadline fired or duplicate extended wait")
+			t.Fatal("original wait lost or duplicate changed batch")
 		}
 		time.Sleep(4 * time.Second)
 		synctest.Wait()
@@ -243,7 +244,7 @@ func TestDropDeadlineAndMerge(t *testing.T) {
 		if a.waiting != nil || a.sending {
 			t.Fatal("sent after expiry")
 		}
-		a.send(command{Op: "send", Target: "A", Kind: "files", Paths: []string{one}, StartedAtMs: start.UnixMilli()})
+		a.send(command{Op: "send", Target: "A", Kind: "files", Paths: []string{one}, StartedAtMs: start.Add(-2 * time.Second).UnixMilli()})
 		out.next(t, "devices")
 		out.next(t, "transfer")
 		if out.next(t, "error")["message"] != waitTimeout {

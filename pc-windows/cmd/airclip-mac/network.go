@@ -173,6 +173,7 @@ func (a *engine) saveConnectionLocked(req command, token string) error {
 		}
 		if reset {
 			c.DefaultTargetID = ""
+			c.SetPullSource("", "")
 			c.JoinedGroup = true
 			c.Token = token
 		}
@@ -214,6 +215,10 @@ func (a *engine) saveConnectionLocked(req command, token string) error {
 		a.discoveryEpoch++
 		a.recent, a.discovered, a.peers, a.refreshHints = nil, nil, nil, nil
 		a.recovery = nil
+		if changed {
+			a.openObservations(c)
+			a.observations.dirty = true
+		}
 		a.groupEpoch++
 		_ = a.emit(event{"event": "paired", "groupEpoch": a.groupEpoch, "groupChanged": changed})
 	}

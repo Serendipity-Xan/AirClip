@@ -168,6 +168,11 @@ func listen(t *testing.T, a *engine) (protocol.DeviceInfo, *http.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return listenClient(t, a, cert, srv)
+}
+
+func listenClient(t *testing.T, a *engine, cert *lan.CertBundle, srv *lan.Server) (protocol.DeviceInfo, *http.Client) {
+	t.Helper()
 	t.Cleanup(func() { a.stopTransfers(); _ = srv.Close(context.Background()) })
 	srv.SetAuthenticatedClipboardProvider(a.authenticatedSnapshot)
 	a.server = srv

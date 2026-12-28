@@ -1,6 +1,18 @@
 name: macOS Build
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos-preview.yml'
+      - 'pc-macos/**'
+      - 'pc-windows/cmd/airclip-mac/**'
+      - 'pc-windows/cmd/airclip/mac.*'
+      - 'pc-windows/cmd/airclip/desktop_shared.*'
+      - 'pc-windows/internal/**'
+      - 'pc-windows/go.*'
+      - 'server/**'
+  workflow_dispatch:
   push:
     branches: [feature/macos-lan, release/v1.6.0, feature/macos-v1.7-align]
 
@@ -16,19 +28,23 @@ jobs:
         host: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 20
-    env:
-      PREVIEW: AirClip-macOS-arm64-v1.6.0
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Identify checked-out preview
+        run: |
+          version="1.8.0-preview.$(git rev-parse --short=12 HEAD)"
+          echo "PREVIEW=AirClip-macOS-arm64-v$version" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v6
         with:
           go-version-file: pc-windows/go.mod
           cache-dependency-path: pc-windows/go.sum
 
       - name: Test keyboard shortcut editor
-        run: node pc-macos/Tests/shortcut_editor.js
+        run: |
+          node --check pc-windows/cmd/airclip/mac.js
+          node pc-macos/Tests/shortcut_editor.js
 
       - name: Check Apple Silicon and native sources
         working-directory: pc-macos
@@ -46,13 +62,13 @@ jobs:
         env:
           CGO_ENABLED: '0'
           AIRCLIP_RELAY_TEST: ${{ runner.temp }}/airclip-test-server
-        run: go test -count=1 -shuffle=on -v ./cmd/airclip-mac ./internal/receiver ./internal/config ./internal/lan ./internal/transfer ./internal/sender ./internal/relay
+        run: go test -mod=readonly -count=1 -shuffle=on -v ./cmd/airclip-mac ./internal/receiver ./internal/config ./internal/lan ./internal/transfer ./internal/sender ./internal/relay ./internal/phoneclip
 
       - name: Check helper and transfer races
         working-directory: pc-windows
         env:
           AIRCLIP_RELAY_TEST: ${{ runner.temp }}/airclip-test-server
-        run: go test -race -shuffle=on -count=1 -v ./cmd/airclip-mac ./internal/transfer ./internal/config ./internal/lan ./internal/receiver ./internal/sender ./internal/relay
+        run: go test -mod=readonly -race -shuffle=on -count=1 -v ./cmd/airclip-mac ./internal/transfer ./internal/config ./internal/lan ./internal/receiver ./internal/sender ./internal/relay ./internal/phoneclip
 
       - name: Verify native clipboard formats
         working-directory: pc-macos
@@ -68,91 +84,7 @@ jobs:
         run: bash pc-macos/build.sh
 
       - name: Verify mounted app and exercise pairing state
-        working-directory: pc-macos/dist
-        shell: bash
-        run: |
-          set -euo pipefail
-          shasum -a 256 --check SHA256SUMS
-          hdiutil verify "$PREVIEW.dmg"
-          mount=$(mktemp -d "$RUNNER_TEMP/airclip.XXXXXXXX")
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$PREVIEW.dmg"
-          trap 'hdiutil detach "$mount"' EXIT
-          app="$mount/AirClip.app"
-          helper="$app/Contents/Helpers/airclip-core"
-          test "$(readlink "$mount/Applications")" = /Applications
-          test -s "$app/Contents/Resources/AirClip.icns"
-          plutil -lint "$app/Contents/Info.plist"
-          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.6.0
-          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 5
-          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 13.0
-          for binary in "$app/Contents/MacOS/AirClip" "$helper"; do
-            test -x "$binary"
-            test "$(lipo -archs "$binary")" = arm64
-          done
-          codesign --verify --strict --verbose=2 "$helper"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          # The DMG is always ARM64. When hosted ARM runners are busy, exercise
-          # the identical sources on an Intel Mac using a disposable local build.
-          if [[ $(uname -m) == x86_64 ]]; then
-            native="$RUNNER_TEMP/Native.app"
-            cp -R "$app" "$native"
-            app="$native"
-            helper="$app/Contents/Helpers/airclip-core"
-            (cd ../../pc-windows && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$helper" ./cmd/airclip-mac)
-            xcrun swiftc -O -parse-as-library -swift-version 5 -target x86_64-apple-macosx13.0 ../Sources/*.swift -o "$app/Contents/MacOS/AirClip"
-            codesign --force --sign - --timestamp=none "$helper"
-            codesign --force --sign - --timestamp=none "$app"
-          fi
-          python3 - "$helper" <<'PY'
-          import base64, json, os, signal, subprocess, sys, tempfile
-          from pathlib import Path
-
-          def timeout(*_):
-              raise TimeoutError('No pairing state within 20 seconds')
-
-          signal.signal(signal.SIGALRM, timeout)
-          with tempfile.TemporaryDirectory() as root:
-              support, downloads = Path(root, 'support'), Path(root, 'downloads')
-              support.mkdir()
-              downloads.mkdir()
-              with subprocess.Popen([sys.argv[1], str(support)], cwd=root,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    text=True) as core:
-                  try:
-                      signal.alarm(20)
-                      request = {'op': 'init', 'dir': str(downloads)}
-                      print(json.dumps(request), file=core.stdin, flush=True)
-                      version_checked = False
-                      for line in core.stdout:
-                          state = json.loads(line)
-                          if state.get('event') in ('state', 'network', 'devices') and {'qr', 'token', 'uri'} & state.keys():
-                              raise RuntimeError('Unexpected pairing material in snapshot')
-                          if state.get('event') == 'state':
-                              if state.get('version') != os.environ['PREVIEW'].split('-v')[-1]:
-                                  raise RuntimeError('Unexpected helper version')
-                              version_checked = True
-                          if state.get('event') == 'network' and version_checked:
-                              request = {'op': 'pairQR', 'session': state['session'], 'groupEpoch': state['groupEpoch']}
-                              print(json.dumps(request), file=core.stdin, flush=True)
-                          if state.get('event') != 'pairQR':
-                              continue
-                          png = base64.b64decode(state['qr'], validate=True)
-                          if not png.startswith(b'\x89PNG\r\n\x1a\n'):
-                              raise RuntimeError('Missing pairing PNG')
-                          break
-                      else:
-                          raise RuntimeError('Helper exited before returning QR and version')
-                      signal.alarm(0)
-                      # Do not print the pairing payload to the public build log.
-                      core.stdin.close()
-                      if core.wait(timeout=10) != 0:
-                          raise RuntimeError('Helper failed on EOF')
-                  finally:
-                      signal.alarm(0)
-                      if core.poll() is None:
-                          core.kill()
-          PY
-          bash ../Tests/desktop.sh "$app"
+        run: bash pc-macos/Tests/verify-preview.sh --desktop
 
       - name: Upload disk image and checksum
         if: github.ref != 'refs/heads/feature/macos-v1.7-align'

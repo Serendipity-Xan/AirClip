@@ -4,6 +4,10 @@ import ServiceManagement
 extension AppDelegate {
     func handle(_ event: CoreEvent, board: NSPasteboard? = nil) {
         switch event.event {
+        case "error" where event.op == "defaultPull":
+            guard event.groupEpoch == core.groupEpoch, event.session == networkInfo?.session else { return }
+            report(event.message ?? "无法保存默认拉取来源。", error: true, notify: false)
+            return
         case "error" where event.session != nil, "network", "secret", "vps":
             handleNetwork(event)
             return
@@ -22,9 +26,10 @@ extension AppDelegate {
             let list = event.devices ?? []
             let first = !receivedDevices
             receivedDevices = true
-            let changed = first || devices.known != list || devices.preferred != event.target
-            devices.update(list, preferred: event.target)
-            if let pull = phonePull, devices.peer(pull.target)?.phoneAvailable != true { invalidatePhonePull() }
+            let source = event.defaultPull ?? ""
+            let changed = first || devices.known != list || devices.preferred != event.target || devices.defaultPull != source
+            devices.update(list, preferred: event.target, defaultPull: source)
+            if let pull = phonePull, !pull.matches(devices) { invalidatePhonePull() }
             if message == "正在探测局域网设备…" { report("探测完成 · \(devices.online.count) 台在线") }
             if let paths = launchFiles {
                 launchFiles = nil
@@ -46,14 +51,28 @@ extension AppDelegate {
             if notify {
                 notifications.invitation(background: inBackground)
             }
+        case "dropCheck":
+            guard dropCheck.update(event) else { return }
+            if dropCheck.id.isEmpty {
+                waitPanel.hide()
+            } else {
+                waitPanel.showCheck(dropCheck) { [weak self] id in self?.cancelDropCheck(id) }
+            }
         case "waiting":
             waitID = event.id ?? ""
             waitTarget = event.target ?? ""
             waitPanel.show(event, name: devices.peer(waitTarget)?.name ?? "设备")
+        case "checkpointLAN":
+            guard let id = event.id else { return }
+            journal.checkpointLAN(id) { [weak core] saved in
+                core?.send(["op": "checkpointLAN", "id": id, "saved": saved])
+            }
+            return
         case "retried", "retryRejected":
             if let id = event.id { finishRetry(id, accepted: event.event == "retried") }
         case "pairQR", "pairURI": handlePairing(event, board: board); return
         case "paired":
+            dropCheck = DropCheck()
             waitPanel.hide()
             waitID = ""
             waitTarget = ""
@@ -71,18 +90,36 @@ extension AppDelegate {
             // The helper's delivery status only confirms the IPC write. For a
             // publish request, the local pasteboard result owns the message.
             if let ids = event.ids, !ids.isEmpty {
+                // Partial deliveries also carry an error frame after publish. Never
+                // replace the local result or notify twice for a consumed batch.
+                guard journal.canPublish(ids: ids) else { return }
+                let failed = event.event == "error" && event.partial != true
+                let result: Clipboard.AutoCopy
                 if event.auto == false {
-                    // No pasteboard write was requested for this delivery.
-                    guard journal.canPublish(ids: ids) else { return }
-                    if let record = journal.published(ids: ids, success: true).first { announce(record) }
-                } else if event.event == "status" { return }
+                    result = failed ? .saveFailed : .saved
+                } else {
+                    result = failed ? .failed : .preserved
+                }
+                let finished = journal.published(ids: ids, result: result, partial: event.partial == true)
+                if let record = finished.first { announce(record) }
+                if result != .saved { return }
+                report(event.message ?? "已收到内容。", notify: false)
+                return
             }
             report(event.message ?? "", error: event.event == "error")
             return
         case "transfer":
-            if let record = journal.update(event, group: devices.group) {
+            if let record = journal.update(event, group: devices.group, boardRevision: {
+                (board ?? .general).changeCount
+            }) {
                 announce(record)
             }
+        case "phoneProgress":
+            guard let pending = phonePull, pending.id == event.id, pending.target == event.target,
+                  pending.session == event.session, pending.epoch == event.groupEpoch, pending.matches(devices),
+                  let progress = event.message, !progress.isEmpty else { return }
+            report(progress, notify: false)
+            return
         case "phoneClipboard":
             handlePhoneClipboard(event, board: board)
             return
@@ -98,16 +135,19 @@ extension AppDelegate {
             return
         case "publish":
             let ids = event.ids ?? []
-            guard ids.isEmpty || journal.canPublish(ids: ids) else { return }
-            let copied = Clipboard.publish(event, board: board ?? .general)
-            let finished = journal.published(ids: ids, success: copied)
+            guard let result = Clipboard.publishReceived(event, journal: journal, board: board ?? .general) else { return }
+            let finished = journal.published(ids: ids, result: result, partial: event.partial == true)
             // One notification for an atomic delivery. Live items are handled
             // when their terminal transfer events provide the actual paths/text.
             if let record = finished.first { announce(record) }
-            if copied {
-                report(event.message ?? "已收到内容并写入剪贴板。")
+            if result == .copied {
+                report(event.partial == true ? "批次不完整，已将收到的内容写入剪贴板。" : (event.message ?? "已收到内容并写入剪贴板。"))
             } else if finished.isEmpty && !ids.contains(where: { journal.active[$0]?.direction == "receive" }) {
-                report("剪贴板写入失败，请检查接收文件夹或请对方重发。", error: true)
+                var notice = result == .preserved ? "已收到，已保留本机剪贴板。" : "已收到，但剪贴板写入失败。"
+                if event.kind == "text" && (event.text?.utf8.count ?? 0) > 65536 {
+                    notice += "本次文本未保存，如仍需要，请对方重发。"
+                }
+                report(notice, error: result == .failed)
             }
             return
         default: return
@@ -132,12 +172,17 @@ extension AppDelegate {
     }
 
     private func announce(_ record: Record) {
+        if record.saveFailed == true {
+            report(record.note, error: true)
+            return
+        }
         let failed = record.clipboardFailed == true
         notifications.transfer(phase: record.state, direction: record.sending ? "send" : "receive",
-            message: record.note, recordID: record.id, background: inBackground, clipboardFailed: failed)
-        if failed {
+            message: record.note, recordID: record.id, background: inBackground,
+            clipboardFailed: failed, clipboardPreserved: record.clipboardPreserved == true)
+        if failed || record.clipboardPreserved == true {
             let canCopy = journal.text(record.id) != nil || record.hasFile
-            report(Record.copyWarning(canCopy: canCopy), error: true, notify: false)
+            report(record.clipboardNotice(canCopy: canCopy), error: failed, notify: false)
         }
     }
 
@@ -227,13 +272,21 @@ extension AppDelegate {
 
     func offline() { report("请先在设备管理中选择目标设备。", error: true) }
 
-    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, dropped: Bool = false) {
+    func send(_ drop: FileDropView.Drop) {
+        guard dropScope == drop.target.scope, let peer = devices.peer(drop.target.id),
+              peer.id.utf8.elementsEqual(drop.target.id.utf8) else {
+            offline(); return
+        }
+        core.send(drop.command)
+    }
+
+    func send(_ paths: [String], to id: String, retryID: String = "", retryFolder: Bool = false, lanResume: String? = nil) {
         guard state != nil, devices.peer(id) != nil else { offline(); return }
         // File inspection and folder streaming run in the helper, off AppKit's main thread.
         guard !paths.isEmpty else { report("请选择文件或文件夹。", error: true); return }
         if !retryID.isEmpty && !retrying.insert(retryID).inserted { return }
         var command: Command = ["op": "send", "id": retryID, "retryFolder": retryFolder, "target": id, "kind": "files", "paths": paths]
-        if dropped { command["startedAtMs"] = Int64(Date().timeIntervalSince1970 * 1000) }
+        if let lanResume { command["lanResume"] = lanResume }
         core.send(command)
     }
 
@@ -279,21 +332,15 @@ extension AppDelegate {
         if accepted { journal.removeFailure(id, retried: true) }
     }
 
-    func recordAction(_ op: String, _ id: String) {
+    func recordAction(_ op: String, _ id: String, board: NSPasteboard = .general) {
         guard let row = journal.records.first(where: { $0.id == id }) else { return }
-        if op == "dismiss" {
-            guard !retrying.contains(id), row.state == "failed" else { return }
-            journal.removeFailure(id)
-            render()
-            return
-        }
         if op == "retry" && (state == nil || retrying.contains(id) || !row.canRetry(group: devices.group)) { return }
         if op == "copy", let text = journal.text(id) {
-            let ok = Clipboard.publish(kind: "text", paths: [], text: text)
+            let ok = Clipboard.publish(kind: "text", paths: [], text: text, board: board)
             report(ok ? "已复制文本" : "无法写入剪贴板", error: !ok)
             return
         }
-        guard !row.path.isEmpty, FileManager.default.isReadableFile(atPath: row.path) else {
+        guard row.hasFile, FileManager.default.isReadableFile(atPath: row.path) else {
             report("文件已移动、删除或不可读取。", error: true); return
         }
         let url = URL(fileURLWithPath: row.path)
@@ -309,42 +356,58 @@ extension AppDelegate {
             panel.informativeText = type == .typeDirectory
                 ? "将重新打包文件夹「\(url.lastPathComponent)」中的全部当前内容，包括上次发送后新增或修改的文件。请确认这些内容均可发送，且对方未收到完整文件。"
                 : "将从头发送磁盘上当前版本的「\(url.lastPathComponent)」。请先确认文件未被替换，对方也未收到完整文件。"
+            if row.lanResume != nil {
+                guard type == .typeRegular else { report("请重新选择原文件。", error: true); return }
+                panel.messageText = "核对并续传至 \(peer.name) · \(peer.id.suffix(6))？"
+                panel.informativeText = "仅在局域网核对原文件、设备和回执。若已交付则不再发送；否则只补对方确认缺少的分片。若会话过期，请确认对方未收到后重新选择文件发送。"
+            }
             panel.addButton(withTitle: "取消")
-            panel.addButton(withTitle: "重新发送")
+            panel.addButton(withTitle: row.lanResume == nil ? "重新发送" : "核对并续传")
+            let epoch = core.groupEpoch
             panel.beginSheetModal(for: window) { [weak self] result in
                 guard result == .alertSecondButtonReturn, let self = self, self.state != nil,
+                      self.core.groupEpoch == epoch,
                       self.journal.records.contains(where: { $0.id == id && $0.canRetry(group: self.devices.group) }) else { return }
                 let current = try? FileManager.default.attributesOfItem(atPath: row.path)
                 guard current?[.type] as? FileAttributeType == type else {
                     self.report("源文件类型已变化，请重新选择。", error: true); return
                 }
-                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory)
+                self.send([row.path], to: row.target, retryID: id, retryFolder: type == .typeDirectory, lanResume: row.lanResume)
             }
         case "openFile":
             if !NSWorkspace.shared.open(url) { report("无法打开文件。", error: true) }
         case "reveal": NSWorkspace.shared.activateFileViewerSelecting([url])
         case "copy":
-            let ok = Clipboard.publish(kind: row.kind == "image" ? "image" : "files", paths: [row.path])
+            let ok = Clipboard.publish(kind: row.kind == "image" ? "image" : "files", paths: [row.path], board: board)
             report(ok ? "已复制到剪贴板" : "无法写入剪贴板", error: !ok)
         default: break
         }
     }
 
-    func clearHistory() {
-        guard let window = window, window.attachedSheet == nil else { return }
-        let revision = journal.revision
+    func clearHistory(_ scope: Journal.Scope, id: String, revision: String) {
+        guard let window, window.attachedSheet == nil else { return }
+        let stale = "传输记录或重试状态已变化，未清除。请查看最新记录后重新确认。"
+        guard revision == String(journal.revision), let review = journal.review(scope, id: id),
+              review.ids.isDisjoint(with: retrying) else {
+            report(stale, error: true, notify: false)
+            return
+        }
         let panel = NSAlert()
-        panel.messageText = "清空传输记录？"
-        panel.informativeText = "仅清除已结束任务的本机记录。原文件、已接收文件、进行中的任务和服务器暂存内容都会保留。"
+        panel.messageText = "清除\(review.title)？"
+        panel.informativeText = "仅清除本机已结束的 \(review.ids.count) 条记录，包括关联的临时文本和重试入口。不会删除发送原件或接收文件，不影响进行中、暂停、排队的任务及服务器暂存内容。"
         panel.addButton(withTitle: "取消")
-        panel.addButton(withTitle: "清空记录")
+        panel.addButton(withTitle: "清除 \(review.ids.count) 条记录")
         panel.beginSheetModal(for: window) { [weak self] result in
-            guard result == .alertSecondButtonReturn, let self = self else { return }
-            guard self.journal.clear(ifUnchanged: revision) else {
-                self.report("传输记录已变化，未清空。请查看最新记录后重新确认。", error: true, notify: false)
-                return
+            guard result == .alertSecondButtonReturn, let self else { return }
+            do {
+                guard try self.journal.clear(review, retrying: self.retrying) else {
+                    self.report(stale, error: true, notify: false)
+                    return
+                }
+                self.report("已清除 \(review.ids.count) 条记录，文件已保留。")
+            } catch {
+                self.report("无法保存清理结果，请检查本机存储。", error: true, notify: false)
             }
-            self.report("已清空记录，文件已保留。")
         }
     }
 

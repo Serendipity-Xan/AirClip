@@ -40,12 +40,13 @@ const (
 // Config represents the persistent desktop client configuration.
 type Config struct {
 	MacNetworkInitialized  bool              `json:"mac_network_initialized,omitempty"` // Distinguishes an intentional omitted false from a pre-server Mac install.
-	MacRemovedDeviceIDs    map[string]bool   `json:"mac_removed_device_ids,omitempty"`  // Current Mac group only; not a transport blocklist.
+	MacLANPeerVersions     map[string]uint64 `json:"mac_lan_peer_versions,omitempty"`
+	MacRemovedDeviceIDs    map[string]bool   `json:"mac_removed_device_ids,omitempty"` // Current Mac group only; not a transport blocklist.
 	Routes                 map[string]Route  `json:"routes,omitempty"`
 	Disconnect             bool              `json:"disconnect,omitempty"`
 	DisableClipboardWrite  bool              `json:"disable_clipboard_write,omitempty"`
 	GroupGeneration        uint64            `json:"-"`                               // Process-local generation for authenticated, in-flight work.
-	ReceiptEpoch           uint64            `json:"windows_receipt_epoch,omitempty"` // Windows LAN ledger only; persists across process restarts.
+	ReceiptEpoch           uint64            `json:"windows_receipt_epoch,omitempty"` // Desktop LAN ledger epoch. Keep the original JSON key.
 	JoinedGroup            bool              `json:"joined_group,omitempty"`
 	ReceiveDir             string            `json:"receive_dir,omitempty"`
 	Theme                  string            `json:"theme,omitempty"`
@@ -447,6 +448,7 @@ func (c Config) clone() Config {
 		c.SetSendNotices(*c.WindowsSendNotices)
 	}
 	c.MacRemovedDeviceIDs = maps.Clone(c.MacRemovedDeviceIDs)
+	c.MacLANPeerVersions = maps.Clone(c.MacLANPeerVersions)
 	c.WindowsGroups = maps.Clone(c.WindowsGroups)
 	for key, group := range c.WindowsGroups {
 		c.WindowsGroups[key] = group.clone()
@@ -486,16 +488,21 @@ func (s *Store) updateIf(fn func(*Config) bool) (Config, error) {
 		return current, nil
 	}
 	next.Normalize()
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		// Save the ledger namespace together with a group switch, not from a
 		// later listener: leaving and rejoining a group must not revive old work.
 		next.ReceiptEpoch = s.cfg.ReceiptEpoch
 		if next.Token != s.cfg.Token || next.DeviceID != s.cfg.DeviceID {
 			next.ReceiptEpoch++
+			if runtime.GOOS == "darwin" {
+				next.MacLANPeerVersions = nil
+			}
 		} else {
 			next.updatePeerVersions(s.cfg)
 		}
-		next.validatePullSource()
+		if runtime.GOOS == "windows" {
+			next.validatePullSource()
+		}
 	}
 	if err := SaveToPath(s.path, next); err != nil {
 		previous := s.cfg.clone()

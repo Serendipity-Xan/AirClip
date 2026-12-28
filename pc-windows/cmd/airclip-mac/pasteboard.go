@@ -11,6 +11,7 @@ import (
 
 	"airclip/pc-windows/internal/clipboard"
 	"airclip/pc-windows/internal/config"
+	"airclip/pc-windows/internal/lan"
 	"airclip/pc-windows/internal/protocol"
 	"airclip/pc-windows/internal/receiver"
 )
@@ -66,6 +67,9 @@ func (a deliveryWriter) publish(kind string, paths []string, text string) error 
 		return nil
 	}
 	msg := event{"event": "publish", "kind": kind, "ids": a.delivery.TransferIDs, "message": receivedMessage(a.delivery)}
+	if a.delivery.Partial {
+		msg["partial"] = true
+	}
 	if kind == "text" {
 		msg["text"] = text
 	} else {
@@ -82,6 +86,7 @@ func (a *engine) delivered(ev receiver.DeliveryEvent) {
 	case ev.Err != nil:
 		status["event"], status["message"] = "error", "接收处理失败，请检查接收文件夹和剪贴板权限"
 	case ev.Partial:
+		status["partial"] = true
 		status["event"], status["message"] = "error", fmt.Sprintf("仅收到 %d 项，批次不完整", ev.Count)
 	case ev.Kind == protocol.KindText && !auto:
 		status["message"] = "文本已保存到接收文件夹"
@@ -94,7 +99,7 @@ func containsPairLink(text string) bool {
 }
 
 func canReadClipboard(c config.Config, peer string) bool {
-	return otherDevice(&c, peer) && !c.Hidden(peer) && c.Allowed(peer)&config.Local != 0
+	return otherDevice(&c, peer) && !c.Hidden(peer) && !c.MacRemovedDeviceIDs[peer] && c.Routes[peer].Conflict == 0 && c.Allowed(peer)&config.Local != 0
 }
 
 // Unlike an explicit Finder send, a remote pull never expands a directory or
@@ -120,6 +125,10 @@ func (a *engine) authenticatedSnapshot(peer string, local bool, auth config.Conf
 // A LAN request is authenticated by its handler. Internet requests must also
 // originate from an active, registered phone on the exact socket session.
 func (a *engine) readSnapshot(ctx, session context.Context, peer string, auth config.Config, pending func() bool) protocol.ClipboardSnapshot {
+	return a.readSnapshotFor(ctx, session, peer, auth, pending, nil)
+}
+
+func (a *engine) readSnapshotFor(ctx, session context.Context, peer string, auth config.Config, pending func() bool, verified *verifiedPull) protocol.ClipboardSnapshot {
 	local := session == nil
 	fail := func(msg string) protocol.ClipboardSnapshot {
 		return protocol.ClipboardSnapshot{Kind: "error", Message: msg}
@@ -134,7 +143,7 @@ func (a *engine) readSnapshot(ctx, session context.Context, peer string, auth co
 			return false
 		}
 		if local {
-			return canReadClipboard(c, peer)
+			return canReadClipboard(c, peer) && (verified == nil || lan.LivePullAllowed(c, auth, peer) && a.requesterValidLocked(peer, auth, verified))
 		}
 		n := &a.netState
 		p := n.devices[peer]
@@ -175,6 +184,8 @@ func (a *engine) readSnapshot(ctx, session context.Context, peer string, auth co
 		return fail("无法读取剪贴板")
 	}
 	select {
+	case <-a.ctx.Done():
+		return fail("应用已退出")
 	case <-ctx.Done():
 		return fail("应用已退出")
 	case <-time.After(5 * time.Second):
@@ -194,6 +205,9 @@ func (a *engine) readSnapshot(ctx, session context.Context, peer string, auth co
 					return fail("请求设备未连接，请打开手机端后再试")
 				}
 				return fail("无法确认请求设备的局域网地址或证书")
+			}
+			if verified != nil && len(r.Paths) != 1 {
+				return fail(pullSendInstead)
 			}
 			if !publicSelection(a.stage, r.Paths) {
 				return fail("无法共享 AirClip 私有文件，整批未发送")
@@ -219,6 +233,15 @@ func (a *engine) readSnapshot(ctx, session context.Context, peer string, auth co
 			if !online || epoch != a.discoveryEpoch || !valid() ||
 				p.DeviceID != peer || p.LANCertFP != requester.LANCertFP || len(p.LANAddrs) == 0 {
 				return fail("设备或共享设置已更改，请重新请求")
+			}
+			// A negotiated read must never start an independent send: it
+			// could outlive the request or bypass the phone's size limit.
+			if verified != nil {
+				if approved[0].Size() > maxPullFile {
+					return fail(pullSendInstead)
+				}
+				verified.file = a.liveFile(ctx, peer, auth, verified, r.Paths[0], approved[0])
+				return protocol.ClipboardSnapshot{Kind: protocol.KindFile}
 			}
 			if a.sending || a.waiting != nil {
 				return fail("正在发送其他内容，请稍后再试")
