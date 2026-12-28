@@ -29,7 +29,7 @@ import (
 )
 
 // Preview builds inject the same revision as the signed app and disk image.
-var version = "1.8.0-preview"
+var version = "1.8.1-preview"
 
 type lanAttempt struct {
 	key, id string

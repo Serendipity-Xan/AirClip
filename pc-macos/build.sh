@@ -19,13 +19,24 @@ mkdir -p "$web"
 python3 bundle_web.py "$web/mac.html"
 cp Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
-version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
-revision=$(git rev-parse --short=12 HEAD)
-if [[ -n $(git status --porcelain --untracked-files=normal -- ../pc-macos ../pc-windows) ]]; then
-  revision="$revision-dirty"
+base_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+if [[ -n ${AIRCLIP_RELEASE_VERSION:-} ]]; then
+  version="${AIRCLIP_RELEASE_VERSION#v}"
+  if [[ "$version" != "$base_version" && "$version" != "$base_version"-* ]]; then
+    echo "AIRCLIP_RELEASE_VERSION ($version) does not match Info.plist CFBundleShortVersionString ($base_version)" >&2
+    exit 1
+  fi
+  if [[ "$version" != "$base_version" ]]; then
+    plutil -insert AirClipPreviewVersion -string "$version" "$contents/Info.plist"
+  fi
+else
+  revision=$(git rev-parse --short=12 HEAD)
+  if [[ -n $(git status --porcelain --untracked-files=normal -- ../pc-macos ../pc-windows) ]]; then
+    revision="$revision-dirty"
+  fi
+  version="$base_version-preview.$revision"
+  plutil -insert AirClipPreviewVersion -string "$version" "$contents/Info.plist"
 fi
-version="$version-preview.$revision"
-plutil -insert AirClipPreviewVersion -string "$version" "$contents/Info.plist"
 dmg="AirClip-macOS-arm64-v$version.dmg"
 
 export MACOSX_DEPLOYMENT_TARGET=13.0

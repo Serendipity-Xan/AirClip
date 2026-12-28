@@ -10,7 +10,13 @@ if [[ -n $(git status --porcelain --untracked-files=normal -- .. ../../pc-window
   echo 'Preview verification needs a clean, committed build.' >&2
   exit 1
 fi
-export PREVIEW_VERSION="1.8.0-preview.$(git rev-parse --short=12 HEAD)"
+PLIST_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' ../Info.plist)
+PLIST_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' ../Info.plist)
+if [[ -n ${AIRCLIP_RELEASE_VERSION:-} ]]; then
+  export PREVIEW_VERSION="${AIRCLIP_RELEASE_VERSION#v}"
+else
+  export PREVIEW_VERSION="$PLIST_VERSION-preview.$(git rev-parse --short=12 HEAD)"
+fi
 PREVIEW="AirClip-macOS-arm64-v$PREVIEW_VERSION"
 # Bind the manifest to this checkout, not to a leftover DMG in the same directory.
 test "$(shasum -a 256 "$PREVIEW.dmg")" = "$(cat SHA256SUMS)"
@@ -27,9 +33,13 @@ helper="$app/Contents/Helpers/airclip-core"
 test "$(readlink "$mount/Applications")" = /Applications
 test -s "$app/Contents/Resources/AirClip.icns"
 plutil -lint "$app/Contents/Info.plist"
-test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.8.0
-test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 6
-test "$(plutil -extract AirClipPreviewVersion raw "$app/Contents/Info.plist")" = "$PREVIEW_VERSION"
+test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$PLIST_VERSION"
+test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$PLIST_BUILD"
+if [[ "$PREVIEW_VERSION" == "$PLIST_VERSION" ]]; then
+  ! plutil -extract AirClipPreviewVersion raw "$app/Contents/Info.plist" >/dev/null 2>&1
+else
+  test "$(plutil -extract AirClipPreviewVersion raw "$app/Contents/Info.plist")" = "$PREVIEW_VERSION"
+fi
 test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 13.0
 for binary in "$app/Contents/MacOS/AirClip" "$helper"; do
   test -x "$binary"

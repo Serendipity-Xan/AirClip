@@ -23,19 +23,19 @@
 
 ### 下载与平台支持
 
-从 [v1.8.0 下载页](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.8.0) 选择 Windows、Android 或 Linux 文件，下载后对照 `SHA256SUMS.txt` 校验。自建用户建议同步更新客户端和服务端。详见 [v1.8.0 发布说明](docs/releases/v1.8.0.md)。
+从 [v1.8.1 下载页](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.8.1) 选择 Windows、macOS、Android 或 Linux 文件，下载后对照 `SHA256SUMS.txt` 校验。自建用户建议同步更新客户端和服务端。详见 [v1.8.1 发布说明](docs/releases/v1.8.1.md)。
 
 | 平台 | 下载文件 | 使用范围 |
 |---|---|---|
 | Windows x64 | `AirClip.exe` | 局域网、P2P 和自建中转 |
+| macOS 13+，Apple Silicon | `AirClip-macOS-arm64-v1.8.1.dmg` | 局域网直连、断点续传、剪贴板拉取、拖放与中转授权 |
 | Android ARM64 | `AirClip-arm64-v8a.apk` | 支持 64 位 ARM 应用的安卓系统 |
 | Android ARM32 或 x86_64 | [v1.7.0 历史下载](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.7.0) | 这两种架构的最后一版 |
-| macOS 13+，Apple Silicon | [v1.6.0 历史下载](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.6.0) | 仅局域网，支持文件、剪贴板、拖放与独立快捷键 |
 | Linux 服务端 | `airclip-server-linux-amd64` 或 `airclip-server-linux-arm64` | 按 CPU 架构选择 |
 
 **跨网使用提醒**　目前 P2P 直连成功率偏低，尤其在手机使用移动数据时。同网建议优先使用局域网。P2P 需要服务器参与信令交换，只开启 P2P 不会授权公网中转。跨网需要可靠送达时可按需开启中转。未收到回执时请先核对接收端，避免重复发送。
 
-**从源码构建 Mac 的升级提示**　从 v1.6.0 升级到此分支后，原 Mac 文件拉取开关停止生效，包括曾经关闭的配置。未隐藏且通道策略允许的同组设备可在局域网按需拉取文本、截图和已复制的普通文件（含多选）。目录、链接、受保护内容及 AirClip 私有文件不会作为复制文件回传。关闭自动写入只影响本机收件。请只与可信设备共享设备组密钥。
+**Mac 从 v1.6.0 升级提示**　从 v1.6.0 升级到 v1.8.1 后，原 Mac 文件拉取开关停止生效，包括曾经关闭的配置。未隐藏且通道策略允许的同组设备可在局域网按需拉取文本、截图和已复制的普通文件（含多选）。目录、链接、受保护内容及 AirClip 私有文件不会作为复制文件回传。关闭自动写入只影响本机收件。请只与可信设备共享设备组密钥。
 
 **Mac 安装和配对**　打开 DMG，把 AirClip 拖至“应用程序”。此版本采用 Ad-hoc 签名，未经 Apple 公证。请核对来源与校验值，按 macOS 的安全提示操作。让手机和 Mac 连入同一局域网。手机已与 Windows 配对时，在 Mac 的“设备”页导入原配对链接，手机无需重新扫码。配对链接含密钥，请勿公开分享。
 
@@ -125,13 +125,13 @@ flutter build apk --release --target-platform android-arm64
 
 ### Downloads and network limits
 
-Get Windows x64, Android ARM64 and Linux server binaries (amd64 or arm64) from [v1.8.0](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.8.0). Android ARM32 and x86_64 users can still download [v1.7.0](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.7.0). Upgrade clients and the self-hosted server together.
+Get Windows x64, macOS Apple Silicon, Android ARM64 and Linux server binaries (amd64 or arm64) from [v1.8.1](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.8.1). Android ARM32 and x86_64 users can still download [v1.7.0](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.7.0). Upgrade clients and the self-hosted server together.
 
 P2P connections often fail, especially on mobile data. Prefer LAN on the same network. P2P requires a signaling server. Allow relay transfers separately if needed. Check the receiving device before retrying a transfer with a missing receipt.
 
 ### macOS support
 
-Download `AirClip-macOS-arm64-v1.6.0.dmg` from [v1.6.0](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.6.0) for Apple Silicon running macOS 13 or later. Verify the checksum and drag AirClip into Applications. The app is ad hoc signed and has no Apple notarization. This version supports LAN transfers only. If your phone is already paired with Windows, import the original private pairing link on the Mac. The WAN routes below apply to Windows and Android.
+Download `AirClip-macOS-arm64-v1.8.1.dmg` from [v1.8.1](https://github.com/Serendipity-Xan/AirClip/releases/tag/v1.8.1) for Apple Silicon running macOS 13 or later. Verify the checksum and drag AirClip into Applications. The app is ad hoc signed and has no Apple notarization. If your phone is already paired with Windows, import the original private pairing link on the Mac.
 
 ### Overview
 

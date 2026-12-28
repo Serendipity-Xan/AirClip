@@ -34,7 +34,8 @@ jobs:
           persist-credentials: false
       - name: Identify checked-out preview
         run: |
-          version="1.8.0-preview.$(git rev-parse --short=12 HEAD)"
+          base_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' pc-macos/Info.plist)
+          version="$base_version-preview.$(git rev-parse --short=12 HEAD)"
           echo "PREVIEW=AirClip-macOS-arm64-v$version" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v6
         with:

@@ -12,7 +12,7 @@ import '../widgets/theme_mode_picker.dart';
 import '../widgets/route_panel.dart';
 import 'devices_page.dart';
 
-const String kAirClipVersion = '1.8.0';
+const String kAirClipVersion = '1.8.1';
 
 class _SettingsSnapshot {
   const _SettingsSnapshot({
