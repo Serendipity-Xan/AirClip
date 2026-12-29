@@ -18,9 +18,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (must start with 'v', e.g. v1.3.0)"
+        description: "Release tag to publish (must start with 'v', e.g. v1.8.1)"
         required: true
         type: string
+      macos_runner:
+        description: "macOS runner label for Apple Silicon DMG build"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -282,7 +291,7 @@ jobs:
     needs: check-release
     if: needs.check-release.outputs.build == 'true'
     name: Build macOS Client (Apple Silicon DMG)
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
